@@ -1954,7 +1954,34 @@ def parse_comp_sold_comps(item: dict) -> dict | None:
         "link": item.get("url", ""),
         "best_offer": (item.get("bestOfferAccepted")
                        if isinstance(item.get("bestOfferAccepted"), bool) else None),
+        # BUI-1480: stored on the ledger for the seller-trust study, never
+        # read by pricing.
+        "seller": (item.get("sellerUsername") or "").strip() or None,
+        "shipping": _parse_shipping(item),
     }
+
+
+def _parse_shipping(item: dict) -> float | None:
+    """BUI-1480: buyer-paid shipping in USD from a sold-comps item.
+
+    `shippingType` 'free' (price null) is 0.0. 'paid' is `shippingPrice`.
+    'unknown', a missing or unparseable price, or a non-USD shipping currency
+    is None, so "free" and "not reported" stay distinct.
+    """
+    if item.get("shippingType") == "free":
+        return 0.0
+    currency = str(item.get("shippingCurrency") or "").strip()
+    if currency and currency.upper() != "USD":
+        return None
+    raw = item.get("shippingPrice")
+    if raw is None:
+        return None
+    try:
+        # Not `_parse_price`: its 0.50 floor would drop real small charges.
+        value = float(str(raw).replace(",", "").replace("$", "").strip())
+    except ValueError:
+        return None
+    return value if 0 <= value <= 10000 else None
 
 
 def _is_non_usd_sold_comps_item(item: dict) -> bool:

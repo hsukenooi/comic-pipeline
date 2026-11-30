@@ -3345,7 +3345,36 @@ class TestParseCompSoldComps:
             "buying_format": "auction",
             "link": "https://www.ebay.com/itm/111",
             "best_offer": None,  # the fixture item carries no bestOfferAccepted
+            "seller": None,  # BUI-1480: no sellerUsername on the fixture item
+            "shipping": None,  # nor any shipping fields
         }
+
+    def test_seller_and_shipping_ride_along_price_untouched(self):
+        """BUI-1480: seller and shipping are stored, never priced."""
+        item = {**_sc_item(price=169.99), "sellerUsername": " comics4less ",
+                "shippingType": "paid", "shippingPrice": "6.60",
+                "shippingCurrency": "USD", "totalPrice": "176.59"}
+        comp = sc.parse_comp_sold_comps(item)
+        assert comp["seller"] == "comics4less"
+        assert comp["shipping"] == 6.6
+        assert comp["price"] == 169.99
+
+    def test_shipping_free_unknown_small_and_foreign(self):
+        base = _sc_item()
+        cases = [
+            ({"shippingType": "free", "shippingPrice": None}, 0.0),
+            ({"shippingType": "unknown", "shippingPrice": None}, None),
+            ({"shippingType": "paid", "shippingPrice": "0.35",
+              "shippingCurrency": "USD"}, 0.35),
+            ({"shippingType": "paid", "shippingPrice": "12.00",
+              "shippingCurrency": "GBP"}, None),
+            ({"shippingType": "paid", "shippingPrice": "n/a"}, None),
+        ]
+        for extra, want in cases:
+            assert sc.parse_comp_sold_comps({**base, **extra})["shipping"] == want, extra
+
+    def test_blank_seller_is_none(self):
+        assert sc.parse_comp_sold_comps({**_sc_item(), "sellerUsername": ""})["seller"] is None
 
     def test_best_offer_flag_rides_along_and_price_is_untouched(self):
         """BUI-1234: soldPrice on a best-offer sale is the LIST price

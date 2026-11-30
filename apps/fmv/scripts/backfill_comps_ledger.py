@@ -665,7 +665,9 @@ VERIFIED_FIELDS = ("product_id", "title", "price", "grade", "sold_date",
                    "certifier", "label", "page_quality",
                    # BUI-1234: sold-comps.com's best-offer badge, parsed by the
                    # same `parse_comp_sold_comps` on both sides.
-                   "best_offer")
+                   "best_offer",
+                   # BUI-1480: seller username and shipping, same parser.
+                   "seller", "shipping")
 # Fields the backfill deliberately does NOT reproduce, each with its reason in
 # the module docstring. Listed so `verify_shape` can prove the live comp has
 # exactly VERIFIED_FIELDS + these and nothing else: a NEW stamped field on the

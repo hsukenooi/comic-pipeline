@@ -184,6 +184,16 @@ class TestCompToLedgerItem:
         assert fmv_runner._comp_to_ledger_item(comp, pool="slab")["best_offer"] is True
         assert fmv_runner._slab_pool_comp(comp)["best_offer"] is True
 
+    def test_seller_and_shipping_ride_to_the_ledger_not_the_pool(self):
+        """BUI-1480: stored on the ledger for the seller-trust study; the
+        slab pool projection (pricing) is unchanged and never sees them."""
+        comp = {**_make_comp(169.99, 9.0), "seller": "comics4less", "shipping": 6.6}
+        for pool in ("raw", "slab"):
+            item = fmv_runner._comp_to_ledger_item(comp, pool=pool)
+            assert item["seller"] == "comics4less" and item["shipping"] == 6.6
+        assert "seller" not in fmv_runner._slab_pool_comp(comp)
+        assert "shipping" not in fmv_runner._slab_pool_comp(comp)
+
     def test_a_raw_comp_sends_the_three_as_none(self):
         """`CompItem`'s `mode="before"` validators normalize None to the raw
         sentinels ('none'/'universal'/'unknown'), so the fields can be listed
