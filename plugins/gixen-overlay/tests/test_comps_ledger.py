@@ -909,3 +909,62 @@ def test_ingest_comps_round_trips_best_offer(api):
     assert r.status_code == 200
     got = api.get("/api/comics/comps", params={"comic_id": comic_id}).json()
     assert [c["best_offer"] for c in got if c["product_id"] == "bo"] == [1]
+
+
+# ---------------------------------------------------------------------------
+# BUI-1480: seller and shipping (stored for the seller-trust study, not priced)
+# ---------------------------------------------------------------------------
+
+
+def test_seller_and_shipping_persist_and_absent_is_null(db):
+    comic_id = _comic(db)
+    upsert_comps(db, comic_id, [_comp(product_id="a", seller="comics4less", shipping=6.6),
+                                _comp(product_id="b", seller="blissard", shipping=0.0),
+                                _comp(product_id="c")])
+    got = {r["product_id"]: (r["seller"], r["shipping"])
+           for r in db.execute("SELECT product_id, seller, shipping FROM comps")}
+    assert got == {"a": ("comics4less", 6.6), "b": ("blissard", 0.0), "c": (None, None)}
+
+
+def test_seller_and_shipping_fill_a_null_but_never_overwrite(db):
+    comic_id = _comic(db)
+    upsert_comps(db, comic_id, [_comp(product_id="a"), _comp(product_id="b", seller="x", shipping=4.0)])
+    upsert_comps(db, comic_id, [_comp(product_id="a", seller="y", shipping=5.0),
+                                _comp(product_id="b", seller="z", shipping=9.0)])
+    upsert_comps(db, comic_id, [_comp(product_id="a")])  # an old client's re-post
+    got = {r["product_id"]: (r["seller"], r["shipping"], r["price"], r["conflict_count"])
+           for r in db.execute("SELECT product_id, seller, shipping, price, conflict_count FROM comps")}
+    assert got == {"a": ("y", 5.0, 500.0, 0), "b": ("x", 4.0, 500.0, 0)}
+
+
+def test_seller_and_shipping_columns_are_added_to_a_pre_bui1480_db():
+    conn = _make_db()
+    create_tables(conn)
+    conn.execute("ALTER TABLE comps DROP COLUMN seller")
+    conn.execute("ALTER TABLE comps DROP COLUMN shipping")
+    conn.execute("INSERT INTO comps (pool, provider, product_id, provenance, first_seen_at, last_seen_at)"
+                 " VALUES ('raw', 'sold_comps', 'old', 'live', 't', 't')")
+    create_tables(conn)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(comps)")}
+    assert {"seller", "shipping"} <= cols
+    row = conn.execute("SELECT seller, shipping FROM comps WHERE product_id = 'old'").fetchone()
+    assert tuple(row) == (None, None)  # no backfill
+    conn.close()
+
+
+def test_comps_all_returns_seller_and_shipping(api):
+    comic_id = _create_comic(api)
+    r = api.post("/api/comics/comps", json={"comic_id": comic_id, "comps": [
+        _comp(product_id="s1", seller="comics4less", shipping=6.6),
+        _comp(product_id="s2")]})
+    assert r.status_code == 200
+    rows = {c["product_id"]: c for c in api.get("/api/comics/comps/all").json()}
+    assert (rows["s1"]["seller"], rows["s1"]["shipping"]) == ("comics4less", 6.6)
+    assert (rows["s2"]["seller"], rows["s2"]["shipping"]) == (None, None)
+
+
+def test_negative_shipping_is_rejected(api):
+    comic_id = _create_comic(api)
+    r = api.post("/api/comics/comps", json={"comic_id": comic_id,
+                                            "comps": [_comp(product_id="neg", shipping=-1.0)]})
+    assert r.status_code == 422

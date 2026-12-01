@@ -795,6 +795,11 @@ class CompItem(BaseModel):
     # is the LIST price (BUI-1222), so the pricing math needs the flag to
     # scale it. NULL means "never reported" (SerpApi rows, pre-BUI-1234 rows).
     best_offer: bool | None = None
+    # BUI-1480: the seller's eBay username and the buyer-paid shipping cost
+    # (USD; 0.0 = free shipping). NULL means "never reported". Descriptive
+    # only: no pricing path reads them.
+    seller: str | None = None
+    shipping: float | None = Field(default=None, ge=0)
 
     @field_validator("pool")
     @classmethod

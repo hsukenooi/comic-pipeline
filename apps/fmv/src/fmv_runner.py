@@ -4231,7 +4231,7 @@ def _upsert_fmv(server_url: str, inp: dict, fmv: dict,
 _COMP_LEDGER_FIELDS = (
     "product_id", "title", "price", "sold_date", "grade", "buying_format",
     "link", "query", "tier", "from_cache", "observed_at", "provider",
-    "certifier", "label", "page_quality", "best_offer",
+    "certifier", "label", "page_quality", "best_offer", "seller", "shipping",
 )
 
 

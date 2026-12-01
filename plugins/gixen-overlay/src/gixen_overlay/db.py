@@ -495,6 +495,8 @@ def create_tables(conn: sqlite3.Connection) -> None:
             excluded_code  TEXT,
             excluded_at    TEXT,
             best_offer     INTEGER,
+            seller         TEXT,
+            shipping       REAL,
             first_seen_at  TEXT NOT NULL,
             last_seen_at   TEXT NOT NULL,
             seen_count     INTEGER NOT NULL DEFAULT 1,
@@ -585,6 +587,8 @@ def create_tables(conn: sqlite3.Connection) -> None:
     _migrate_add_comps_exclusion_columns(conn)
     # BUI-1234: additive, nullable, no backfill (NULL = "never reported").
     _migrate_add_comps_best_offer_column(conn)
+    # BUI-1480: additive, nullable, no backfill (NULL = "never reported").
+    _migrate_add_comps_seller_shipping_columns(conn)
     _migrate_lowercase_title_indexes(conn)
     # Partial unique indexes go AFTER migrations so the legacy duplicate-row
     # cleanup (fmv-split collapses (title, issue, year, grade) duplicates into
@@ -1382,6 +1386,23 @@ def _migrate_add_comps_best_offer_column(conn: sqlite3.Connection) -> None:
     cols = {row[1] for row in conn.execute("PRAGMA table_info(comps)")}
     if cols and "best_offer" not in cols:
         conn.execute("ALTER TABLE comps ADD COLUMN best_offer INTEGER")
+
+
+def _migrate_add_comps_seller_shipping_columns(conn: sqlite3.Connection) -> None:
+    """Add comps.seller and comps.shipping if absent (BUI-1480).
+
+    The seller's eBay username and the buyer-paid shipping cost (USD, 0.0 for
+    free shipping) from the sold-comps response. Nullable with no backfill:
+    NULL means "never reported", the truth for every older row and every
+    provider that does not send them. `upsert_comps` fills a NULL on the next
+    sighting of the same listing. Stored for the seller-trust study only;
+    nothing in pricing reads either column.
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(comps)")}
+    if cols and "seller" not in cols:
+        conn.execute("ALTER TABLE comps ADD COLUMN seller TEXT")
+    if cols and "shipping" not in cols:
+        conn.execute("ALTER TABLE comps ADD COLUMN shipping REAL")
 
 
 def _migrate_backfill_comps_certifier(conn: sqlite3.Connection) -> None:
@@ -3383,9 +3404,9 @@ def upsert_comps(
                 comic_id, pool, provider, product_id, title, price, sold_date,
                 grade, buying_format, link, query, tier, from_cache,
                 observed_at, provenance, certifier, label, page_quality,
-                best_offer,
+                best_offer, seller, shipping,
                 first_seen_at, last_seen_at, seen_count, conflict_count
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)
             ON CONFLICT(provider, product_id, COALESCE(comic_id, -1), pool)
             DO UPDATE SET
                 last_seen_at   = excluded.last_seen_at,
@@ -3393,7 +3414,10 @@ def upsert_comps(
                 conflict_count = conflict_count + ?,
                 -- BUI-1234: fill a never-reported flag on a later sighting,
                 -- never overwrite a stored one (KTD4: stored facts stand).
-                best_offer     = COALESCE(comps.best_offer, excluded.best_offer)
+                best_offer     = COALESCE(comps.best_offer, excluded.best_offer),
+                -- BUI-1480: same fill-only rule for the seller and shipping.
+                seller         = COALESCE(comps.seller, excluded.seller),
+                shipping       = COALESCE(comps.shipping, excluded.shipping)
             """,
             (
                 comic_id, pool, provider, product_id,
@@ -3409,6 +3433,7 @@ def upsert_comps(
                 comp.get("label") or FMV_LABEL_UNIVERSAL,
                 comp.get("page_quality") or COMP_PAGE_QUALITY_UNKNOWN,
                 None if comp.get("best_offer") is None else int(bool(comp["best_offer"])),
+                comp.get("seller"), comp.get("shipping"),
                 now, now,
                 1 if conflict else 0,
             ),
