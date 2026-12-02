@@ -97,6 +97,19 @@ def test_scope_error_stops_graphql_and_leaves_rest_unresolved(http, capsys):
     assert "unavailable" in err
 
 
+def test_mid_batch_auth_error_stops_but_keeps_answered_item(http, capsys):
+    """A answered, B refused (FORBIDDEN), C never asked: exit 0, partial results."""
+    queues, calls = http
+    queues[bs.GRAPHQL_ENDPOINT].append(FakeResp(json_body=gql("OUTBID")))
+    queues[bs.GRAPHQL_ENDPOINT].append(FakeResp(json_body=FORBIDDEN))
+    code, res, err = run(capsys, "111", "222", "333")
+    assert code == 0
+    assert res[0]["item_id"] == "111" and res[0]["resolved"] is True and res[0]["status"] == "OUTBID"
+    assert [r["resolved"] for r in res[1:]] == [False, False]
+    assert calls == [bs.GRAPHQL_ENDPOINT] * 2
+    assert "unavailable" in err
+
+
 def test_http_403_exits_5(http, capsys):
     http[0][bs.GRAPHQL_ENDPOINT].append(FakeResp(json_body={}, status=403))
     code, res, _ = run(capsys, TIE_ITEM)
