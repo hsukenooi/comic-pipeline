@@ -19,9 +19,9 @@ out of "pending" (BUI-122). Skipping the re-import and just re-exporting later
 **The LOCG steps run in a user-present browser (BUI-1087).** Uploading the CSV
 to LOCG Bulk Import and downloading the fresh XLSX both need the LOCG web UI, and
 LOCG blocks unattended automation (BUI-257). So the agent drives LOCG through
-`agent-browser` on the automation Chrome, and the user does exactly two things:
-clear the Cloudflare check and log in (Step 2c). Never hand the upload or export
-back as manual steps, and never enter credentials. Every safety gate below
+`aside repl` in Aside, Hsu Ken's signed-in daily browser (BUI-1485), and the user
+does at most one thing: log in to LOCG in Aside if the session lapsed (Step 2c).
+Never hand the upload or export back as manual steps, and never enter credentials. Every safety gate below
 (backup, probe, abort on "Deleted from Collection.") applies unchanged.
 
 **DATA-LOSS WARNING (BUI-122/BUI-200, read before running):** LOCG Bulk Import is
@@ -269,41 +269,72 @@ U2); full model:
 audit and export parse issue tokens slightly differently (BUI-197 is unifying
 this), so the LOCG import preview remains the final gate.
 
-## Step 2c: Open LOCG in the automation Chrome (user: Cloudflare + login only)
+## Step 2c: Check the LOCG login in Aside (user: login only)
+
+Every LOCG step below is one complete `aside repl` script. Each call is a fresh
+context: `page` starts unset, and a tab opened in one call is gone in the next.
+So each script opens the import page, waits out Cloudflare, acts, prints what it
+saw, and closes its tab. The 120-second cap applies per call. Read
+`~/.claude/skills/browser-automation/SKILL.md` for the repl rules.
 
 ```bash
-~/.claude/scripts/automation-chrome.sh
-agent-browser --cdp 9222 open https://leagueofcomicgeeks.com/profile/ooihk/import-comics
-agent-browser --cdp 9222 get url
+~/.local/bin/aside repl --agent claude-code --title "LOCG login check" --file - <<'JS'
+const lc = await openTab("https://leagueofcomicgeeks.com/profile/ooihk/import-comics");
+try {
+  for (let i = 0; i < 30 && /just a moment/i.test(await lc.title()); i++) await sleep(1000);
+  console.log("URL " + lc.url() + " | file input: " + (await lc.locator("#list").count()));
+} finally { await closeTab(lc); }
+JS
 ```
 
-The profile (`~/.chrome-automation-profile`) can keep the LOCG session. If
-`get url` stays on `/profile/ooihk/import-comics`, you're logged in; go on. If it
-lands on a Cloudflare check or `/login`, ask the user to clear the check and log
-in **in that Chrome window**, then wait for their go-ahead. Never type
-credentials, and **never run `agent-browser close`** while attached over CDP; it
-closes the user's Chrome window.
+Cloudflare clears on its own in Aside. If the URL is
+`/profile/ooihk/import-comics` with a file input, you're logged in; go on. If it
+lands on `/login` or stays on "Just a moment", ask the user to log in to LOCG
+in Aside (on the Mini or the Air; sync carries the session), then wait for their
+go-ahead and re-run the check. Never type credentials.
 
 ## Step 3: Probe, then upload the wins CSV to LOCG
 
 The import page is `https://leagueofcomicgeeks.com/profile/ooihk/import-comics`.
-One upload is:
+One upload is one script. The CSV goes in as base64, because the repl can't
+read paths outside its own session folder. The heredoc is unquoted so the shell
+fills in the three variables, so the JS below holds no other `$` or backtick:
 
 ```bash
-agent-browser --cdp 9222 upload "#list" "<CSV>"        # auto-advances to a "Pending" list
-agent-browser --cdp 9222 network requests --clear      # reset the log so the check below sees only this submit
-agent-browser --cdp 9222 eval 'const b=[...document.querySelectorAll("button")].find(x=>/ready/i.test(x.textContent)); b.form.requestSubmit(b); "submitted"'
-agent-browser --cdp 9222 network requests --filter queue_import_comic   # must list a request, else the submit did not fire
-agent-browser --cdp 9222 get text "#importer"          # poll until no "Pending" remains
+CSV="<CSV>"   # absolute path printed in Step 2 (fresh shell; set it literally)
+CSV_B64=$(base64 < "$CSV" | tr -d '\n')
+CSV_NAME=$(basename "$CSV")
+~/.local/bin/aside repl --agent claude-code --title "LOCG upload $CSV_NAME" --file - <<JS
+const up = await openTab("https://leagueofcomicgeeks.com/profile/ooihk/import-comics");
+try {
+  for (let i = 0; i < 30 && /just a moment/i.test(await up.title()); i++) await sleep(1000);
+  if (!/import-comics/.test(up.url())) throw new Error("not on the import page (login?): " + up.url());
+  await up.locator("#list").setInputFiles([{ name: "$CSV_NAME", mimeType: "text/csv", buffer: Buffer.from("$CSV_B64", "base64") }]);
+  const ready = up.locator("button", { hasText: /ready/i }).first();   // auto-advances to a "Pending" list
+  await ready.waitFor({ timeout: 30000 });
+  const queued = up.waitForRequest((r) => r.url().includes("queue_import_comic"), { timeout: 30000 });
+  await ready.evaluate((b) => b.form.requestSubmit(b));
+  console.log("SUBMITTED " + (await queued).url());
+  let txt = "";
+  for (let i = 0; i < 95; i++) { txt = await up.locator("#importer").innerText(); if (!/Pending|\d+%/.test(txt)) break; await sleep(1000); }
+  console.log((/Pending|\d+%/.test(txt) ? "UNFINISHED\n" : "IMPORTER\n") + txt);
+} finally { await closeTab(up); }
+JS
 ```
 
 **Never `click` the import button (BUI-1343).** "YES. I'M READY. »" is a plain
-`<button type="submit">` inside a POST form, and `agent-browser click` on it is a
-silent no-op. Submit with `requestSubmit(button)` through `eval`, as above. The
-`/ready/i` text match also avoids the curly apostrophe in "I'M" that breaks
-`find text`. Do not treat the upload as started until `network requests --filter
-queue_import_comic` shows a request; if it is empty, re-run the `eval` once, then
-stop and report. The per-row result renders in `#importer`.
+`<button type="submit">` inside a POST form, and a click on it is a silent
+no-op. Submit with `requestSubmit(button)`, as above. The `/ready/i` text match
+also avoids the curly apostrophe in "I'M". Do not treat the upload as started
+until the script prints a `SUBMITTED` line: a timeout on `queue_import_comic`
+means the submit did not fire. Re-run the script once (wins re-apply as no-ops),
+then stop and report. The per-row result is the `IMPORTER` block (each row
+names its title and the fields it set). After submit the importer shows a "0%"
+progress line, and the import is done only when neither "Pending" nor a
+percentage remains. An `UNFINISHED` block means the tab closed mid-import: wins
+re-apply as no-ops, so re-upload that file in smaller pieces. Each call stops
+at 120 seconds; a 7-row upload finished in about 5 seconds in Aside (BUI-1485,
+2026-12-07), so split only a file large enough to come back `UNFINISHED`.
 
 **LOCG rejects a 1-row file** ("Something is wrong with that file"). To upload a
 single row, pad the CSV with one already-owned row (a no-op re-apply).
@@ -336,8 +367,8 @@ no-op, never a delete), so retry freely. **Watch the preview/result and abort on
 any "Deleted from Collection."**
 
 **If a complete upload still times out at 0%:** that's a LOCG-side outage, not your
-file. Check the network log (`agent-browser --cdp 9222 network requests`, or DevTools → Network) for a `queue_import_comic` XHR showing `(canceled)`
-and a slow page load — both mean LOCG's import backend is degraded. Wait and retry
+file. A `queue_import_comic` request that never completes (the script prints
+`SUBMITTED` but every row stays "Pending") and a slow page load — both mean LOCG's import backend is degraded. Wait and retry
 later; nothing to fix on our end.
 
 **"Not Found" rows** usually mean the series name or release date doesn't match
@@ -415,12 +446,23 @@ first so you can prove the file is new:
 
 ```bash
 touch /tmp/locg-export-marker
-agent-browser --cdp 9222 eval 'const b=[...document.querySelectorAll("button")].find(x=>/export my comics/i.test(x.textContent)); b.form.requestSubmit(b); "submitted"'
+~/.local/bin/aside repl --agent claude-code --title "LOCG export" --file - <<'JS'
+const ex = await openTab("https://leagueofcomicgeeks.com/profile/ooihk/import-comics");
+try {
+  for (let i = 0; i < 30 && /just a moment/i.test(await ex.title()); i++) await sleep(1000);
+  if (!/import-comics/.test(ex.url())) throw new Error("not on the import page (login?): " + ex.url());
+  const got = ex.waitForEvent("download", { timeout: 90000 });
+  await ex.locator("button", { hasText: /export my comics/i }).first().evaluate((b) => b.form.requestSubmit(b));
+  const dl = await got;
+  console.log("XLSX " + (await dl.path()));
+} finally { await closeTab(ex); }
+JS
 ```
 
-After about 20 seconds the file lands at `~/Downloads/ComicGeeks-<timestamp>.xlsx`.
-Take the newest one and confirm it is newer than the marker. If none is, the
-submit did not fire: re-run the `eval` once, then stop and report.
+Aside saves the file to `~/Downloads/ComicGeeks-<timestamp>.xlsx` and the
+script prints its path on the `XLSX` line. Confirm it is newer than the marker.
+If the script times out or no file is newer, the submit did not fire: re-run the
+script once, then stop and report.
 
 ```bash
 python3 -c "import glob,os,time; m=os.path.getmtime(os.path.expanduser('/tmp/locg-export-marker')); f=max(glob.glob(os.path.expanduser('~/Downloads/ComicGeeks-*.xlsx')), key=os.path.getmtime); \
@@ -661,8 +703,8 @@ win-records cleanup in
 | Trusting the row-count arithmetic alone to prove the import reconciled | It structurally cannot (BUI-548). Each unreconciled duplicate is one `added` row, so the arithmetic balances exactly while books quietly become owned twice — that is precisely what happened on 2026-07-27 (`2902 + 46 - 3 = 2945`, exact, 28 books doubled). Step 6 also asserts `owned_duplicate_identities == 0` |
 | Claiming success without checking `row_count` against `added - auto_healed_duplicates` | Step 6's check is two-sided (BUI-468): `ROWS_AFTER` must equal `ROWS_BEFORE + added - auto_healed_duplicates` exactly. A large `added` means duplicates were inserted instead of reconciled; a shrink beyond `auto_healed_duplicates` means rows vanished for an unaccounted reason. Either way — STOP, investigate, restore the backup if needed (`POST /api/comics/collection/restore`) |
 | Treating `auto_healed_duplicates`/`second_copies_credited` as buried-in-warnings trivia | Both are top-level Step 5 summary counters — report them by name in Step 7, not just via the `warnings` string (BUI-468). `auto_healed_duplicates` deletes rows; `second_copies_credited` silently increments `in_collection` on a survivor. Both are reversible via `import-history.jsonl` (`type=auto_healed_duplicate_win` / `type=second_copy_credited`) |
-| Handing the upload or export back to the user as a manual step | The agent drives both in the automation Chrome (BUI-1087); the user only clears Cloudflare and logs in (Step 2c) |
-| `agent-browser click` on LOCG's "Yes. I'm Ready." or "Export My Comics" button | Both are plain `<button type="submit">` in a POST form; `click` is a silent no-op (BUI-1343). Use `eval` with `btn.form.requestSubmit(btn)` and verify the request or file |
-| Running `agent-browser close` after the sync | Over CDP it closes the user's Chrome window. Leave the browser open |
+| Handing the upload or export back to the user as a manual step | The agent drives both through `aside repl` (BUI-1087, BUI-1485); the user only logs in to LOCG in Aside if needed (Step 2c) |
+| A `click` on LOCG's "Yes. I'm Ready." or "Export My Comics" button | Both are plain `<button type="submit">` in a POST form; `click` is a silent no-op (BUI-1343). Use `btn.form.requestSubmit(btn)` and verify the `SUBMITTED` line or the `XLSX` file |
+| Splitting one LOCG step across several `aside repl` calls | Each call is a fresh context and its tabs close with it. Write each step as one complete script that opens, acts, prints, and closes |
 | Uploading a 1-row CSV | LOCG rejects it ("Something is wrong with that file"); pad with an already-owned row |
 | Uploading the `.notes.md` rows | Only the `.csv` files go to LOCG; `.notes.md` lists rows withheld for manual resolution |
