@@ -316,8 +316,8 @@ try {
   await ready.evaluate((b) => b.form.requestSubmit(b));
   console.log("SUBMITTED " + (await queued).url());
   let txt = "";
-  for (let i = 0; i < 80; i++) { txt = await up.locator("#importer").innerText(); if (!/Pending/.test(txt)) break; await sleep(1000); }
-  console.log("IMPORTER\n" + txt);
+  for (let i = 0; i < 95; i++) { txt = await up.locator("#importer").innerText(); if (!/Pending|\d+%/.test(txt)) break; await sleep(1000); }
+  console.log((/Pending|\d+%/.test(txt) ? "UNFINISHED\n" : "IMPORTER\n") + txt);
 } finally { await closeTab(up); }
 JS
 ```
@@ -328,9 +328,13 @@ no-op. Submit with `requestSubmit(button)`, as above. The `/ready/i` text match
 also avoids the curly apostrophe in "I'M". Do not treat the upload as started
 until the script prints a `SUBMITTED` line: a timeout on `queue_import_comic`
 means the submit did not fire. Re-run the script once (wins re-apply as no-ops),
-then stop and report. The per-row result is the `IMPORTER` block. If it still
-shows "Pending" when the loop ends, the tab closed mid-import: stop and report
-rather than guessing the outcome.
+then stop and report. The per-row result is the `IMPORTER` block (each row
+names its title and the fields it set). After submit the importer shows a "0%"
+progress line, and the import is done only when neither "Pending" nor a
+percentage remains. An `UNFINISHED` block means the tab closed mid-import: wins
+re-apply as no-ops, so re-upload that file in smaller pieces. Each call stops
+at 120 seconds; a 7-row upload finished in about 5 seconds in Aside (BUI-1485,
+2026-12-07), so split only a file large enough to come back `UNFINISHED`.
 
 **LOCG rejects a 1-row file** ("Something is wrong with that file"). To upload a
 single row, pad the CSV with one already-owned row (a no-op re-apply).
