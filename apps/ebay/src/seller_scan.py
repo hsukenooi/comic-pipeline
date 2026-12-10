@@ -47,11 +47,13 @@ from comic_identity import (  # noqa: F401 — BUI-253 Step 1: re-exported for c
 )
 from condition_defects import (  # BUI-968: extends BUI-919's standing rule here
     format_defect_cell,
+    grade_floor_finding,
     listing_defect_findings,
 )
 from ebay_fetch import (
     UnknownSellerError,
     atomic_write_json,
+    extract_grade,
     get_condition_texts,
     get_token,
     load_config,
@@ -1125,8 +1127,9 @@ def verify_with_claude(matches, *, use_rejected_cache=False, stats=None):
 
 def apply_condition_defect_gate(matches, token, base_url):
     """Drop any match whose seller-disclosed condition text names moisture
-    damage, rust, or a loose/detached staple — Hsu Ken's standing buy rule
-    (2026-09-16, BUI-919), extended here from /comic:buy Step 1.5 to
+    damage, rust, a loose/detached staple, tape, or a missing piece, or whose
+    grade is 3.5 or lower — Hsu Ken's standing buy rule (2026-09-16, BUI-919;
+    tape, missing pieces, and the floor added 2026-12-10, BUI-1496), extended here from /comic:buy Step 1.5 to
     seller-scan and wishlist-sellers (BUI-968), which is the single shared
     entry point both CLIs call so the rule can't drift between them.
 
@@ -1187,6 +1190,14 @@ def apply_condition_defect_gate(matches, token, base_url):
             condition_description=condition_description, title=cand.get("title"),
             description=description,
         )
+        # BUI-1496: the grade floor, on the slab grade or else the grade in
+        # the title (the same title parse identify uses). No grade, no cut.
+        grade = cand.get("grade")
+        if grade is None:
+            grade = extract_grade([], cand.get("title") or "")[0]
+        floor = grade_floor_finding(grade)
+        if floor:
+            findings.append(floor)
         if not findings:
             clean.append(cand)
             continue

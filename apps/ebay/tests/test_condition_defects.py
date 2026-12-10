@@ -183,11 +183,6 @@ class TestLooseStapleVocabulary:
         "off-centre staple placement",
         # "popular" must not reach `pop`.
         "a popular key issue, staples tight",
-        # Cross-clause co-occurrence is not a hit: this is BUI-919's own
-        # X-Men #70 shape ("pieces missing back cover") with a reassuring
-        # staple clause bolted on.
-        "pieces missing back cover, staples intact",
-        'GD condition, 2" spine split, pieces missing back cover',
         "spine split and staples tight",
         "sold separately; staples secure",
         # BUI-1382: a reassuring "attached" is not the negated form.
@@ -199,6 +194,16 @@ class TestLooseStapleVocabulary:
     ])
     def test_loose_staple_near_misses_stay_clean(self, text):
         assert _codes(text) == ()
+
+    @pytest.mark.parametrize("text", [
+        # Cross-clause co-occurrence is not a staple hit: this is BUI-919's own
+        # X-Men #70 shape ("pieces missing back cover") with a reassuring
+        # staple clause bolted on. Since BUI-1496 it is a missing piece.
+        "pieces missing back cover, staples intact",
+        'GD condition, 2" spine split, pieces missing back cover',
+    ])
+    def test_missing_piece_beside_a_staple_clause_is_not_a_staple_hit(self, text):
+        assert _codes(text) == ("missing_piece",)
 
     def test_a_defect_without_a_staple_word_is_out_of_scope(self):
         """The rule names staples. A detached cover or loose pages with no
@@ -217,7 +222,7 @@ class TestOutOfScopeTerms:
         "foxing on the interior pages",
         "tanning along the edges",
         "spine roll",
-        'tape along length of spine, 1" tear back cover',
+        '1" tear back cover',
         "large amount of spine is split",
         "writing on the cover in ink",
     ])
@@ -342,8 +347,10 @@ class TestReturnShape:
         """Order follows DEFECT_CODES, not order of appearance, so a printed
         drop reason is byte-identical across two listings with the same
         defects written in a different order."""
-        first = detect_condition_defects("loose staple, rust, moisture damage")[0]
-        second = detect_condition_defects("moisture damage, rust, loose staple")[0]
+        first = detect_condition_defects(
+            "piece missing, spine tape, loose staple, rust, moisture damage")[0]
+        second = detect_condition_defects(
+            "moisture damage, rust, loose staple, spine tape, piece missing")[0]
         assert first == second == DEFECT_CODES
 
     def test_duplicate_phrases_are_deduplicated(self):
@@ -370,7 +377,6 @@ class TestDetachedCovers:
         "Covers only attached on right side of bottom staple, otherwise detached from interior.",
         "Covers detached from interior.",
         "Covers re-attached to interior with two extra, tiny staples on spine.",
-        "Heavy tape inside full spine to re-attach detached covers to interior.",
         "Covers detached on right side of bottom staple.",
     ])
     def test_detached_cover_phrasings_are_loose_staple(self, text):
@@ -380,11 +386,16 @@ class TestDetachedCovers:
         assert codes == ("loose_staple",)
         assert phrases
 
+    def test_taped_reattached_covers_are_loose_staple_and_tape(self):
+        codes, _ = detect_condition_defects(
+            "Heavy tape inside full spine to re-attach detached covers to interior. "
+            + _BOILERPLATE
+        )
+        assert codes == ("loose_staple", "tape")
+
     @pytest.mark.parametrize("text", [
         "Small stress tears to covers at staples.",
         "Light spine wear.",
-        "Heavy tape inside full spine.",
-        "Small tape outer covers over both staples.",
         "2'' spine split. Cover attached at both staples.",
         "Covers not detached, staples tight.",
         "No detached covers.",
@@ -507,21 +518,22 @@ class TestFormatDefectCell:
 
 # Seller notes read by hand off the seven "see condition description"
 # survivors of the 2026-09-16 timemachinecomics scan (BUI-919 § Evidence),
-# verbatim. `expected` is the ticket's own labelling: "Four trip the rule
-# directly. The other three carry spine tape or missing pieces."
+# verbatim. BUI-919 labelled four as tripping the rule and three ("spine tape
+# or missing pieces") as survivors; BUI-1496 (2026-12-10) added tape and
+# missing pieces to the rule, so all seven now drop.
 BUI_919_LISTINGS = [
     ("The X-Men #26",
      "VG condition, rusty staple, manufactured with one staple, staining",
      ("rust",)),
     ("The X-Men #42",
      'GD+ condition, tape along length of spine, 1" tear back cover',
-     ()),
+     ("tape",)),
     ("The X-Men #69",
      "FR/GD condition, tape along length of spine, large amount of spine is split",
-     ()),
+     ("tape",)),
     ("The X-Men #70",
      'GD condition, 2" spine split, pieces missing back cover',
-     ()),
+     ("missing_piece",)),
     ("The X-Men #71",
      "GD+ condition, cover detached both staples, ink front cover, staining",
      ("loose_staple",)),
@@ -540,20 +552,15 @@ class TestBui919SevenListingRegression:
     def test_each_listing_classifies_as_the_ticket_labelled_it(self, name, note, expected):
         assert _codes(note) == expected, name
 
-    def test_four_of_the_seven_are_dropped_by_the_standing_rule(self):
+    def test_all_seven_are_dropped_since_bui_1496(self):
         dropped = [name for name, note, _ in BUI_919_LISTINGS if _codes(note)]
-        assert dropped == [
-            "The X-Men #26", "The X-Men #71",
-            "Detective Comics #400", "Detective Comics #477",
-        ]
+        assert len(dropped) == 7
 
-    def test_the_three_survivors_are_not_dropped_on_staining_or_tape(self):
-        """The precision half. All three name real damage — spine tape, a
-        spine split, a missing piece of back cover — and two of the four
-        droppers also say "staining". If the gate fired on any of that it
-        would be indistinguishable from a gate that works."""
-        kept = [name for name, note, _ in BUI_919_LISTINGS if not _codes(note)]
-        assert kept == ["The X-Men #42", "The X-Men #69", "The X-Men #70"]
+    def test_staining_alone_still_never_drops(self):
+        """The precision half that survives BUI-1496: the two droppers that
+        also say "staining" drop on their named defect, never on the stain."""
+        assert _codes("VG condition, staining") == ()
+        assert _codes("GD+ condition, ink front cover, staining") == ()
 
 
 # ---------------------------------------------------------------------------
@@ -570,7 +577,9 @@ def _browse_item(**overrides):
     """
     data = {
         "itemId": "v1|137743677922|0",
-        "title": "The Amazing Spider-Man #103 (1971) GD/VG Condition see condition description",
+        # BUI-1496: the live title read "GD/VG", which now also trips the
+        # grade floor; VG/FN keeps this fixture about the condition note.
+        "title": "The Amazing Spider-Man #103 (1971) VG/FN Condition see condition description",
         "buyingOptions": ["AUCTION"],
         "currentBidPrice": {"value": "9.99", "currency": "USD"},
         "bidCount": 3,
@@ -694,3 +703,227 @@ class TestIdentifyTableSeam:
                 assert condition_defects.DEFECT_LABELS[code] in cell, name
         else:
             assert cell == "—", name
+
+
+# ---------------------------------------------------------------------------
+# 6. BUI-1496: tape, missing pieces, and the grade floor
+# ---------------------------------------------------------------------------
+
+
+class TestTape:
+    @pytest.mark.parametrize("text", [
+        "spine tape",
+        "tape along length of spine",
+        "taped tear on back cover",
+        "tape residue on the cover",
+        "small piece of tape on the back",
+        "re-taped spine",
+        "scotch tape inside cover",
+    ])
+    def test_tape_on_the_book_fires(self, text):
+        assert _codes(text) == ("tape",)
+
+    @pytest.mark.parametrize("text", [
+        "no tape",
+        "no tape or writing",
+        "tape-free",
+        "never taped",
+        "no tears, no tape",
+    ])
+    def test_negated_tape_stays_clean(self, text):
+        assert _codes(text) == ()
+
+    @pytest.mark.parametrize("text", [
+        "bag taped shut",
+        "comes bagged and boarded, tape on bag",
+        "taped between cardboard for shipping",
+        "ships in a taped box",
+        "includes VHS tape",
+        "Tapestry of Doom #1",
+        "tapered cover edge from the printer",
+    ])
+    def test_tape_not_on_the_book_stays_clean(self, text):
+        assert _codes(text) == ()
+
+
+class TestMissingPiece:
+    @pytest.mark.parametrize("text", [
+        "missing a small piece of back cover",
+        "pieces missing back cover",
+        "small piece missing lower right corner",
+        "chunk missing from front cover",
+        "chunk out of the back cover",
+        "missing corner on front cover",
+        "missing centerfold",
+        "centerfold missing",
+        "two pages missing",
+        "page torn out",
+        "coupon clipped",
+        "clipped coupon on letters page",
+        "coupon cut out",
+        "Marvel Value Stamp cut",
+        "value stamp has been clipped",
+        "missing back cover",
+        "coverless",
+    ])
+    def test_named_missing_parts_fire(self, text):
+        assert _codes(text) == ("missing_piece",)
+
+    @pytest.mark.parametrize("text", [
+        "no missing pages",
+        "no pieces missing",
+        "no coupons clipped",
+        "complete, no missing pages, no tape",
+    ])
+    def test_negated_missing_parts_stay_clean(self, text):
+        assert _codes(text) == ()
+
+    @pytest.mark.parametrize("text", [
+        # Edge chipping is not a missing piece (Hsu Ken, 2026-12-10).
+        "minor spine chipping",
+        "chipped edges",
+        "small chips along the right edge",
+        # Bare "missing" never fires.
+        "The Missing Link",
+        "Spider-Man: Missing Person",
+        "One Piece Vol 1",
+        "complete, nothing missing",
+        "all pages present",
+        # Intact parts, and a miscut cover.
+        "coupon intact",
+        "uncut coupon",
+        "value stamp intact",
+        "coupon not clipped",
+        "cover cut slightly crooked",
+    ])
+    def test_near_misses_stay_clean(self, text):
+        assert _codes(text) == ()
+
+    def test_a_negation_does_not_reach_across_clauses(self):
+        assert _codes("no tape, missing piece back cover") == ("missing_piece",)
+        assert _codes("no missing pages, spine tape") == ("tape",)
+
+    @pytest.mark.parametrize("text", [
+        "small piece torn from cover",
+        "piece out of back cover",
+    ])
+    def test_torn_from_and_out_of_phrasings_fire(self, text):
+        assert _codes(text) == ("missing_piece",)
+
+    @pytest.mark.parametrize("text", [
+        "pages removed from bag for photos",
+        "One Piece out of print",
+    ])
+    def test_holder_and_print_phrasings_stay_clean(self, text):
+        assert _codes(text) == ()
+
+
+class TestBui1496Precision:
+    """Review findings on the first cut of BUI-1496 (store boilerplate,
+    structured notes, packaging words)."""
+
+    @pytest.mark.parametrize("text", [
+        # Store templates in the full description, on every listing.
+        "No restoration, tape or missing pieces.",
+        "No tears, tape, or missing pieces.",
+        "Missing pages or tears will be noted.",
+        "Any tape or missing pieces will be described.",
+        "Tape is never used on our books.",
+        # Structured seller notes.
+        "Tape: None",
+        "Missing pieces: none",
+        "Spine tape: no",
+    ])
+    def test_boilerplate_and_structured_negations_stay_clean(self, text):
+        assert _codes(text) == ()
+
+    def test_a_reversal_keeps_the_hit(self):
+        assert _codes("No restoration or writing but spine tape") == ("tape",)
+
+    @pytest.mark.parametrize("text", [
+        "Spine repaired with packing tape",
+        "cover reattached with shipping tape",
+        "tape residue on back cover from old bag",
+        "Bagged and boarded with tape on spine",
+    ])
+    def test_tape_on_the_book_beside_a_packaging_word_fires(self, text):
+        assert "tape" in _codes(text)
+
+
+class TestGradeFloor:
+    @pytest.mark.parametrize("grade", [
+        3.5, 3.0, 0.5, "3.5", "VG-", "GD/VG", "GD", "Good", "VG- 3.5",
+    ])
+    def test_at_or_below_the_floor_is_cut(self, grade):
+        assert condition_defects.below_grade_floor(grade) is True
+
+    @pytest.mark.parametrize("grade", [4.0, 9.8, "4.0", "VG", "VG/FN", "Very Good 4.0", "NM-"])
+    def test_above_the_floor_is_kept(self, grade):
+        assert condition_defects.below_grade_floor(grade) is False
+
+    @pytest.mark.parametrize("grade", [None, "", "Gem", "see description", True, "PR", "1.1", "2.1"])
+    def test_no_readable_grade_is_kept_for_the_grader(self, grade):
+        assert condition_defects.below_grade_floor(grade) is False
+
+    def test_the_floor_is_three_point_five(self):
+        assert condition_defects.GRADE_FLOOR == 3.5
+
+    def test_finding_shape_matches_the_text_findings(self):
+        assert condition_defects.grade_floor_finding("VG-") == {
+            "code": "grade_floor", "phrase": "VG-", "source": "grade"}
+        assert condition_defects.grade_floor_finding("VG") is None
+        assert condition_defects.grade_floor_finding(None) is None
+
+    def test_the_cell_names_the_floor(self):
+        cell = format_defect_cell([condition_defects.grade_floor_finding(3.0)])
+        assert cell == 'graded 3.5 or lower: "3.0"'
+
+
+class TestGradeFloorSeam:
+    def test_a_low_title_grade_adds_the_floor_finding(self):
+        parsed = ebay_fetch.parse_item(_browse_item(
+            title="The Amazing Spider-Man #103 (1971) GD/VG Condition",
+            conditionDescription=None,
+        ))
+        assert parsed["condition_defects"] == [
+            # identify parses a split grade to its number (BUI-1223)
+            {"code": "grade_floor", "phrase": "3.0", "source": "grade"}]
+
+    def test_a_grade_above_the_floor_adds_nothing(self):
+        parsed = ebay_fetch.parse_item(_browse_item(conditionDescription=None))
+        assert parsed["condition_defects"] == []
+
+    def test_no_grade_adds_nothing(self):
+        parsed = ebay_fetch.parse_item(_browse_item(
+            title="The Amazing Spider-Man #103 (1971)", conditionDescription=None,
+        ))
+        assert parsed["grade"] is None
+        assert parsed["condition_defects"] == []
+
+    def test_the_floor_applies_to_slabs(self):
+        parsed = ebay_fetch.parse_item(_browse_item(
+            title="The Amazing Spider-Man #103 CGC 3.5", conditionDescription=None,
+            localizedAspects=[{"name": "Certification", "value": "CGC"},
+                              {"name": "Grade", "value": "3.5"}],
+        ))
+        assert parsed["certifier"] == "cgc"
+        assert [f["code"] for f in parsed["condition_defects"]] == ["grade_floor"]
+
+    def test_a_description_grade_never_trips_the_floor(self):
+        """`shortDescription` is store boilerplate: "Ships within 1.5
+        business days" must not cut every grade-less listing in the store."""
+        parsed = ebay_fetch.parse_item(_browse_item(
+            title="The Amazing Spider-Man #103 (1971)", conditionDescription=None,
+            shortDescription="Ships within 1.5 business days.",
+        ))
+        assert parsed["grade"] is None
+        assert parsed["condition_defects"] == []
+
+    @pytest.mark.parametrize("title", [
+        "The Amazing Spider-Man #1.5 (2014)",
+        "Uncanny X-Men #1.1",
+    ])
+    def test_a_point_issue_number_is_not_a_grade(self, title):
+        parsed = ebay_fetch.parse_item(_browse_item(title=title, conditionDescription=None))
+        assert parsed["grade"] is None
+        assert parsed["condition_defects"] == []

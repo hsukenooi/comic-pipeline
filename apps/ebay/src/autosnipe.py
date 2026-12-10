@@ -52,6 +52,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from condition_defects import DEFECT_LABELS, GRADE_FLOOR, GRADE_FLOOR_CODE, below_grade_floor
+
 CONFIG_DEFAULT = Path.home() / ".config" / "comic-autosnipe" / "env"
 DEFAULTS = {
     "AUTOSNIPE_DRY_RUN": "0",
@@ -265,7 +267,11 @@ class Autosnipe:
             defects = item.get("condition_defects") or []
             if defects:
                 d = defects[0]
-                b.skip = f"Grade – seller notes {d.get('code', 'a defect')}: \"{d.get('phrase', '')}\""
+                if d.get("code") == GRADE_FLOOR_CODE:
+                    # BUI-1496: the seller grade is at or below the floor.
+                    b.skip = f"Grade – seller grade \"{d.get('phrase', '')}\" is {GRADE_FLOOR:g} or lower"
+                else:
+                    b.skip = f"Grade – seller notes {d.get('code', 'a defect')}: \"{d.get('phrase', '')}\""
                 b.record = "skipped"
 
     def drop_duplicates(self):
@@ -321,8 +327,11 @@ class Autosnipe:
             return {}
         if not isinstance(data, dict):
             return {}
+        # BUI-1496: a grade cached before the tape / missing-piece check
+        # ("rules" absent) is graded again, so the check runs on it.
         return {k: v for k, v in data.items()
-                if isinstance(v, dict) and (parse_time(v.get("end")) or self.now) > self.now}
+                if isinstance(v, dict) and (parse_time(v.get("end")) or self.now) > self.now
+                and ("skip" in v or v.get("rules"))}
 
     def save_grade_cache(self, cache):
         path = Path(self.cfg["AUTOSNIPE_GRADE_CACHE"])
@@ -337,8 +346,14 @@ class Autosnipe:
     def apply_grade(self, b, entry):
         if "skip" in entry:
             b.skip = f"Grade – {entry['skip']}"
+            if entry.get("record"):
+                b.record = "skipped"
         elif entry["confidence"] == "LOW":
             b.skip = f"Grade – photo grade {entry['grade']} has low confidence"
+        elif below_grade_floor(entry["grade"]):
+            # BUI-1496: the photo grade outranks the seller's.
+            b.skip = f"Grade – photo grade {float(entry['grade']):.1f} is {GRADE_FLOOR:g} or lower"
+            b.record = "skipped"
         else:
             b.photo_grade = b.grade = entry["grade"]
             b.grade_confidence = CONF_MAP.get(entry["confidence"], "medium-low")
@@ -393,11 +408,15 @@ class Autosnipe:
             self.notes.append(f"grade-seats failed (exit {rc}): {last_error_line(err)}")
         for b in books:
             verdict = consensus(report.get(b.item_id))
-            if isinstance(verdict, str):
+            rule = rule_defect(report.get(b.item_id))
+            if rule:
+                entry = {"skip": rule, "record": True}
+                cacheable = True
+            elif isinstance(verdict, str):
                 entry = {"skip": verdict}
                 cacheable = verdict == SPLIT   # a failed grader run is retried next night
             else:
-                entry = {"grade": verdict[0], "confidence": verdict[1]}
+                entry = {"grade": verdict[0], "confidence": verdict[1], "rules": True}
                 cacheable = True
             if cacheable and b.end:
                 cache[b.item_id] = {**entry, "end": b.end.isoformat(),
@@ -549,6 +568,25 @@ def consensus(book):
     conf = min((str(s.get("confidence", "")).upper() for s in seats),
                key=lambda c: CONF_RANK.get(c, 0))
     return grade, conf
+
+
+def rule_defect(book):
+    """BUI-1496: a skip reason when any grader seat saw tape or a missing piece.
+
+    Any one seat is enough: keeping a taped or incomplete book costs real
+    money, a wrong cut costs one book, and the reason quotes the seat.
+    """
+    if not book:
+        return None
+    adj = book.get("adjudicator")
+    # The adjudicator reconciles a split: its block replaces the seats'.
+    for seat in [adj] if adj else [s for s in book.get("seats", []) if not s.get("failed")]:
+        codes = seat.get("rule_defects") or []
+        if codes:
+            label = " and ".join(DEFECT_LABELS.get(c, c) for c in codes)
+            note = (seat.get("rule_note") or "").strip()
+            return f"grader reports {label} in the photos" + (f": \"{note}\"" if note else "")
+    return None
 
 
 def fetch_listings(item_ids):

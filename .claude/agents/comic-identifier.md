@@ -70,9 +70,10 @@ never add, drop or reorder one:
   e.g. `⚠️ Edition: marker:variant`) when the title or item specifics suggest a
   reprint, variant, signed, or later-printed copy. Keep that entry verbatim and never
   drop the row: it is advisory, and the user decides.
-- **Defects** (BUI-919) carries the seller's own condition text classified against the
-  standing buy rule — moisture damage, rust, or a loose/detached staple — with the
-  phrase that fired. `/comic:buy` Step 1.5 drops those rows before FMV, so never
+- **Defects** (BUI-919, BUI-1496) carries the seller's own condition text classified
+  against the standing buy rule — moisture damage, rust, a loose/detached staple, tape,
+  or a missing piece — with the phrase that fired, plus a seller grade of 3.5 or lower
+  (`graded 3.5 or lower`). `/comic:buy` Step 1.5 drops those rows before FMV, so never
   soften, omit or re-word this cell. Blank means the text was scanned and nothing
   matched, most often because the seller wrote no condition note.
 - **Cert / PQ** (BUI-923) carry a slab's certifier plus non-Universal label, and its

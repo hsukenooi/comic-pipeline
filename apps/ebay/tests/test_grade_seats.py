@@ -101,6 +101,51 @@ def test_parse_block_and_scrub():
     assert grade_seats.parse_block("GRADE: 5.0\n") is None
 
 
+@pytest.mark.parametrize("line,codes", [
+    ("RULE DEFECTS: tape – spine, 2 inches", ["tape"]),
+    ("RULE DEFECTS: missing piece – lower right corner, back cover", ["missing_piece"]),
+    ("RULE DEFECTS: tape – inside spine; missing piece – back cover corner",
+     ["tape", "missing_piece"]),
+    ("RULE DEFECTS: none", []),
+    ("RULE DEFECTS: none (minor spine chipping only)", []),
+    ("RULE DEFECTS: no tape, no missing pieces", []),
+    ("RULE DEFECTS: tape – none", []),
+    ("RULE DEFECTS: tape – none; missing piece – none", []),
+    ("RULE DEFECTS: Tape: none visible", []),
+    ("RULE DEFECTS: tape – none; missing piece – lower right corner", ["missing_piece"]),
+    ("", []),
+])
+def test_parse_block_reads_rule_defects(line, codes):
+    """BUI-1496: the grader's tape / missing-piece line, read by the classifier."""
+    text = ("GRADE: 4.0 (VG)\nGRADE RANGE: 3.5-4.5\nCONFIDENCE: MEDIUM\n"
+            "GRADE CAP: none\n" + (line + "\n" if line else "") + "RATIONALE: Worn.\n")
+    b = grade_seats.parse_block(text)
+    assert b["rule_defects"] == codes
+
+
+def _seat(rule_defects=(), rule_note=""):
+    return {"seat": "g1-a", "grade": 4.0, "range": "4.0", "confidence": "MEDIUM", "cap": "",
+            "defect": "", "limits": "", "rule_defects": list(rule_defects), "rule_note": rule_note}
+
+
+def _report(seats, adjudicator=None):
+    return {"books": [{"item_id": "101", "comic": "Comic 1", "seats": seats, "split": 1.0,
+                       "adjudicator": adjudicator, "adjudicator_failed": False, "policy": None}],
+            "usage": []}
+
+
+def test_render_prints_the_rule_defects_line():
+    out = grade_seats.render(_report([_seat(["tape"], "tape – spine"), _seat()]))
+    assert "Rule defects (BUI-1496, cut the book): tape – spine" in out
+    assert "Rule defects" not in grade_seats.render(_report([_seat(), _seat()]))
+
+
+def test_render_trusts_the_adjudicator_over_a_seat():
+    adj = dict(_seat(), findings=[])
+    out = grade_seats.render(_report([_seat(["tape"], "tape – spine"), _seat()], adjudicator=adj))
+    assert "Rule defects" not in out
+
+
 def test_parse_envelope_usage_and_errors(tmp_path):
     good = tmp_path / "ok.json"
     usage = {"a": {"outputTokens": 7, "cacheReadInputTokens": 70, "cacheCreationInputTokens": 1},

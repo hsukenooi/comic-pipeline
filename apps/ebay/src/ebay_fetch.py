@@ -22,7 +22,12 @@ from comic_identity import (
     confident_cover_year, identify_comic, slab_edition_reason,
 )
 from comic_identity_year import _all_title_years
-from condition_defects import format_defect_cell, html_to_text, listing_defect_findings
+from condition_defects import (
+    format_defect_cell,
+    grade_floor_finding,
+    html_to_text,
+    listing_defect_findings,
+)
 
 
 def _version_string() -> str:
@@ -83,7 +88,8 @@ GRADE_PATTERN = re.compile(
 # Matches bare inline grades: "NM Gem", "VF+ Cond", "FVF beauty", "Fine+"
 # Uses word boundary to avoid false positives inside other words.
 GRADE_BARE_PATTERN = re.compile(
-    r"(?<!\w)(" + _GRADE_ABBREVS + r")(?!\w)",
+    # (?<!#): "#1.5" is an issue number, not a grade (BUI-1496).
+    r"(?<![\w#])(" + _GRADE_ABBREVS + r")(?!\w)",
     re.IGNORECASE,
 )
 
@@ -1033,6 +1039,16 @@ def parse_item(data):
         grade_source = "missing"
         grade_from_description = None
     variant = extract_variant(item_specifics_raw, title)
+
+    # BUI-1496: the grade floor rides the same findings list, so every gate
+    # that reads `condition_defects` (the Defects column, /comic:buy Step 1.5,
+    # comic-autosnipe) cuts a book graded 3.5 or lower and prints why. Only
+    # the stated grade (item specifics, title, or slab): the description
+    # grade comes from `shortDescription`, which is store boilerplate, and a
+    # template sentence would cut a whole store. Slabs included.
+    floor = grade_floor_finding(grade)
+    if floor:
+        condition_defects.append(floor)
 
     # eBay's generic condition labels (e.g. "Brand New", "Like New") are
     # misleading for collectibles like comics where actual grading applies.
