@@ -101,6 +101,24 @@ def test_parse_block_and_scrub():
     assert grade_seats.parse_block("GRADE: 5.0\n") is None
 
 
+@pytest.mark.parametrize("line,codes", [
+    ("RULE DEFECTS: tape – spine, 2 inches", ["tape"]),
+    ("RULE DEFECTS: missing piece – lower right corner, back cover", ["missing_piece"]),
+    ("RULE DEFECTS: tape – inside spine; missing piece – back cover corner",
+     ["tape", "missing_piece"]),
+    ("RULE DEFECTS: none", []),
+    ("RULE DEFECTS: none (minor spine chipping only)", []),
+    ("RULE DEFECTS: no tape, no missing pieces", []),
+    ("", []),
+])
+def test_parse_block_reads_rule_defects(line, codes):
+    """BUI-1496: the grader's tape / missing-piece line, read by the classifier."""
+    text = ("GRADE: 4.0 (VG)\nGRADE RANGE: 3.5-4.5\nCONFIDENCE: MEDIUM\n"
+            "GRADE CAP: none\n" + (line + "\n" if line else "") + "RATIONALE: Worn.\n")
+    b = grade_seats.parse_block(text)
+    assert b["rule_defects"] == codes
+
+
 def test_parse_envelope_usage_and_errors(tmp_path):
     good = tmp_path / "ok.json"
     usage = {"a": {"outputTokens": 7, "cacheReadInputTokens": 70, "cacheCreationInputTokens": 1},

@@ -2622,6 +2622,39 @@ class TestApplyConditionDefectGate:
         assert clean == []
         assert dropped[0]["condition_defects"][0]["source"] == "title"
 
+    @pytest.mark.parametrize("title,grade,dropped_ok", [
+        ("Amazing Spider-Man #300 VG- (3.5)", None, True),
+        ("Amazing Spider-Man #300 GD", None, True),
+        ("Amazing Spider-Man #300 VG 4.0", None, False),
+        ("Amazing Spider-Man #300", None, False),
+        ("Amazing Spider-Man #300 CGC 3.0", 3.0, True),
+    ])
+    def test_grade_floor_drops_a_low_title_or_slab_grade(self, monkeypatch, capsys,
+                                                         title, grade, dropped_ok):
+        """BUI-1496: 3.5 or lower is cut; no grade is kept for the grader."""
+        monkeypatch.setattr(
+            seller_scan, "get_condition_texts",
+            lambda item_id, token, base_url: (None, None),
+        )
+        match = dict(self._match(title=title), grade=grade)
+        clean, dropped = seller_scan.apply_condition_defect_gate([match], "tok", "http://x")
+        if dropped_ok:
+            assert clean == []
+            assert dropped[0]["condition_defects"][-1]["code"] == "grade_floor"
+            assert "graded 3.5 or lower" in capsys.readouterr().err
+        else:
+            assert clean == [match] and dropped == []
+
+    def test_tape_in_condition_note_drops(self, monkeypatch):
+        monkeypatch.setattr(
+            seller_scan, "get_condition_texts",
+            lambda item_id, token, base_url: ("VG, spine tape", None),
+        )
+        clean, dropped = seller_scan.apply_condition_defect_gate(
+            [self._match()], "tok", "http://x",
+        )
+        assert clean == [] and dropped[0]["condition_defects"][0]["code"] == "tape"
+
     def test_mixed_batch_only_drops_the_defective_one(self, monkeypatch):
         by_item = {
             "1": "VG condition, rusty staple",

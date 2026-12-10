@@ -215,9 +215,9 @@ A candidate that was **never verified** (timeout/transport failure) is not the s
 
 Full rationale for why a second verifier is redundant, and why false positives leak at this specific seam: `docs/solutions/workflow-issues/seller-scan-verification-batching-seen-tracking-rationale.md`.
 
-## Condition-defect gate (BUI-919/BUI-968)
+## Condition-defect gate (BUI-919/BUI-968/BUI-1496)
 
-Hsu Ken's standing buy rule (2026-09-16): never carry a comic to purchase whose seller-disclosed condition text names **moisture damage**, **rust**, or a **loose/detached staple** — at any price and any stated grade. `/comic:buy` Step 1.5 already enforces this on the identify table; BUI-968 extends the same rule here so a defective listing never reaches `/comic:buy` in the first place.
+Hsu Ken's standing buy rule (2026-09-16): never carry a comic to purchase whose seller-disclosed condition text names **moisture damage**, **rust**, or a **loose/detached staple** — at any price and any stated grade. BUI-1496 (2026-12-10) adds **tape** and a **missing piece** (edge chipping is not one), and a **grade floor**: a slab grade, or a grade in the title, of 3.5 or lower is dropped as `grade_floor`. A title with no grade is kept. `/comic:buy` Step 1.5 already enforces this on the identify table; BUI-968 extends the same rule here so a defective listing never reaches `/comic:buy` in the first place.
 
 The gate runs on the **final verified matches only** (after the Claude pass above) — one extra eBay call per match to fetch the seller's condition text (disk-cached 7 days, so a repeat scan of the same listing costs nothing), scanned along with the title by the same classifier Step 1.5 uses (`apps/ebay/src/condition_defects.py`). A match naming a defect never reaches `matches`.
 

@@ -38,14 +38,15 @@ table as-is; five column groups carry weight downstream:
   forwarding rule.
 - **Current Price / Bids** — carried forward for `/comic:buy` Steps 4–5; Step 4
   owns the no-re-fetch rule (BUI-359).
-- **Defects (BUI-919)** — the seller's own condition text, classified against the
-  standing buy rule: moisture damage, rust, or a loose/detached staple. A non-blank
+- **Defects (BUI-919, BUI-1496)** — the seller's own condition text, classified against
+  the standing buy rule: moisture damage, rust, a loose/detached staple, tape, or a
+  missing piece (edge chipping is not one), plus a seller grade of 3.5 or lower. A non-blank
   cell names the defect and quotes the phrase that fired
   (`⚠️ rust: "rusty staple"`); a blank cell means the text was scanned and nothing
   matched — most often because the seller wrote no condition note at all, so it is
   not a clean bill of health. `--json` carries the same finding as
   `condition_defects` (a list of `{code, phrase, source}`, `code` ∈ `moisture` /
-  `rust` / `loose_staple`, `source` ∈ `condition_description` / `title` / `description` (full item description); an empty
+  `rust` / `loose_staple` / `tape` / `missing_piece` / `grade_floor`, `source` ∈ `condition_description` / `title` / `description` (full item description) / `grade` (the floor); an empty
   list means "scanned, nothing found") plus the raw note as
   `condition_description`. `/comic:buy` Step 1.5 drops these rows before FMV;
   standalone, surface the column and let the user decide. Plain "staining",

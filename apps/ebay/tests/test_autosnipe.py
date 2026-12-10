@@ -141,6 +141,11 @@ def test_timing_skip_within_min_hours(tmp_path):
     ("Batman #227 (1970)", {"listing_type": "BIN"}, "Identify – Buy It Now"),
     ("Batman #227 (1970)", {"condition_defects": [{"code": "rust", "phrase": "rusty staple"}]},
      "Grade – seller notes rust"),
+    ("Batman #227 (1970)", {"condition_defects": [{"code": "tape", "phrase": "spine tape"}]},
+     "Grade – seller notes tape"),
+    ("Batman #227 (1970)",
+     {"condition_defects": [{"code": "grade_floor", "phrase": "VG-", "source": "grade"}]},
+     'Grade – seller grade "VG-" is 3.5 or lower'),
 ])
 def test_identify_and_defect_gates(tmp_path, title, extra, reason):
     fake = Fake(watch("1"), {"1": listing("1", title, **extra)})
@@ -312,6 +317,56 @@ def test_only_real_verdicts_are_cached(tmp_path, seat, cached):
     s.execute()
     assert by_id(s)["1"].skip.startswith("Grade")
     assert ("1" in json.loads((tmp_path / "grades.json").read_text())) is cached
+
+
+@pytest.mark.parametrize("grade,cut", [(3.5, True), (3.0, True), (4.0, False)])
+def test_photo_grade_floor(tmp_path, grade, cut):
+    """BUI-1496: a photo grade at or below 3.5 is cut, and recorded as decided."""
+    seat = {"seats": [], "policy": {"consensus": {"grade": grade, "confidence": "MEDIUM"}}}
+    s = make(Fake(watch("1"), ungraded("1"), seats={"1": seat}), tmp_path, AUTOSNIPE_DRY_RUN=1)
+    s.execute()
+    b = by_id(s)["1"]
+    if cut:
+        assert b.skip == f"Grade – photo grade {grade:.1f} is 3.5 or lower" and b.record == "skipped"
+    else:
+        assert not b.skip
+
+
+def test_photo_floor_applies_to_a_cached_grade(tmp_path):
+    (tmp_path / "grades.json").write_text(json.dumps(
+        {"1": {"grade": 3.0, "confidence": "HIGH", "end": iso(96)}}))
+    fake = Fake(watch("1"), ungraded("1"))
+    s = make(fake, tmp_path, AUTOSNIPE_DRY_RUN=1)
+    s.execute()
+    assert grade_calls(fake) == []
+    assert by_id(s)["1"].skip == "Grade – photo grade 3.0 is 3.5 or lower"
+
+
+@pytest.mark.parametrize("seats", [
+    [{"grade": 6.0, "confidence": "HIGH", "rule_defects": ["tape"], "rule_note": "tape – spine"},
+     {"grade": 6.0, "confidence": "HIGH", "rule_defects": []}],
+    [{"grade": 6.0, "confidence": "HIGH", "rule_defects": []},
+     {"grade": 6.0, "confidence": "HIGH", "rule_defects": ["missing_piece"],
+      "rule_note": "missing piece – back cover corner"}],
+])
+def test_any_seat_reporting_tape_or_a_missing_piece_cuts_the_book(tmp_path, seats):
+    s = make(Fake(watch("1"), ungraded("1"), seats={"1": {"seats": seats}}), tmp_path)
+    s.execute()
+    b = by_id(s)["1"]
+    assert b.skip.startswith("Grade – grader reports ") and "in the photos" in b.skip
+    assert b.record == "skipped"
+    cached = json.loads((tmp_path / "grades.json").read_text())["1"]
+    assert cached["skip"].startswith("grader reports ")
+
+
+def test_a_failed_seat_rule_note_is_ignored(tmp_path):
+    seats = [{"failed": True, "rule_defects": ["tape"]},
+             {"grade": 6.0, "confidence": "HIGH", "rule_defects": []},
+             {"grade": 6.0, "confidence": "HIGH", "rule_defects": []}]
+    s = make(Fake(watch("1"), ungraded("1"), seats={"1": {"seats": seats}}), tmp_path,
+             AUTOSNIPE_DRY_RUN=1)
+    s.execute()
+    assert not by_id(s)["1"].skip
 
 
 def test_expired_cache_entries_are_pruned(tmp_path):

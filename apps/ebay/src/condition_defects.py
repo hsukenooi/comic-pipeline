@@ -8,20 +8,34 @@ merely looking bad: moisture keeps spreading and reaches neighbouring books,
 staple rust stains the paper around it and transfers, and a book whose staple
 no longer holds will not hold its grade either.
 
-The three codes this module emits:
+BUI-1496 (2026-12-10) extends the rule: he does not want books with **tape**
+or **missing pieces** either, and adds a **grade floor** — any book graded
+3.5 or lower is cut. A grade alone cannot enforce the first two (the 4.0 VG
+definition still allows minor tape and a 1/4" missing piece), so they are
+codes here, and the floor is :func:`below_grade_floor`.
+
+The codes this module emits:
 
 - ``moisture`` — water/moisture damage ("water damage", "water stain", "water
   ring", "moisture", "mildew", "tide line", ...).
 - ``rust`` — any rust ("rusty staple", "rust migration", "rust stains").
 - ``loose_staple`` — a staple that is loose, detached, missing or pulling.
+- ``tape`` — tape on the book ("spine tape", "taped tear", "tape residue").
+  Tape on a bag, board or shipping package does not count.
+- ``missing_piece`` — a named missing piece or chunk, a cut coupon or value
+  stamp, a missing page, centerfold or cover. **Edge chipping does not
+  count** ("minor spine chipping", "chipped edges"): Hsu Ken's call,
+  2026-12-10. Bare "missing" never fires ("The Missing Link").
+
+Plus ``grade_floor``, which no text pattern emits: callers add it with
+:func:`grade_floor_finding` when the seller's stated grade is 3.5 or lower.
 
 **Out of scope, deliberately.** Plain "staining", "foxing" and "tanning" are
 *not* triggers. The seller whose listings motivated this rule writes "moisture
 damage" / "moisture stains" when they mean water and plain "staining"
 otherwise, so the separate vocabulary *is* the signal — collapsing them would
-drop every mildly-stained vintage book in the wish list. So are spine tape, a
-spine split, and a missing piece of cover: those are graded by eye, not by
-this gate.
+drop every mildly-stained vintage book in the wish list. So is a spine split:
+that is graded by eye, not by this gate.
 
 Precision (BUI-668 is this exact class one path over: a bare ``restored``
 token matched inside ``unrestored`` and dropped the comps it most wanted to
@@ -48,6 +62,8 @@ on sight rather than one that disappears.
 import html
 import re
 
+from grade_tokens import _LETTER_PATTERNS, _NUMERIC_GRADE_RE
+
 __all__ = [
     "html_to_text",
     "DEFECT_CODES",
@@ -55,22 +71,38 @@ __all__ = [
     "detect_condition_defects",
     "listing_defect_findings",
     "format_defect_cell",
+    "GRADE_FLOOR",
+    "grade_value",
+    "below_grade_floor",
+    "grade_floor_finding",
 ]
 
 MOISTURE = "moisture"
 RUST = "rust"
 LOOSE_STAPLE = "loose_staple"
+TAPE = "tape"
+MISSING_PIECE = "missing_piece"
+#: Not a text code: a finding a caller adds when the stated grade is at or
+#: below :data:`GRADE_FLOOR` (BUI-1496). See :func:`grade_floor_finding`.
+GRADE_FLOOR_CODE = "grade_floor"
 
 #: Emission order for codes, so a caller's output is stable regardless of
 #: where in the text each hit happened to appear.
-DEFECT_CODES = (MOISTURE, RUST, LOOSE_STAPLE)
+DEFECT_CODES = (MOISTURE, RUST, LOOSE_STAPLE, TAPE, MISSING_PIECE)
 
 #: Short human phrases for printing a drop reason.
 DEFECT_LABELS = {
     MOISTURE: "moisture damage",
     RUST: "rust",
     LOOSE_STAPLE: "loose/detached staple",
+    TAPE: "tape",
+    MISSING_PIECE: "missing piece",
+    GRADE_FLOOR_CODE: "graded 3.5 or lower",
 }
+
+#: BUI-1496: any book graded at or below this is cut, raw or slabbed. A
+#: listing with no grade is NOT cut by the floor; it goes to the grader.
+GRADE_FLOOR = 3.5
 
 # --- moisture -------------------------------------------------------------
 # Bare "water" never fires on its own ("Waterworld", "water colour cover"); it
@@ -156,6 +188,61 @@ _COVER_DETACHED_RE = re.compile(
     \b(?:
         covers \s+ (?: detached | re-?attached | only\s+attached )
       | (?:detached | re-?attach\w*) \s+ (?:the\s+|both\s+)? (?:(?:front|back|outer)\s+)? covers
+    )\b
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+# --- tape (BUI-1496) --------------------------------------------------------
+# Word-boundary anchored so "tapestry", "tapered" and "videotape" stay out.
+_TAPE_RE = re.compile(r"\b(?:re-?)?tap(?:e|ed|es|ing)\b", re.IGNORECASE)
+
+#: A clause that names packaging or media is about the bag, board, mailer or
+#: a VHS tape, not the book: "bag taped shut", "taped between cardboard".
+_TAPE_NOT_BOOK_RE = re.compile(
+    r"""
+    \b(?:
+        bag | bags | bagged | board | boards | boarded | cardboard
+      | sleeve\w* | mylar\w* | top[\s-]*loader\w* | toploader\w*
+      | ship\w* | packag\w* | packed | packing | box | boxes | boxed
+      | envelope\w* | mailer\w* | parcel\w*
+      | vhs | video\w* | cassette\w* | audio\w* | measur\w*
+    )\b
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+# --- missing piece (BUI-1496) -----------------------------------------------
+# A named part has to sit next to the defect word. Bare "missing" never fires
+# ("The Missing Link"), and neither does chipping in any form: "minor spine
+# chipping" and "chipped edges" are graded by eye (Hsu Ken, 2026-12-10).
+_PART = r"""
+    (?: pieces? | chunks? | corners?
+      | pages? | interior\s+pages? | centerfold | centrefold | center\s+fold
+      | coupons? | (?:marvel\s+)?value\s+stamps? | mvs
+      | (?:front\s+|back\s+|outer\s+)?covers?
+    )
+"""
+_STAMP = r"(?:coupons? | (?:marvel\s+)?value\s+stamps? | mvs)"
+_MISSING_PIECE_RE = re.compile(
+    r"""
+    \b(?:
+        # "missing a small piece", "missing back cover", "missing centerfold"
+        missing \s+ (?:(?:a|an|the|its|one|two|three|some|several|small|tiny
+                        |large|big|little|\d+)\s+){0,3}
+        """ + _PART + r"""
+        # "piece missing", "pages are missing", "chunk gone", "coupon removed"
+      | """ + _PART + r""" \s+
+        (?:(?:is|are|was|were|has\s+been|have\s+been)\s+)?
+        (?:missing | gone | absent | removed | torn\s+(?:out|off|away)
+          | ripped\s+(?:out|off) | cut\s+out | clipped\s+out)
+        # "coupon cut" / "value stamp clipped": cut alone only for these,
+        # so a miscut "cover cut crooked" stays clean.
+      | """ + _STAMP + r""" \s+
+        (?:(?:is|are|was|were|has\s+been|have\s+been)\s+)? (?:cut | clipped)
+      | (?:cut | clipped) \s+ (?:out\s+)? """ + _STAMP + r"""
+      | chunk \s+ (?:out|torn|taken|cut)
+      | coverless
     )\b
     """,
     re.IGNORECASE | re.VERBOSE,
@@ -293,6 +380,19 @@ def _findings(text):
                     continue
                 hits[code].append(_phrase(clause, match.start(), match.end()))
 
+        if not _TAPE_NOT_BOOK_RE.search(clause):
+            for match in _TAPE_RE.finditer(clause):
+                if _is_negated(text, span_start + match.start(), span_start + match.end()):
+                    continue
+                hits[TAPE].append(_phrase(clause, match.start(), match.end()))
+                break
+
+        for match in _MISSING_PIECE_RE.finditer(clause):
+            if _is_negated(text, span_start + match.start(), span_start + match.end()):
+                continue
+            hits[MISSING_PIECE].append(_phrase(clause, match.start(), match.end()))
+            break
+
         for match in _COVER_DETACHED_RE.finditer(clause):
             if _is_negated(text, span_start + match.start(), span_start + match.end()):
                 continue
@@ -405,3 +505,58 @@ def format_defect_cell(findings):
         if part not in parts:
             parts.append(part)
     return "; ".join(parts)
+
+
+def grade_value(grade):
+    """A CGC-scale number for a stated grade, or None when there is none.
+
+    Takes a number (a photo or slab grade) or a seller's grade text ("VG-",
+    "GD/VG", "Very Good 4.0", "3.5"). Unparseable text is None, never a
+    guess, so a listing whose grade cannot be read goes to the grader rather
+    than being cut by the floor.
+    """
+    if grade is None or isinstance(grade, bool):
+        return None
+    if isinstance(grade, (int, float)):
+        value = float(grade)
+        return value if 0.5 <= value <= 10.0 else None
+    if not isinstance(grade, str) or not grade.strip():
+        return None
+    try:
+        value = float(grade.strip())
+    except ValueError:
+        value = None
+    if value is not None:
+        return value if 0.5 <= value <= 10.0 else None
+    m = _NUMERIC_GRADE_RE.search(grade)
+    if m:
+        value = float(m.group(1))
+        if 0.5 <= value <= 10.0:
+            return value
+    for pattern, value in _LETTER_PATTERNS:
+        if pattern.search(grade):
+            return value
+    # identify's abbreviation list includes PR, which the letter table spells
+    # out only as "poor".
+    if re.fullmatch(r"\s*\(?pr[+-]?\)?\s*", grade, re.IGNORECASE):
+        return 0.5
+    return None
+
+
+def below_grade_floor(grade):
+    """True when ``grade`` is at or below :data:`GRADE_FLOOR` (BUI-1496).
+
+    None or unparseable is False: a listing with no grade is not cut here.
+    """
+    value = grade_value(grade)
+    return value is not None and value <= GRADE_FLOOR
+
+
+def grade_floor_finding(grade, source="grade"):
+    """A ``{"code", "phrase", "source"}`` finding for a grade at or below the
+    floor, shaped like :func:`listing_defect_findings` entries so every
+    caller prints and drops it the same way. None when the grade passes.
+    """
+    if not below_grade_floor(grade):
+        return None
+    return {"code": GRADE_FLOOR_CODE, "phrase": str(grade).strip(), "source": source}

@@ -120,6 +120,7 @@ GRADE RANGE: [plausible span given coverage, e.g. "5.0–6.0 VG/FN–FN"; may eq
 CONFIDENCE: HIGH | MEDIUM | MEDIUM-LOW | LOW — driven by coverage (state the one-line reason, e.g. "MEDIUM-LOW: 2 cover photos, no spine/interior/edge")
 SELLER-GRADE CHECK: [seller-stated grade vs. your grade and the gap, e.g. "seller VF- (7.5) vs. mine 6.5 — within 1.5, no named defect required"; if ≥2-grade gap, name the defect justifying it; "none stated" if the seller gave no grade]
 GRADE CAP: [defect that sets the ceiling, e.g. "spine split ~1/4" caps at 6.0 FN" — or "none" if no single cap applies]
+RULE DEFECTS: [BUI-1496: tape on the book or a missing piece, seen in the photos or disclosed by the seller, written as "tape – <where>" and/or "missing piece – <where>"; a cut coupon or value stamp, a missing page, centerfold, or cover counts as a missing piece; edge chipping and tape on a bag or board do not; "none" if neither]
 SIGNATURE/CREDIT CHECK: [if any signature-like or credit text is visible, classify per the PRINT-LAYER RULE: "printed/facsimile — no effect", "authentic post-print autograph — writing defect", or "uncertain → treated as print-layer, not capped". State "none visible" if none.]
 KEY DEFECTS OBSERVED (per-zone enumeration; tag any mark print-layer/post-print/uncertain):
 - [front cover: ...]

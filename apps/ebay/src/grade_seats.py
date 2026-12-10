@@ -40,7 +40,7 @@ import threading
 import time
 from pathlib import Path
 
-from condition_defects import html_to_text
+from condition_defects import MISSING_PIECE, TAPE, detect_condition_defects, html_to_text
 
 MODEL = "claude-fable-5-1"
 HARNESS = (
@@ -113,6 +113,16 @@ def _unbold_labels(text):
     return re.sub(r"^(GRADE:[ \t]*)[*_]{1,3}(?=\d)", r"\1", text, flags=re.M)
 
 
+def rule_defects(field):
+    """Tape and missing-piece codes a seat named on its RULE DEFECTS line (BUI-1496).
+
+    Read through the same classifier as the seller's text, so "none", "no tape"
+    and edge chipping stay clean. An absent line is an empty list.
+    """
+    codes, _ = detect_condition_defects(field or "")
+    return [c for c in codes if c in (TAPE, MISSING_PIECE)]
+
+
 def parse_block(text):
     """Parse one OUTPUT FORMAT block; None when a required field is missing."""
     original, text = text, _unbold_labels(text)
@@ -126,6 +136,7 @@ def parse_block(text):
     cap = _field(text, "GRADE CAP")
     parts = [x for x in (cap if cap.lower() != "none" else "", sentence) if x]
     conf = _field(text, "CONFIDENCE")
+    rule = _field(text, "RULE DEFECTS")
     return {
         "grade": float(m.group(1)),
         "range": _field(text, "GRADE RANGE"),
@@ -133,6 +144,8 @@ def parse_block(text):
         "cap": cap,
         "defect": _scrub("; ".join(parts))[:240],
         "limits": _field(text, "PHOTO LIMITATIONS")[:240],
+        "rule_defects": rule_defects(rule),
+        "rule_note": rule[:240],
         "raw": original.strip(),
     }
 
@@ -814,6 +827,9 @@ def render(report):
         else:
             out.append("Adjudicated: no")
         src = ([adj] if adj else []) + bk["seats"]
+        rule = next((s["rule_note"] for s in src if s.get("rule_defects")), "")
+        if rule:
+            out.append(f"Rule defects (BUI-1496, cut the book): {rule}")
         limits = next((s["limits"] for s in src if s.get("limits")), "")
         if limits:
             out.append(f"Caveats: {limits}")
