@@ -52,6 +52,11 @@ keep). Three traps are closed here and pinned by tests:
    intact" carry no defect term at all, so the staple rule never fires on
    them; and the defect term has to sit in the *same clause* as the staple
    word, so "pieces missing back cover, staples intact" stays clean too.
+4. **Store templates (BUI-1496).** The full description is scanned, and a
+   store repeats its template on every listing. ``tape`` and
+   ``missing_piece`` also skip a negated "or" list ("No restoration, tape or
+   missing pieces"), policy text ("will be noted", "never"), and a
+   structured "none" ("Tape: none"), so one sentence cannot drop a store.
 
 The asymmetry that sets the dial: a defective listing kept wrongly costs real
 money, a clean listing dropped wrongly costs one book — and every drop is
@@ -103,6 +108,12 @@ DEFECT_LABELS = {
 #: BUI-1496: any book graded at or below this is cut, raw or slabbed. A
 #: listing with no grade is NOT cut by the floor; it goes to the grader.
 GRADE_FLOOR = 3.5
+
+#: The CGC numeric scale. A number off it is not a grade.
+_CGC_SCALE = frozenset((
+    0.5, 1.0, 1.5, 1.8, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5,
+    7.0, 7.5, 8.0, 8.5, 9.0, 9.2, 9.4, 9.6, 9.8, 9.9, 10.0,
+))
 
 # --- moisture -------------------------------------------------------------
 # Bare "water" never fires on its own ("Waterworld", "water colour cover"); it
@@ -197,20 +208,42 @@ _COVER_DETACHED_RE = re.compile(
 # Word-boundary anchored so "tapestry", "tapered" and "videotape" stay out.
 _TAPE_RE = re.compile(r"\b(?:re-?)?tap(?:e|ed|es|ing)\b", re.IGNORECASE)
 
-#: A clause that names packaging or media is about the bag, board, mailer or
-#: a VHS tape, not the book: "bag taped shut", "taped between cardboard".
+#: A clause that names a holder or media is about the bag, board, mailer or a
+#: VHS tape, not the book: "bag taped shut", "taped between cardboard".
+#: "Packing tape" / "shipping tape" are kinds of tape, so they are not here.
 _TAPE_NOT_BOOK_RE = re.compile(
     r"""
     \b(?:
         bag | bags | bagged | board | boards | boarded | cardboard
       | sleeve\w* | mylar\w* | top[\s-]*loader\w* | toploader\w*
-      | ship\w* | packag\w* | packed | packing | box | boxes | boxed
-      | envelope\w* | mailer\w* | parcel\w*
+      | box | boxes | boxed | envelope\w* | mailer\w* | parcel\w*
       | vhs | video\w* | cassette\w* | audio\w* | measur\w*
     )\b
     """,
     re.IGNORECASE | re.VERBOSE,
 )
+
+#: ...unless the clause also names a part of the book: "tape residue on back
+#: cover from old bag" is tape on the book.
+_BOOK_PART_RE = re.compile(
+    r"\b(?:covers?|spine|pages?|interior|centerfold|centrefold|corners?|edges?|staples?)\b",
+    re.IGNORECASE,
+)
+
+#: Store policy and conditional text, not a report of this copy: "any tape or
+#: missing pieces will be noted", "tape is never used on our books". Judged on
+#: the whole sentence, since "or" splits clauses.
+_HEDGE_RE = re.compile(
+    r"\b(?:if\s+any|unless|never|will\s+be|would\s+be|noted|disclosed|described)\b",
+    re.IGNORECASE,
+)
+
+#: A negated list that runs past a comma: "No restoration, tape or missing
+#: pieces". The sentence opens with a negator and lists with "or".
+_SENTENCE_RE = re.compile(r"[^.;!?\n]+")
+_NEG_LIST_HEAD_RE = re.compile(
+    r"^\W*(?:no|not|never|without|free\s+(?:of|from))\b", re.IGNORECASE)
+_REVERSAL_RE = re.compile(r"\b(?:but|though|however|yet|except)\b", re.IGNORECASE)
 
 # --- missing piece (BUI-1496) -----------------------------------------------
 # A named part has to sit next to the defect word. Bare "missing" never fires
@@ -234,8 +267,13 @@ _MISSING_PIECE_RE = re.compile(
         # "piece missing", "pages are missing", "chunk gone", "coupon removed"
       | """ + _PART + r""" \s+
         (?:(?:is|are|was|were|has\s+been|have\s+been)\s+)?
-        (?:missing | gone | absent | removed | torn\s+(?:out|off|away)
-          | ripped\s+(?:out|off) | cut\s+out | clipped\s+out)
+        (?:missing | gone | absent
+          | removed(?!\s+from\s+(?:the\s+|its\s+)?(?:bag|sleeve|mylar|slab|case|board))
+          | torn\s+(?:out|off|away) | ripped\s+(?:out|off) | cut\s+out | clipped\s+out)
+        # "piece out of back cover", "small piece torn from cover"
+      | (?:pieces? | chunks?) \s+
+        (?: out\s+of(?!\s+(?:print|stock))
+          | (?:torn|ripped|cut|taken|missing)\s+(?:out\s+of|from|off) )
         # "coupon cut" / "value stamp clipped": cut alone only for these,
         # so a miscut "cover cut crooked" stays clean.
       | """ + _STAMP + r""" \s+
@@ -263,8 +301,12 @@ _NEGATOR_RE = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 
-#: A trailing "-free" / " free" negates the token it follows ("rust-free").
-_TRAILING_FREE_RE = re.compile(r"^[\s-]*free\b", re.IGNORECASE)
+#: A trailing "-free" / " free" negates the token it follows ("rust-free"),
+#: and so does a structured "none" ("Tape: none", "missing piece \u2013 none").
+_TRAILING_FREE_RE = re.compile(
+    r"^(?:[\s-]*free\b|\s*[:\u2013\u2014-]+\s*(?:none|no|n/?a|not\s+(?:seen|visible|observed))\b)",
+    re.IGNORECASE,
+)
 
 #: Where a negation stops reaching. Punctuation ends it, and so does a
 #: polarity-reversing conjunction ("no water damage BUT rust present" is a
@@ -307,7 +349,31 @@ def _is_negated(text, start, end):
         window = window[last_boundary:]
     if _NEGATOR_RE.search(window):
         return True
-    return bool(_TRAILING_FREE_RE.match(text[end:end + 12]))
+    return bool(_TRAILING_FREE_RE.match(text[end:end + 24]))
+
+
+def _in_negated_list(text, start):
+    """True when ``start`` sits in a sentence like "No restoration, tape or
+    missing pieces": opened by a negator, listing with "or", no reversal.
+
+    Store boilerplate in the full description reads this way on every
+    listing, so without it one template sentence drops a whole store.
+    """
+    for m in _SENTENCE_RE.finditer(text):
+        if m.start() <= start < m.end():
+            sentence = m.group(0)
+            return bool(_NEG_LIST_HEAD_RE.match(sentence)
+                        and re.search(r"\bor\b", sentence, re.IGNORECASE)
+                        and not _REVERSAL_RE.search(sentence))
+    return False
+
+
+def _new_code_skipped(text, clause, start, end):
+    """The extra BUI-1496 precision guards for ``tape`` and ``missing_piece``."""
+    sentence = next((m.group(0) for m in _SENTENCE_RE.finditer(text)
+                     if m.start() <= start < m.end()), clause)
+    return (_is_negated(text, start, end) or _in_negated_list(text, start)
+            or bool(_HEDGE_RE.search(sentence)))
 
 
 def _clause_spans(text):
@@ -380,15 +446,17 @@ def _findings(text):
                     continue
                 hits[code].append(_phrase(clause, match.start(), match.end()))
 
-        if not _TAPE_NOT_BOOK_RE.search(clause):
+        if not _TAPE_NOT_BOOK_RE.search(clause) or _BOOK_PART_RE.search(clause):
             for match in _TAPE_RE.finditer(clause):
-                if _is_negated(text, span_start + match.start(), span_start + match.end()):
+                if _new_code_skipped(text, clause, span_start + match.start(),
+                                     span_start + match.end()):
                     continue
                 hits[TAPE].append(_phrase(clause, match.start(), match.end()))
                 break
 
         for match in _MISSING_PIECE_RE.finditer(clause):
-            if _is_negated(text, span_start + match.start(), span_start + match.end()):
+            if _new_code_skipped(text, clause, span_start + match.start(),
+                                 span_start + match.end()):
                 continue
             hits[MISSING_PIECE].append(_phrase(clause, match.start(), match.end()))
             break
@@ -527,19 +595,15 @@ def grade_value(grade):
     except ValueError:
         value = None
     if value is not None:
-        return value if 0.5 <= value <= 10.0 else None
+        return value if value in _CGC_SCALE else None
     m = _NUMERIC_GRADE_RE.search(grade)
     if m:
         value = float(m.group(1))
-        if 0.5 <= value <= 10.0:
-            return value
+        # Off-scale numbers ("1.1", a point-one issue) are not grades.
+        return value if value in _CGC_SCALE else None
     for pattern, value in _LETTER_PATTERNS:
         if pattern.search(grade):
             return value
-    # identify's abbreviation list includes PR, which the letter table spells
-    # out only as "poor".
-    if re.fullmatch(r"\s*\(?pr[+-]?\)?\s*", grade, re.IGNORECASE):
-        return 0.5
     return None
 
 

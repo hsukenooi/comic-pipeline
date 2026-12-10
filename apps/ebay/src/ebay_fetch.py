@@ -88,7 +88,8 @@ GRADE_PATTERN = re.compile(
 # Matches bare inline grades: "NM Gem", "VF+ Cond", "FVF beauty", "Fine+"
 # Uses word boundary to avoid false positives inside other words.
 GRADE_BARE_PATTERN = re.compile(
-    r"(?<!\w)(" + _GRADE_ABBREVS + r")(?!\w)",
+    # (?<!#): "#1.5" is an issue number, not a grade (BUI-1496).
+    r"(?<![\w#])(" + _GRADE_ABBREVS + r")(?!\w)",
     re.IGNORECASE,
 )
 
@@ -1041,10 +1042,11 @@ def parse_item(data):
 
     # BUI-1496: the grade floor rides the same findings list, so every gate
     # that reads `condition_defects` (the Defects column, /comic:buy Step 1.5,
-    # comic-autosnipe) cuts a book graded 3.5 or lower and prints why. The
-    # seller grade is what autosnipe and the grader treat as one: the stated
-    # grade, else the one parsed from the description. Slabs included.
-    floor = grade_floor_finding(grade if grade is not None else grade_from_description)
+    # comic-autosnipe) cuts a book graded 3.5 or lower and prints why. Only
+    # the stated grade (item specifics, title, or slab): the description
+    # grade comes from `shortDescription`, which is store boilerplate, and a
+    # template sentence would cut a whole store. Slabs included.
+    floor = grade_floor_finding(grade)
     if floor:
         condition_defects.append(floor)
 

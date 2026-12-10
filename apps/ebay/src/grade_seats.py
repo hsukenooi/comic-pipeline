@@ -827,7 +827,9 @@ def render(report):
         else:
             out.append("Adjudicated: no")
         src = ([adj] if adj else []) + bk["seats"]
-        rule = next((s["rule_note"] for s in src if s.get("rule_defects")), "")
+        # An adjudicator's block replaces the seats' (same rule as comic-autosnipe).
+        rule = next((s["rule_note"] for s in ([adj] if adj else bk["seats"])
+                     if s.get("rule_defects")), "")
         if rule:
             out.append(f"Rule defects (BUI-1496, cut the book): {rule}")
         limits = next((s["limits"] for s in src if s.get("limits")), "")

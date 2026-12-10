@@ -327,8 +327,11 @@ class Autosnipe:
             return {}
         if not isinstance(data, dict):
             return {}
+        # BUI-1496: a grade cached before the tape / missing-piece check
+        # ("rules" absent) is graded again, so the check runs on it.
         return {k: v for k, v in data.items()
-                if isinstance(v, dict) and (parse_time(v.get("end")) or self.now) > self.now}
+                if isinstance(v, dict) and (parse_time(v.get("end")) or self.now) > self.now
+                and ("skip" in v or v.get("rules"))}
 
     def save_grade_cache(self, cache):
         path = Path(self.cfg["AUTOSNIPE_GRADE_CACHE"])
@@ -413,7 +416,7 @@ class Autosnipe:
                 entry = {"skip": verdict}
                 cacheable = verdict == SPLIT   # a failed grader run is retried next night
             else:
-                entry = {"grade": verdict[0], "confidence": verdict[1]}
+                entry = {"grade": verdict[0], "confidence": verdict[1], "rules": True}
                 cacheable = True
             if cacheable and b.end:
                 cache[b.item_id] = {**entry, "end": b.end.isoformat(),
@@ -576,7 +579,8 @@ def rule_defect(book):
     if not book:
         return None
     adj = book.get("adjudicator")
-    for seat in ([adj] if adj else []) + [s for s in book.get("seats", []) if not s.get("failed")]:
+    # The adjudicator reconciles a split: its block replaces the seats'.
+    for seat in [adj] if adj else [s for s in book.get("seats", []) if not s.get("failed")]:
         codes = seat.get("rule_defects") or []
         if codes:
             label = " and ".join(DEFECT_LABELS.get(c, c) for c in codes)

@@ -803,10 +803,56 @@ class TestMissingPiece:
         assert _codes("no tape, missing piece back cover") == ("missing_piece",)
         assert _codes("no missing pages, spine tape") == ("tape",)
 
+    @pytest.mark.parametrize("text", [
+        "small piece torn from cover",
+        "piece out of back cover",
+    ])
+    def test_torn_from_and_out_of_phrasings_fire(self, text):
+        assert _codes(text) == ("missing_piece",)
+
+    @pytest.mark.parametrize("text", [
+        "pages removed from bag for photos",
+        "One Piece out of print",
+    ])
+    def test_holder_and_print_phrasings_stay_clean(self, text):
+        assert _codes(text) == ()
+
+
+class TestBui1496Precision:
+    """Review findings on the first cut of BUI-1496 (store boilerplate,
+    structured notes, packaging words)."""
+
+    @pytest.mark.parametrize("text", [
+        # Store templates in the full description, on every listing.
+        "No restoration, tape or missing pieces.",
+        "No tears, tape, or missing pieces.",
+        "Missing pages or tears will be noted.",
+        "Any tape or missing pieces will be described.",
+        "Tape is never used on our books.",
+        # Structured seller notes.
+        "Tape: None",
+        "Missing pieces: none",
+        "Spine tape: no",
+    ])
+    def test_boilerplate_and_structured_negations_stay_clean(self, text):
+        assert _codes(text) == ()
+
+    def test_a_reversal_keeps_the_hit(self):
+        assert _codes("No restoration or writing but spine tape") == ("tape",)
+
+    @pytest.mark.parametrize("text", [
+        "Spine repaired with packing tape",
+        "cover reattached with shipping tape",
+        "tape residue on back cover from old bag",
+        "Bagged and boarded with tape on spine",
+    ])
+    def test_tape_on_the_book_beside_a_packaging_word_fires(self, text):
+        assert "tape" in _codes(text)
+
 
 class TestGradeFloor:
     @pytest.mark.parametrize("grade", [
-        3.5, 3.0, 0.5, "3.5", "VG-", "GD/VG", "GD", "Good", "PR", "VG- 3.5",
+        3.5, 3.0, 0.5, "3.5", "VG-", "GD/VG", "GD", "Good", "VG- 3.5",
     ])
     def test_at_or_below_the_floor_is_cut(self, grade):
         assert condition_defects.below_grade_floor(grade) is True
@@ -815,7 +861,7 @@ class TestGradeFloor:
     def test_above_the_floor_is_kept(self, grade):
         assert condition_defects.below_grade_floor(grade) is False
 
-    @pytest.mark.parametrize("grade", [None, "", "Gem", "see description", True])
+    @pytest.mark.parametrize("grade", [None, "", "Gem", "see description", True, "PR", "1.1", "2.1"])
     def test_no_readable_grade_is_kept_for_the_grader(self, grade):
         assert condition_defects.below_grade_floor(grade) is False
 
@@ -862,3 +908,22 @@ class TestGradeFloorSeam:
         ))
         assert parsed["certifier"] == "cgc"
         assert [f["code"] for f in parsed["condition_defects"]] == ["grade_floor"]
+
+    def test_a_description_grade_never_trips_the_floor(self):
+        """`shortDescription` is store boilerplate: "Ships within 1.5
+        business days" must not cut every grade-less listing in the store."""
+        parsed = ebay_fetch.parse_item(_browse_item(
+            title="The Amazing Spider-Man #103 (1971)", conditionDescription=None,
+            shortDescription="Ships within 1.5 business days.",
+        ))
+        assert parsed["grade"] is None
+        assert parsed["condition_defects"] == []
+
+    @pytest.mark.parametrize("title", [
+        "The Amazing Spider-Man #1.5 (2014)",
+        "Uncanny X-Men #1.1",
+    ])
+    def test_a_point_issue_number_is_not_a_grade(self, title):
+        parsed = ebay_fetch.parse_item(_browse_item(title=title, conditionDescription=None))
+        assert parsed["grade"] is None
+        assert parsed["condition_defects"] == []
