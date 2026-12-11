@@ -40,3 +40,31 @@ def test_mounted_volume_runs_command_and_keeps_its_exit_code():
 
 def test_usage_error():
     assert run("/").returncode == 64
+
+
+def _fake_python(tmp_path, code):
+    py = tmp_path / "py"
+    py.write_text(f'#!/bin/sh\necho "$3" > "{tmp_path}/alert"\nexit {code}\n')
+    py.chmod(0o755)
+    return str(py)
+
+
+def _run_alerting(tmp_path, code):
+    env = dict(os.environ, REQUIRE_VOLUME_WAIT="0", REQUIRE_VOLUME_JOB="com.comics.test",
+               REQUIRE_VOLUME_PYTHON=_fake_python(tmp_path, code))
+    return subprocess.run(["/bin/bash", str(SCRIPT), "/Volumes/no-such-drive-bui-1501",
+                           "/usr/bin/true"], capture_output=True, text=True, env=env)
+
+
+def test_missing_volume_sends_the_alert(tmp_path):
+    r = _run_alerting(tmp_path, 0)
+    assert r.returncode == 75
+    alert = (tmp_path / "alert").read_text()
+    assert alert.startswith("Comics job failed. com.comics.test skipped")
+    assert "Telegram alert not sent" not in r.stderr
+
+
+def test_failed_alert_is_logged_and_still_exits_75(tmp_path):
+    r = _run_alerting(tmp_path, 1)
+    assert r.returncode == 75
+    assert "ERROR BUI-1501: Telegram alert not sent" in r.stderr
