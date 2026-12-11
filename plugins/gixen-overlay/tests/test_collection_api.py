@@ -2138,3 +2138,93 @@ def test_redismiss_is_idempotent(client):
 def test_dismiss_rejects_empty_list(client):
     assert client.post(_DISMISS, json={"item_ids": []}).status_code == 422
     assert client.post(_DISMISS, json={}).status_code == 422
+
+
+# --- real writer -> real reader (BUI-1348) ------------------------------------
+
+def _gixen_won_row(item_id, title="ASM 300", status="WON", prior=None):
+    """Insert a WON row shaped like Gixen sync output, ended two hours ago."""
+    import os
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    end = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    db = sqlite3.connect(os.environ["DB_PATH"])
+    db.execute(
+        "INSERT INTO bids (item_id, ebay_title, max_bid, status, prior_status, "
+        "winning_bid, auction_end_at, resolved_at) VALUES (?, ?, 25.0, ?, ?, 25.0, ?, ?)",
+        (item_id, title, status, prior, end, end),
+    )
+    db.commit()
+    db.close()
+
+
+def _run_real_writer(status):
+    """candidate_rows + apply_results (the code run_win_confirmation runs), with
+    only the eBay lookup result supplied. Returns the reversed count."""
+    import os
+    import sqlite3
+    from datetime import datetime, timezone
+    import server.win_confirm as wc
+    db = sqlite3.connect(os.environ["DB_PATH"])
+    db.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc)
+    rows = wc.candidate_rows(db, now)
+    assert rows, "writer found no candidate: the seeded WON row is unrealistic"
+    results = {
+        str(r["item_id"]): {"item_id": str(r["item_id"]), "resolved": True,
+                            "status": status, "final_price": 25.0, "currency": "USD"}
+        for r in rows
+    }
+    n = wc.apply_results(db, rows, results, now.isoformat())
+    db.commit()
+    db.close()
+    return n
+
+
+def _record_win(client, item_id):
+    import os
+    import sqlite3
+    from gixen_overlay.db import mark_collection_wins_seen
+    _seed_collection(client.store, [_win_row("The Amazing Spider-Man #300", item_id, "agent_win")])
+    db = sqlite3.connect(os.environ["DB_PATH"])
+    mark_collection_wins_seen(db, [item_id])
+    db.close()
+
+
+def test_win_confirm_reversal_reaches_reversed_wins_list(client):
+    _gixen_won_row("188733995492")
+    _record_win(client, "188733995492")
+    assert client.get("/api/comics/collection/reversed-wins").json()["count"] == 0
+
+    assert _run_real_writer("OUTBID") == 1
+
+    body = client.get("/api/comics/collection/reversed-wins").json()
+    assert body["count"] == 1
+    w = body["reversed_wins"][0]
+    assert w["item_id"] == "188733995492"
+    assert w["bid_status"] == "LOST"
+    assert w["recorded_by_collection_add"] is True
+    assert w["dismissed"] is False
+    assert w["reversed_at"]
+    assert len(w["collection_rows"]) == 1
+
+
+def test_win_confirm_reversal_of_purge_swept_win_reaches_list(client):
+    _gixen_won_row("800412993298", status="REMOVED", prior="WON")
+    _record_win(client, "800412993298")
+    assert _run_real_writer("OUTBID") == 1
+    w = client.get("/api/comics/collection/reversed-wins").json()["reversed_wins"][0]
+    assert (w["bid_status"], w["prior_status"]) == ("REMOVED", "LOST")
+    assert w["recorded_by_collection_add"] is True
+
+
+def test_win_confirm_non_outbid_leaves_win_and_list_empty(client):
+    _gixen_won_row("188733995492")
+    _record_win(client, "188733995492")
+    assert _run_real_writer("WINNING") == 0
+    import os
+    import sqlite3
+    db = sqlite3.connect(os.environ["DB_PATH"])
+    assert db.execute("SELECT status FROM bids").fetchone()[0] == "WON"
+    db.close()
+    assert client.get("/api/comics/collection/reversed-wins").json()["count"] == 0
