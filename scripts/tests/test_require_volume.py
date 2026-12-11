@@ -1,7 +1,10 @@
 """BUI-1501: require-volume.sh gates a launchd job on an external mount."""
 import os
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "launchd" / "require-volume.sh"
 
@@ -28,6 +31,7 @@ def test_plain_directory_is_not_a_mount(tmp_path):
     assert r.returncode == 75
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="launchd wrapper reads macOS mount output")
 def test_mounted_volume_runs_command_and_keeps_its_exit_code():
     # "/" is always a mount point ("... on / (...").
     assert run("/", "/usr/bin/true").returncode == 0
