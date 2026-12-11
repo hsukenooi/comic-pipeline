@@ -135,3 +135,28 @@ def test_requires_comics_server_url():
 
     assert result.exit_code == 1
     assert "COMICS_SERVER_URL is not set" in result.output
+
+
+def _stub_py(tmp_path, code):
+    stub = tmp_path / "py"
+    stub.write_text(f'#!/bin/bash\nprintf "%s" "$3" > "{tmp_path}/arg"\n{code}\n')
+    stub.chmod(0o755)
+    return stub
+
+
+def test_notify_shells_out_to_telegram_sender(tmp_path, monkeypatch, capfd):
+    import cli as cli_mod
+    monkeypatch.setenv("RECORD_WINS_ALERT_PYTHON", str(_stub_py(tmp_path, "exit 0")))
+    cli_mod._notify("2 won auction(s) need review")
+    assert (tmp_path / "arg").read_text() == "gixen record-wins: 2 won auction(s) need review"
+    assert "not sent" not in capfd.readouterr().err
+
+
+def test_notify_failure_logs_stderr_and_does_not_raise(tmp_path, monkeypatch, capfd):
+    import cli as cli_mod
+    monkeypatch.setenv("RECORD_WINS_ALERT_PYTHON", str(_stub_py(tmp_path, "exit 1")))
+    cli_mod._notify("x")
+    assert "ERROR BUI-1508: Telegram alert not sent" in capfd.readouterr().err
+    monkeypatch.setenv("RECORD_WINS_ALERT_PYTHON", str(tmp_path / "missing"))
+    cli_mod._notify("x")
+    assert "Telegram alert not sent" in capfd.readouterr().err

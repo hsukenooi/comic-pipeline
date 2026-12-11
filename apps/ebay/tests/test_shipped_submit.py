@@ -489,3 +489,29 @@ def test_item_with_two_tracking_numbers_is_held():
     groups, _ = ss.group_by_tracking(rows_from(order("O1", [t])), {})
     decisions = [ss.classify(g, set()) for g in groups]
     assert len(decisions) == 2 and all(d["action"] == "hold" for d in decisions)
+
+
+class TestNotifyTelegram:
+    """BUI-1508: notify() sends through slab_alerts.notify_failure, never osascript."""
+
+    def test_sends_message_through_slab_alerts(self, monkeypatch):
+        import slab_alerts
+        sent = []
+        monkeypatch.setattr(slab_alerts, "notify_failure", lambda t: sent.append(t) or True)
+        ss.notify("EZShip session expired")
+        assert sent == ["ebay-shipped: EZShip session expired"]
+
+    def test_failed_send_logs_stderr_and_does_not_raise(self, monkeypatch, capsys):
+        import slab_alerts
+        monkeypatch.setattr(slab_alerts, "notify_failure", lambda t: False)
+        ss.notify("x")
+        assert "Telegram alert not sent" in capsys.readouterr().err
+
+    def test_raising_sender_does_not_raise(self, monkeypatch, capsys):
+        import slab_alerts
+
+        def boom(t):
+            raise RuntimeError("no creds")
+        monkeypatch.setattr(slab_alerts, "notify_failure", boom)
+        ss.notify("x")
+        assert "Telegram alert not sent" in capsys.readouterr().err
