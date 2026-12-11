@@ -1532,17 +1532,27 @@ _DEFAULT_RECORD_WINS_TIMEOUT = 1800.0  # seconds
 _RECORD_WINS_HEARTBEAT = "/api/heartbeat/record-wins"
 
 
+_ALERT_PYTHON_ENV = "RECORD_WINS_ALERT_PYTHON"
+_DEFAULT_ALERT_PYTHON = "~/.local/share/uv/tools/ebay-tools/bin/python"
+_ALERT_CODE = "import sys, slab_alerts; sys.exit(0 if slab_alerts.notify_failure(sys.argv[1]) else 1)"
+
+
 def _notify(message: str) -> None:
-    """macOS notification, best effort (same mechanism as ebay-shipped)."""
-    safe = message.replace("\\", " ").replace('"', "'")
+    """Telegram alert (BUI-1508), best effort. gixen-cli cannot import slab_alerts,
+    so shell out to the ebay-tools interpreter (as scripts/launchd/require-volume.sh
+    does). A macOS banner from launchd never shows. A failed send logs to stderr
+    and never changes the exit code."""
+    py = os.path.expanduser(os.environ.get(_ALERT_PYTHON_ENV) or _DEFAULT_ALERT_PYTHON)
     try:
-        subprocess.run(
-            ["/usr/bin/osascript", "-e", f'display notification "{safe}" with title "gixen record-wins"'],
-            capture_output=True,
-            timeout=15,
+        proc = subprocess.run(
+            [py, "-c", _ALERT_CODE, f"gixen record-wins: {message}"],
+            stdout=subprocess.DEVNULL, timeout=30,
         )
+        ok = proc.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
-        pass
+        ok = False
+    if not ok:
+        print("ERROR BUI-1508: Telegram alert not sent", file=sys.stderr)
 
 
 def _ping_record_wins(server_url: str, ok: bool, detail: str) -> None:

@@ -444,14 +444,17 @@ def _now_iso():
 # ─── Side effects: ezship, notify, heartbeat ──────────────────────────────────
 
 def notify(message):
-    """macOS notification (same mechanism as scripts/em-batch-nightly.sh). Best effort."""
+    """Telegram alert through slab_alerts.notify_failure (BUI-1508). A macOS banner
+    from launchd never shows, so it is not the alert. Best effort: a failed send
+    logs to stderr (the launchd log) and never changes the exit code."""
     try:
-        safe = message.replace("\\", " ").replace('"', "'")
-        subprocess.run(["/usr/bin/osascript", "-e",
-                        f'display notification "{safe}" with title "ebay-shipped"'],
-                       capture_output=True, timeout=15)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+        import slab_alerts
+        sent = slab_alerts.notify_failure(f"ebay-shipped: {message}")
+    except Exception as e:  # noqa: BLE001 - an alert must never break the job
+        print(f"ERROR BUI-1508: Telegram alert not sent: {e}", file=sys.stderr)
+        return
+    if not sent:
+        print("ERROR BUI-1508: Telegram alert not sent", file=sys.stderr)
 
 
 def ezship_command(group):

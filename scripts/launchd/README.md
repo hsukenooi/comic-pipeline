@@ -96,7 +96,7 @@ Runs `ebay-shipped --auto-submit` every 3 days. It reads the buyer's eBay
 orders (Trading `GetOrders`, 30 days), groups them by tracking number, and
 runs `ezship new` once per tracking number the EZShip ledger has not seen.
 Non-US ship-from orders and carriers outside EZShip's seven are held with a
-macOS notification and never submitted. An expired EZShip cookie (exit 3)
+Telegram alert and never submitted. An expired EZShip cookie (exit 3)
 stops the batch and notifies. Heartbeat contract: `ebay-shipped-submit` in
 `docs/reference/job-heartbeat-contract.md`.
 

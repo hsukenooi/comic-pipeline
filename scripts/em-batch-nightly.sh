@@ -90,7 +90,16 @@ TIMEOUT="${EM_BATCH_NIGHTLY_TIMEOUT:-6h}"
 MODEL="${EM_BATCH_NIGHTLY_MODEL:-}"
 SMALL_DELEGATE="${EM_BATCH_NIGHTLY_SMALL_DELEGATE:-1}"
 
-notify() { /usr/bin/osascript -e "display notification \"$1\" with title \"$TITLE\"" >/dev/null 2>&1; }
+# Telegram (BUI-1508): a macOS banner from launchd never shows. A failed send goes to
+# stderr (the run log) and never changes the exit code.
+notify() {
+  local py="${EM_BATCH_NIGHTLY_ALERT_PYTHON:-$HOME/.local/share/uv/tools/ebay-tools/bin/python}"
+  if ! "$py" -c 'import sys, slab_alerts; sys.exit(0 if slab_alerts.notify_failure(sys.argv[1]) else 1)' \
+       "$TITLE: $1" >&2; then
+    echo "$(date '+%Y-%m-%d %H:%M:%S') ERROR BUI-1508: Telegram alert not sent" >&2
+  fi
+  return 0
+}
 
 fatal() {
   local msg="$1"
