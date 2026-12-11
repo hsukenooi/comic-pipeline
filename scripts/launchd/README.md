@@ -198,3 +198,26 @@ Per-run state (prompt, raw result JSON, summary, handoff) lands in
 `~/.local/state/em-batch-nightly/runs/<date>/`. Turn the job off with
 `launchctl unload -w` on the installed plist; a lock directory under
 `~/.local/state/em-batch-nightly/` keeps two runs from overlapping.
+
+## External drive gate (BUI-1501)
+
+`require-volume.sh` runs a job only when an external volume is mounted:
+
+```bash
+/bin/bash ~/Projects/comic-pipeline/scripts/launchd/require-volume.sh \
+  "/Volumes/Samsung SSD 990 Pro 2TB Media" <command> [args...]
+```
+
+It waits up to `REQUIRE_VOLUME_WAIT` seconds (default 60) for the mount. If the
+drive is still missing, it writes an `ERROR BUI-1501` line to the job's error
+log, posts a macOS notification, and exits 75 without running the command. Keep
+the wrapper on the internal disk: a script stored on the drive cannot detect the
+drive's absence (bash exits 127 and nothing alerts).
+
+Only jobs that read the drive use the gate. As of 2026-12-11 that is
+`com.comics.grader-collect-fast` (its script lives under
+`~/comic-grader-fixtures`, a symlink to the drive). `ebay-purchases-pull`,
+`sentinel-probe`, `slab-alerts`, `slab-watch-collect`, and `unpriced-rerun` run
+`uv` tools installed from this repo on the internal disk, so they do not need
+the drive. Gating them would make them fail whenever the drive is out. If the
+repo or the `uv` tool envs ever move to the drive, wrap those jobs too.
