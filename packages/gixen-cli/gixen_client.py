@@ -40,9 +40,15 @@ def _response_snippet(text: str, username: Optional[str] = None, limit: int = 20
 # ---------------------------------------------------------------------------
 
 class _CurlResponse:
-    def __init__(self, status_code: int, text: str):
+    def __init__(self, status_code: int, text: str,
+                 cookies: Optional[Dict[str, str]] = None):
         self.status_code = status_code
         self.text = text
+        # Cookies this response itself set (its Set-Cookie headers), not the
+        # whole jar. BUI-1511: login reads the Gixen session from here, so a
+        # stale cookie left in the jar by an earlier login can never pass for
+        # a fresh one.
+        self.cookies: Dict[str, str] = cookies or {}
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -109,7 +115,14 @@ class _CurlSession:
         if m:
             status_code = int(m.group(1))
 
-        return _CurlResponse(status_code, body)
+        cookies = {}
+        for name, value in re.findall(
+            r"^set-cookie:\s*([^=;\s]+)=([^;\r\n]*)", header_block,
+            re.IGNORECASE | re.MULTILINE,
+        ):
+            cookies[name] = value
+
+        return _CurlResponse(status_code, body, cookies)
 
     def get(self, url: str, timeout: float = 15.0, **_) -> _CurlResponse:
         return self._run("GET", url, timeout=timeout)
@@ -392,6 +405,11 @@ class GixenClient:
         self.timeout = timeout
         self.session = _CurlSession()
         self.session_id: Optional[str] = None
+        # BUI-1511: Gixen now sets the session in a ``sessionid`` cookie and
+        # answers any ``home_2.php?sessionid=`` request with an empty 302. True
+        # when the current session came from that cookie, so requests rely on
+        # the cookie jar and drop the URL parameter.
+        self._session_in_cookie = False
         self._login_failed_at: Optional[float] = None  # monotonic timestamp
         # BUI-118: how long the most recent failure armed the cooldown for. A
         # transient blip arms only _TRANSIENT_LOGIN_COOLDOWN until enough
@@ -520,9 +538,12 @@ class GixenClient:
             self._arm_login_cooldown(transient=True)
             raise
 
-        # Gixen returns HTML with a meta-refresh containing the sessionid
+        # Gixen used to return HTML with a meta-refresh containing the
+        # sessionid. Since 2026-12-13 the redirect is bare and the session
+        # arrives as a ``sessionid`` cookie on this response (BUI-1511).
         match = re.search(r'sessionid=(\d+)', resp.text)
-        if not match:
+        cookie_sid = self._session_cookie(resp)
+        if not match and not cookie_sid:
             # An empty/blank body with no sessionid is the signature of a
             # truncated connection or a flapping host, not an auth rejection —
             # a real rejection returns the login HTML (form + error). Only the
@@ -548,7 +569,8 @@ class GixenClient:
         # genuine failure.
         self._transient_login_failures = 0
         self._login_cooldown_secs = _LOGIN_COOLDOWN
-        self.session_id = match.group(1)
+        self._session_in_cookie = not match
+        self.session_id = match.group(1) if match else cookie_sid
         # BUI-117: remember this good login so a same-edit burst of recovery
         # re-logins within _login_throttle reuses it instead of re-authenticating.
         self._last_login_at = time.monotonic()
@@ -567,8 +589,22 @@ class GixenClient:
             self.login()
         return self.session_id
 
+    @staticmethod
+    def _session_cookie(resp) -> Optional[str]:
+        """The numeric ``sessionid`` cookie this login response set, if any."""
+        cookies = getattr(resp, "cookies", None)
+        if not isinstance(cookies, dict):
+            return None
+        value = cookies.get("sessionid") or ""
+        return value if value.isdigit() else None
+
     def _home_url(self) -> str:
-        return f"{HOME_URL}?sessionid={self._ensure_session()}"
+        session_id = self._ensure_session()
+        if self._session_in_cookie:
+            # The cookie jar carries the session. Adding ?sessionid= makes
+            # Gixen answer with an empty 302 (BUI-1511).
+            return HOME_URL
+        return f"{HOME_URL}?sessionid={session_id}"
 
     def _is_session_expired(self, html: str) -> bool:
         """Detect if the response indicates an expired session."""
