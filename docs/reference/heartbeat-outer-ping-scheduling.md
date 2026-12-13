@@ -194,6 +194,9 @@ gets a monitor muted three weeks later:
 | `collection-sync` | a `/comic:collection-sync` round-trip through Step 6 | no — user-invoked |
 | `fmv-refresh` | a `comic-fmv` batch that persisted at least one upsert | no — user-invoked |
 
+(BUI-1512 later removed `wishlist-sellers` from the contract: it runs by hand
+and no longer pings.)
+
 The contract's cadences for those three (168h, 336h, 168h) describe **how often
 they are expected to be run**, not automation that runs them. So the check goes
 green as the normal buying workflow exercises them, not on a timer. If one of

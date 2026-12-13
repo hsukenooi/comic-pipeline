@@ -26,7 +26,6 @@ a ping is the alarm.
 | job | cadence | stale after | success means | wired? |
 | --- | --- | --- | --- | --- |
 | `gixen-sync` | 1h | 2h | One completed pass of the comics server's background Gixen snipe-sync loop (`server.main._sync_gixen`) that reached its write phase without raising. `GIXEN_SYNC_INTERVAL` defaults to 600s, so a healthy server pings ~6×/hour; the 1h cadence tolerates the documented flapping/backoff (BUI-562) without alarming. | yes |
-| `wishlist-sellers` | 168h | 336h | A `/comic:wishlist-sellers` run that exited 0. Exit 3 (partial — some candidates never verified) must **not** ping: the un-verified books are exactly the ones that would silently stop surfacing. Zero matching sellers on a clean run **is** a success. | yes |
 | `collection-sync` | 336h | 672h | A `/comic:collection-sync` round-trip that completed its Step 5 re-import and its Step 6 post-import safety check. An aborted sync (the `Deleted from Collection.` probe tripping, the BUI-122 guard) must **not** ping — an abort is the sync working correctly but *not* having synced. | yes |
 | `fmv-refresh` | 168h | 336h | A `comic-fmv` batch that fetched sold comps **and persisted them**. BUI-593 is precisely a run where the fetch succeeded and the write 422'd, so "`comic-fmv` exited 0" alone is not the success definition; the upsert must have been accepted. | yes |
 | `sentinel-probe` | 168h | 336h | A `comic-fmv --sentinel-probe` run (BUI-603) where every sentinel book **and** the negative control passed — exit 0. Stricter than the rest on purpose: exit 1 means the probe ran and found the comp pipeline miscalibrated, which already alarms via its own exit code. Exit 2 (could not complete) does not ping either. | yes |
@@ -36,6 +35,10 @@ a ping is the alarm.
 | `record-wins` | 72h | 144h | A `gixen record-wins` run (BUI-1267) that listed snipes, built the record-win-prep payload, and got a 2xx from `record-win/commit` for every ready win. A run with no new wins still pings, and so does a run whose only new wins need review: those stay unseen for the next attended `/comic:collection-add` and notify instead. A failed prep, a non-2xx commit, or a timed-out commit must not ping; they POST `/api/heartbeat/record-wins/failure` instead. | yes |
 | `ezship-bound-submit` | 72h | 144h | An `ezship-bound --submit` run (BUI-1425) that finished with no failure: Gmail, the EZShip order list, and the live category list all read cleanly, no Gmail search was truncated, and every order it chose to submit was accepted by EZShip and confirmed in the EZShip ledger. A run with nothing to submit still pings, and so does a run that only held orders (no confident category, a split or shared parcel, an unsupported carrier, unparsed mail): a hold is the correct outcome, and it notifies instead. An expired EZShip cookie (exit 3), a rejected order (exit 4), a truncated search (exit 2), an unconfirmable submission, or a read failure must not ping; they POST `/api/heartbeat/ezship-bound-submit/failure` instead. | yes |
 | `ebay-purchases-pull` | 216h | 432h | An `ebay-purchases-pull --apply` run (BUI-1415, BUI-1421) that read eBay GetOrders cleanly and got a 2xx from POST /api/comics/purchases for every chunk. A window with no orders still pings ('zero results is a success'). A failed eBay token or GetOrders read, or a failed POST, must not ping; they POST `/api/heartbeat/ebay-purchases-pull/failure` instead. A dry run never pings. | yes |
+
+`wishlist-sellers` was removed from the contract in BUI-1512. It runs by hand, so a
+weekly cadence only kept `healthy` false. Its old row still shows under
+`unknown_jobs`, which does not affect `healthy`.
 
 Cadences are sized to the **slowest normal run**, not the average, and a job is
 only flagged once it is `HEARTBEAT_STALE_FACTOR` (2×) cadences late. A watchdog
@@ -135,8 +138,6 @@ instructive rather than incidental.
   `RELEASE` commits. On a cycle that changed nothing there is nothing for the
   heartbeat to contradict, so this is harmless — but it is why the hook call
   must stay the **last** statement inside that transaction.
-- **`wishlist-sellers`** — `.claude/commands/comic/wishlist-sellers.md`, final
-  step, guarded on exit 0 (exit 3 partial and exit 1 verifier-down both skip).
 - **`collection-sync`** — `.claude/commands/comic/collection-sync.md`, Step 6b,
   after every Step 6 hard-stop assertion passes. Any abort — the Step 3
   `Deleted from Collection.` probe above all — skips it.

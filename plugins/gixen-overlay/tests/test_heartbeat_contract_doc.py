@@ -221,22 +221,20 @@ def test_call_site_detector_finds_both_ping_shapes():
 
 
 _SKILL_PING_GUARDS = {
-    "wishlist-sellers.md": ("exit 0", "exit 3"),
     "collection-sync.md": ("aborted", "BUI-122"),
 }
 
 
 @pytest.mark.parametrize("skill, guards", sorted(_SKILL_PING_GUARDS.items()))
 def test_skill_pings_stay_guarded(skill, guards):
-    """The two skill-hosted pings must state their failure condition (BUI-624).
+    """Skill-hosted pings must state their failure condition (BUI-624).
 
     These call sites are prose an agent follows, not code a runtime enforces,
     so this is the only mechanization available — and the thing worth
     mechanizing is not that the ping exists (test_wired_flag_matches_reality
     covers that) but that its GUARD does. An unguarded ping is strictly worse
-    than no ping: `wishlist-sellers` exiting 3 means candidates were never
-    verified, and a `collection-sync` abort means the BUI-122 data-loss probe
-    tripped. Certifying either as a healthy run turns the watchdog into a
+    than no ping: a `collection-sync` abort means the BUI-122 data-loss probe
+    tripped. Certifying it as a healthy run turns the watchdog into a
     rubber stamp on exactly the runs a human most needs to see.
     """
     body = (REPO_ROOT / ".claude" / "commands" / "comic" / skill).read_text()
