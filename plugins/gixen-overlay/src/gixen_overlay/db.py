@@ -6245,22 +6245,6 @@ JOB_CONTRACTS: dict[str, dict[str, Any]] = {
             "fate of the cycle's own writes."
         ),
     },
-    "wishlist-sellers": {
-        "cadence_hours": 168.0,
-        "success": (
-            "A /comic:wishlist-sellers run that exited 0. Exit 3 (partial — "
-            "some candidates never verified) must NOT ping: the un-verified "
-            "books are exactly the ones that would silently stop surfacing. "
-            "Zero matching sellers on a clean run IS a success — 'ran and "
-            "found nothing' is the case this whole table exists to "
-            "distinguish from 'did not run'."
-        ),
-        "wired": True,
-        "ping": (
-            ".claude/commands/comic/wishlist-sellers.md, final step, guarded "
-            "on exit 0: comics-api POST /api/heartbeat/wishlist-sellers"
-        ),
-    },
     "collection-sync": {
         "cadence_hours": 336.0,
         "success": (
