@@ -491,3 +491,26 @@ def test_failure_endpoint_unknown_job_is_404(api):
 def test_plain_success_ping_with_no_body_still_works(api):
     r = api.post("/api/heartbeat/sentinel-probe")
     assert r.status_code == 200 and r.json()["status"] == "ok"
+
+
+def test_gixen_sync_failure_hook_reads_failing_then_success_clears(conn):
+    """BUI-1513: the overlay's on_sync_failed impl makes gixen-sync `failing`
+    with the cause, and a later on_sync_observed success clears it."""
+    from gixen_overlay.plugin import GixenOverlayPlugin
+
+    plugin = GixenOverlayPlugin()
+    plugin.on_sync_observed(conn, 1)
+    plugin.on_sync_failed(conn, "GixenLoginError", "GixenLoginError: bad session")
+    job = next(
+        j for j in heartbeat_report(conn)["jobs"] if j["job"] == "gixen-sync"
+    )
+    assert job["status"] == "failing"
+    assert "GixenLoginError" in job["last_failure_detail"]
+
+    import time
+    time.sleep(0.01)
+    plugin.on_sync_observed(conn, 2)
+    job = next(
+        j for j in heartbeat_report(conn)["jobs"] if j["job"] == "gixen-sync"
+    )
+    assert job["status"] != "failing"

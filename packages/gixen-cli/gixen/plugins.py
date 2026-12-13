@@ -24,6 +24,8 @@ inside its apply-phase transaction:
 
     on_sync_observed(conn, snipe_count)
                                     — a full snipe-sync pass is landing
+    on_sync_failed(conn, error_class, detail)    (BUI-1513)
+                                    — the sync loop's pass failed
 
 Plugin authors import the ``hookimpl`` marker from this module to decorate
 their hook implementations::
@@ -281,6 +283,26 @@ class GixenPluginSpec:
         blocked for the duration.
         """
 
+    @hookspec
+    def on_sync_failed(
+        self, conn: sqlite3.Connection, error_class: str, detail: str,
+    ) -> None:
+        """Notify plugins that ``_sync_loop`` pass failed (BUI-1513).
+
+        The failure twin of ``on_sync_observed``. Fired from ``_sync_loop``'s
+        except paths, in their own short ``write_transaction()`` under the
+        app-wide write lock, once the failure is no longer a one-off flap.
+
+        :param conn: the open ``write_transaction()`` connection.
+        :param error_class: the exception class name, e.g. ``GixenLoginError``.
+        :param detail: ``"<ClassName>: <message>"``, truncated by the host.
+        :return: ignored.
+
+        **Must not raise, and cannot break the loop if it does**: the host
+        fires this through ``_invoke_sync_failed``, which savepoints the call.
+        No network I/O: the write lock is held.
+        """
+
 
 def make_plugin_manager() -> pluggy.PluginManager:
     """Construct a fresh ``PluginManager`` with the gixen hookspecs loaded.
@@ -535,6 +557,45 @@ def _invoke_sync_observed(
             "on_sync_observed savepoint bookkeeping failed; a plugin likely "
             "committed or closed the sync's transaction, which the hookspec "
             "forbids. Connection state may be inconsistent"
+        )
+
+
+def _invoke_sync_failed(
+    pm: pluggy.PluginManager | None,
+    conn: sqlite3.Connection,
+    error_class: str,
+    detail: str,
+    *,
+    logger: logging.Logger,
+) -> None:
+    """Fire ``on_sync_failed`` inside the caller's transaction, savepointed.
+
+    BUI-1513. Same never-raise contract as ``_invoke_sync_observed``: a
+    raising hookimpl is rolled back to the savepoint and logged, and nothing
+    escapes. The caller (``_sync_loop``) owns a transaction used for nothing
+    else, so the savepoint's own RELEASE committing is harmless here.
+    ``pm=None`` is a no-op.
+    """
+    if pm is None:
+        return
+    sp = "sp_sync_failed"
+    try:
+        conn.execute(f"SAVEPOINT {sp}")
+        try:
+            pm.hook.on_sync_failed(
+                conn=conn, error_class=error_class, detail=detail,
+            )
+        except Exception:
+            logger.exception(
+                "on_sync_failed hook raised; rolling back to %s", sp,
+            )
+            conn.execute(f"ROLLBACK TO {sp}")
+        finally:
+            conn.execute(f"RELEASE {sp}")
+    except Exception:
+        logger.exception(
+            "on_sync_failed savepoint bookkeeping failed; a plugin likely "
+            "committed or closed the transaction, which the hookspec forbids"
         )
 
 
