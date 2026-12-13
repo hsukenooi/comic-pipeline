@@ -40,6 +40,15 @@ LOGIN_REDIRECT_HTML = (
     '</head><body>Please wait...</body></html>'
 )
 
+# BUI-1511: Gixen's login reply since 2026-12-13. The redirect is bare, and
+# the session arrives as a ``sessionid`` cookie instead.
+LOGIN_REDIRECT_COOKIE_HTML = (
+    '<html><head>'
+    '<META http-equiv="REFRESH" content="1; '
+    'url=https://www.gixen.com/main/home_2.php">'
+    '</head><body><div class="please"><h2>Please wait...</h2></div></body></html>'
+)
+
 LOGIN_FAILED_HTML = (
     '<html><body>'
     '<form name="login"><input name="username"><input name="password">'
@@ -309,6 +318,69 @@ class TestLogin:
 
         with pytest.raises(GixenConnectionError, match="empty response"):
             client.login()
+
+    def test_login_session_from_cookie(self):
+        """BUI-1511: Gixen now answers a good login with a bare redirect and
+        sets the session in a ``sessionid`` cookie. Login must take it from
+        there, and the home URL must drop ``?sessionid=`` (Gixen 302s it)."""
+        session = MagicMock()
+        resp = MagicMock()
+        resp.text = LOGIN_REDIRECT_COOKIE_HTML
+        resp.cookies = {"sessionid": "123456789012345678"}
+        session.post.return_value = resp
+
+        client = GixenClient(username="user", password="pass")
+        client.session = session
+
+        assert client.login() == "123456789012345678"
+        assert client._home_url() == "https://www.gixen.com/main/home_2.php"
+
+    def test_login_session_in_url_keeps_url_parameter(self):
+        """The legacy shape still works and still sends ?sessionid=."""
+        session = MagicMock()
+        resp = MagicMock()
+        resp.text = LOGIN_REDIRECT_HTML
+        resp.cookies = {}
+        session.post.return_value = resp
+
+        client = GixenClient(username="user", password="pass")
+        client.session = session
+        client.login()
+
+        assert client._home_url().endswith("home_2.php?sessionid=99887766")
+
+    def test_login_rejected_with_no_session_cookie(self):
+        """A rejection page sets no session cookie, so it stays a login error."""
+        session = MagicMock()
+        resp = MagicMock()
+        resp.text = LOGIN_FAILED_HTML
+        resp.cookies = {"sessionid": "deleted"}
+        session.post.return_value = resp
+
+        client = GixenClient(username="user", password="wrong")
+        client.session = session
+
+        with pytest.raises(GixenLoginError, match="Login failed"):
+            client.login()
+
+    def test_curl_session_parses_set_cookie(self):
+        """_CurlSession exposes the cookies a response set, from its headers."""
+        from gixen_client import _CurlSession
+
+        sess = _CurlSession()
+        raw = (
+            "HTTP/1.1 200 OK\r\n"
+            "Set-Cookie: sessionid=123456789012345678; path=/\r\n"
+            "set-cookie: other=x\r\n"
+            "Content-Type: text/html\r\n\r\n"
+            "<html>Please wait...</html>"
+        )
+        completed = MagicMock(returncode=0, stdout=raw, stderr="")
+        with patch("gixen_client.subprocess.run", return_value=completed):
+            resp = sess.post("https://www.gixen.com/main/home_1.php", data={})
+
+        assert resp.cookies == {"sessionid": "123456789012345678", "other": "x"}
+        assert resp.text == "<html>Please wait...</html>"
 
     def test_curl_session_raises_on_transport_failure(self):
         """_CurlSession surfaces a non-zero curl exit as a connection error
