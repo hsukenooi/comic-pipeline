@@ -30,6 +30,7 @@ from gixen.plugins import (
     load_plugins,
     _invoke_db_tables_isolated,
     _invoke_register_routes,
+    _invoke_sync_failed,
     _invoke_sync_observed,
     _collect_dashboard_tabs,
 )
@@ -1299,6 +1300,35 @@ def _sync_backoff_delay(consecutive_failures: int, *, first_delay: int) -> int:
 # auction_end_at to fire bids at the right time. The dashboard does its own
 # pull-on-visit (_ensure_fresh_sync) and doesn't depend on this loop, but the
 # loop keeps state fresh enough that the sniper can act when nobody's looking.
+# BUI-1513: a failing pass reports to the heartbeat only from the Nth
+# consecutive failure. Gixen flaps (BUI-562) and the outer watchdog pages on
+# any `failing` job, so one transient blip must not page; two in a row (the
+# second comes ~30s later) is a real outage.
+_SYNC_FAILURE_PING_THRESHOLD = 2
+_SYNC_FAILURE_DETAIL_MAX = 200
+
+
+async def _report_sync_failure(error: BaseException) -> None:
+    """BUI-1513: tell plugins a sync pass failed (the `gixen-sync` failure ping).
+
+    Own short write_transaction under the app-wide write lock, taken after the
+    network await has finished. Never raises: a heartbeat write failure must
+    not break or delay the loop's backoff. The detail is the class name plus a
+    truncated message (never credentials: Gixen error text carries none).
+    """
+    try:
+        name = type(error).__name__
+        detail = f"{name}: {error}"[:_SYNC_FAILURE_DETAIL_MAX]
+        async with _write_locked():
+            with write_transaction(_get_db_path()) as wconn:
+                _invoke_sync_failed(
+                    getattr(app.state, "plugin_manager", None),
+                    wconn, name, detail, logger=logger,
+                )
+    except Exception:
+        logger.exception("_sync_loop: failure heartbeat could not be recorded")
+
+
 async def _sync_loop() -> None:
     consecutive_failures = 0
     last_error: Exception | None = None
@@ -1327,6 +1357,8 @@ async def _sync_loop() -> None:
             last_error = e
             # BUI-562: Gixen flaps; probe again in seconds, not 20 minutes.
             first_delay = _SYNC_BACKOFF_FIRST
+            if consecutive_failures >= _SYNC_FAILURE_PING_THRESHOLD:
+                await _report_sync_failure(e)
         except Exception as e:
             # BUI-410 (Stage 3 landed): the BUI-391 `_db.rollback()` that used
             # to live here is retired. _sync_gixen no longer batches DML on the
@@ -1343,6 +1375,8 @@ async def _sync_loop() -> None:
             # A bug on our side, not a flapping host — keep the old, slower
             # schedule rather than re-raising a traceback every 30 seconds.
             first_delay = _SYNC_BACKOFF_FIRST_UNEXPECTED
+            if consecutive_failures >= _SYNC_FAILURE_PING_THRESHOLD:
+                await _report_sync_failure(e)
 
         # Exponential backoff, capped at 1 hour. The base depends on which
         # failure class we last saw — see _sync_backoff_delay (BUI-562).

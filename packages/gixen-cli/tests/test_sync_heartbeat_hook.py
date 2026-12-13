@@ -280,3 +280,105 @@ def test_a_raising_plugin_cannot_fail_the_sync(sync_env, monkeypatch):
     assert conn.execute(
         "SELECT COUNT(*) FROM bids WHERE item_id='624000020'"
     ).fetchone()[0] == 1
+
+
+# ---------------------------------------------------------------------------
+# BUI-1513: the failure ping from _sync_loop
+# ---------------------------------------------------------------------------
+
+
+class _FailRecorder:
+    def __init__(self, *, raise_on_call: bool = False):
+        self.calls: list[tuple[str, str]] = []
+        self.raise_on_call = raise_on_call
+
+    @hookimpl
+    def on_sync_failed(self, conn, error_class: str, detail: str) -> None:
+        self.calls.append((error_class, detail))
+        if self.raise_on_call:
+            raise RuntimeError("plugin exploded")
+
+
+def test_invoke_sync_failed_passes_class_and_detail(tmp_path):
+    from gixen.plugins import _invoke_sync_failed
+
+    path = tmp_path / "f.db"
+    init_db(path).close()
+    rec = _FailRecorder()
+    with write_transaction(path) as wconn:
+        _invoke_sync_failed(_pm(rec), wconn, "X", "X: boom", logger=m.logger)
+        _invoke_sync_failed(None, wconn, "X", "X: boom", logger=m.logger)
+    assert rec.calls == [("X", "X: boom")]
+
+
+def test_invoke_sync_failed_swallows_a_raising_plugin(tmp_path):
+    from gixen.plugins import _invoke_sync_failed
+
+    path = tmp_path / "f2.db"
+    init_db(path).close()
+    rec = _FailRecorder(raise_on_call=True)
+    with write_transaction(path) as wconn:
+        _invoke_sync_failed(_pm(rec), wconn, "X", "X: boom", logger=m.logger)
+    assert rec.calls == [("X", "X: boom")]
+
+
+def _run_loop(monkeypatch, tmp_path, errors, rec):
+    """Run _sync_loop through `errors` (one per pass), then stop it."""
+    from gixen_client import GixenLoginError  # noqa: F401
+
+    path = tmp_path / "loop.db"
+    conn = init_db(path)
+    monkeypatch.setattr(m, "_db", conn)
+    monkeypatch.setattr(m, "_db_path", path)
+    monkeypatch.setattr(m, "_sync_client", object())
+    monkeypatch.setattr(m, "_write_lock", asyncio.Lock())
+    monkeypatch.setattr(m, "_spawn_win_confirm_task", lambda: None)
+    m.app.state.plugin_manager = _pm(rec)
+    it = iter(errors)
+
+    async def fake_sync(db, client, reraise=False):
+        raise next(it)
+
+    class _Stop(BaseException):
+        pass
+
+    async def fake_sleep(_):
+        if len(rec.sleeps) >= len(errors) - 1:
+            raise _Stop
+        rec.sleeps.append(1)
+
+    rec.sleeps = []
+    monkeypatch.setattr(m, "_sync_gixen", fake_sync)
+    monkeypatch.setattr(m.asyncio, "sleep", fake_sleep)
+    try:
+        with pytest.raises(_Stop):
+            asyncio.run(m._sync_loop())
+    finally:
+        m.app.state.plugin_manager = None
+
+
+def test_loop_pings_failure_from_second_consecutive_on_both_branches(
+    monkeypatch, tmp_path,
+):
+    from gixen_client import GixenLoginError
+
+    rec = _FailRecorder()
+    _run_loop(
+        monkeypatch, tmp_path,
+        [GixenLoginError("bad session"), GixenLoginError("bad session"),
+         ValueError("bug")],
+        rec,
+    )
+    assert [c[0] for c in rec.calls] == ["GixenLoginError", "ValueError"]
+    assert rec.calls[0][1] == "GixenLoginError: bad session"
+
+
+def test_loop_survives_a_raising_failure_plugin(monkeypatch, tmp_path):
+    rec = _FailRecorder(raise_on_call=True)
+    _run_loop(
+        monkeypatch, tmp_path,
+        [GixenConnectionError("a"), GixenConnectionError("b"),
+         GixenConnectionError("c")],
+        rec,
+    )
+    assert len(rec.calls) == 2 and len(rec.sleeps) == 2

@@ -6,7 +6,12 @@ import sqlite3
 from typing import TYPE_CHECKING, Any
 
 from gixen.plugins import hookimpl
-from gixen_overlay.db import create_tables, link_fmv_to_bid, record_heartbeat
+from gixen_overlay.db import (
+    create_tables,
+    link_fmv_to_bid,
+    record_heartbeat,
+    record_heartbeat_failure,
+)
 from gixen_overlay.models import LinkFmvRequest
 
 if TYPE_CHECKING:
@@ -57,6 +62,16 @@ class GixenOverlayPlugin:
         stop that from looking identical to a sync loop that died.
         """
         record_heartbeat(conn, "gixen-sync", detail=f"{snipe_count} snipe(s)")
+
+    @hookimpl
+    def on_sync_failed(
+        self, conn: sqlite3.Connection, error_class: str, detail: str,
+    ) -> None:
+        """BUI-1513: record a failed `gixen-sync` pass so the job reads
+        `failing` with the cause in `last_failure_detail`. A later
+        `on_sync_observed` success clears it by `heartbeat_report`'s rule.
+        """
+        record_heartbeat_failure(conn, "gixen-sync", detail=detail)
 
     @hookimpl
     def check_bid_write(self, conn: sqlite3.Connection, intent: Any) -> list[dict]:

@@ -123,6 +123,16 @@ instructive rather than incidental.
   `heartbeats` table (gixen-cli would encode a plugin-owned schema, inverting
   the one import direction the plugin system protects).
 
+  **Failure ping (BUI-1513).** A failed pass never reaches `on_sync_observed`,
+  so `_sync_loop` reports it through a second hookspec,
+  `on_sync_failed(conn, error_class, detail)`, which the overlay stores with
+  `record_heartbeat_failure`. It fires from `_sync_loop`'s except paths in
+  their own short `write_transaction()` under the write lock, never raises,
+  and sends `detail` as `<ErrorClass>: <message>` truncated to 200 characters.
+  It fires from the **second** consecutive failure, not the first: Gixen flaps
+  (BUI-562) and the outer watchdog pages on any `failing` job. The next
+  successful pass clears `failing` by the report's own rule.
+
   Firing *inside* the transaction rather than after it is the load-bearing
   part. `_sync_gixen` carries an explicit invariant — nothing after the commit
   may raise, because a raise there converts a healthy cycle into a `_sync_loop`
