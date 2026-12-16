@@ -130,4 +130,8 @@ describe("declared categories (BUI-1425)", () => {
   it("maps a login message to SessionExpiredError", () => {
     expect(() => checkCategoriesResponse({ msg: "please login" })).toThrow(SessionExpiredError);
   });
+
+  it("maps the Chinese login message to SessionExpiredError (BUI-1425)", () => {
+    expect(() => checkCategoriesResponse({ msg: "请先登录" })).toThrow(SessionExpiredError);
+  });
 });

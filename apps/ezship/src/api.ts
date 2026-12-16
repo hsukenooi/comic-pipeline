@@ -117,7 +117,7 @@ export async function callRpc(
         : typeof r.message === "string"
           ? r.message
           : "";
-  if (msg.includes("please login")) {
+  if (isLoginRequiredMessage(msg)) {
     throw new SessionExpiredError();
   }
   throw new Error(
@@ -277,6 +277,12 @@ function listMessage(r: Record<string, unknown>): string {
   return "";
 }
 
+// EZShip words its "not logged in" reply in English ("please login") or
+// Chinese ("请先登录", "请登录"). One matcher keeps every checker in agreement.
+export function isLoginRequiredMessage(msg: string): boolean {
+  return /log\s*in/i.test(msg) || msg.includes("登录");
+}
+
 // The list call reports success at result.result === true (nested), unlike
 // SubmitNewOrder's top-level result:true, so it gets its own check.
 export function checkListResponse(json: unknown): Record<string, unknown> {
@@ -286,7 +292,7 @@ export function checkListResponse(json: unknown): Record<string, unknown> {
     return r;
   }
   const msg = listMessage(r);
-  if (/log\s*in/i.test(msg)) {
+  if (isLoginRequiredMessage(msg)) {
     throw new SessionExpiredError();
   }
   throw new Error(
@@ -361,7 +367,7 @@ export function checkCategoriesResponse(json: unknown): DeclaredCategory[] {
     return r.categories as DeclaredCategory[];
   }
   const msg = listMessage(r);
-  if (/log\s*in/i.test(msg)) {
+  if (isLoginRequiredMessage(msg)) {
     throw new SessionExpiredError();
   }
   throw new Error(
