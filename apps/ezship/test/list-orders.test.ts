@@ -70,6 +70,23 @@ describe("checkListResponse (BUI-1378)", () => {
       checkListResponse({ result: { result: false, msg: "Please log in first" } })
     ).toThrow(SessionExpiredError);
   });
+
+  it("maps the Chinese login message to SessionExpiredError (BUI-1425)", () => {
+    expect(() =>
+      checkListResponse({ result: { result: false, msg: "请先登录" } })
+    ).toThrow(SessionExpiredError);
+  });
+
+  it("keeps an unrelated Chinese message a plain Error (BUI-1425)", () => {
+    let err: unknown;
+    try {
+      checkListResponse({ result: { result: false, msg: "系统繁忙" } });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(SessionExpiredError);
+  });
 });
 
 describe("listOrders (BUI-1378)", () => {

@@ -53,6 +53,13 @@ describe("callRpc business-layer rejection handling (BUI-141)", () => {
     await expect(callRpc(CONFIG, "ep", {})).rejects.toThrow(/set-cookie/);
   });
 
+  it("throws SessionExpiredError on the Chinese login message (BUI-1425)", async () => {
+    vi.stubGlobal("fetch", mockFetchJson(200, { result: false, msg: "请先登录" }));
+    await expect(callRpc(CONFIG, "ep", {})).rejects.toBeInstanceOf(
+      SessionExpiredError
+    );
+  });
+
   it("throws a typed SessionExpiredError on a login-rejection body (BUI-966)", async () => {
     // The exit-code mapping in cli.ts keys off this type, not the message text.
     vi.stubGlobal("fetch", mockFetchJson(200, { result: false, msg: "please login" }));
