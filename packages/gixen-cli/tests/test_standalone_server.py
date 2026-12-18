@@ -7,7 +7,7 @@ Tests marked xfail document behavior that requires PER-28/PER-30
 """
 
 import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, AsyncMock
 from fastapi.testclient import TestClient
 
 import sys
@@ -119,3 +119,28 @@ def test_extract_comics_route_absent_without_plugin(standalone):
     assert r.status_code == 404, (
         "/api/extract-comics is still registered inline in server/main.py — PER-30 not complete"
     )
+
+
+# --- BUI-1530: the local sniper is off unless explicitly enabled ---
+
+@pytest.mark.parametrize("value,expected", [(None, False), ("false", False), ("", False), ("true", True), ("TRUE", True)])
+def test_local_sniper_opt_in(tmp_path, monkeypatch, value, expected):
+    """eBay retired the MakeBid endpoint ebay_bidder uses, so an unset
+    LOCAL_SNIPER_ENABLED must not start EbayBidder (BUI-1530)."""
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "test.db"))
+    monkeypatch.setenv("GIXEN_USERNAME", "testuser")
+    monkeypatch.setenv("GIXEN_PASSWORD", "testpass")
+    monkeypatch.setenv("GIXEN_SYNC_ENABLED", "false")
+    if value is None:
+        monkeypatch.delenv("LOCAL_SNIPER_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("LOCAL_SNIPER_ENABLED", value)
+    bidder = MagicMock()
+    bidder.start = AsyncMock()
+    bidder.stop = AsyncMock()
+    with patch("server.main.GixenClient", return_value=_make_mock_gixen()), \
+         patch("server.main.ebay_bidder.EbayBidder", return_value=bidder) as ctor:
+        from server.main import app
+        with TestClient(app) as client:
+            assert client.get("/health").status_code == 200
+    assert ctor.called is expected
