@@ -2058,7 +2058,13 @@ async def lifespan(app: FastAPI):
         # Separate client so the loop's long scrape doesn't fight _api_lock.
         _sync_client = GixenClient()
         sync_task = asyncio.create_task(_sync_loop())
-    if os.getenv("LOCAL_SNIPER_ENABLED", "true") != "false":
+    # BUI-1530: off by default. eBay retired the legacy offer.ebay.com MakeBid
+    # endpoint ebay_bidder posts to: it now 302s to the item page, which has
+    # no bid form and is bot-blocked (HTTP 403). 830 fires from 2026-05-04 to
+    # 2026-12-17 produced zero OK results; Gixen places every real bid. Opt in
+    # with LOCAL_SNIPER_ENABLED=true only after rewriting ebay_bidder against
+    # eBay's current bid flow.
+    if os.getenv("LOCAL_SNIPER_ENABLED", "false").lower() == "true":
         _bidder = ebay_bidder.EbayBidder()
         await _bidder.start()
         sniper_task = asyncio.create_task(_sniper_loop())
