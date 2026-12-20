@@ -1,32 +1,62 @@
 # BUI-1497: Wish-List Tiers Design
 
-Status: draft for Hsu Ken's approval. Evidence: `docs/audit/2026-12-20-wish-list-tier-replay.md`.
+Status: draft for Hsu Ken's approval. Evidence: `docs/audit/2026-12-20-wish-list-tier-replay.md` and the tier sheet (https://claude.ai/artifact/UV4LGxDLCktHrbTg84xL2Q, revision 13).
 
 ## Problem
 
 Every wish-list book gets the same bid rules. Your 2026-12-10 regret review found the losses you regret are the books you wanted more. A low-confidence FMV band cuts the bid to 0.60 or 0.70 x FMV high whatever the book, and that cut sat on 96 of the 150 reviewed losses.
 
-## Decisions
+## Tiers
 
-- **Tiers** – Two: **Must-Have** and the default. Untiered books keep today's bids, so nothing changes until you tier a book. A third, lower tier has no evidence behind it, because you marked most losses as fine.
-- **Bid Effect** – A Must-Have book bids at least 0.80 x FMV high: `max(today's bid, 0.80 x fmv_high)`, never above `fmv_high`. It skips the FMV-confidence haircut only. The photo-grade haircut stays, since it guards against a misread grade, not thin comps. Rows with no FMV (refused, ceiling-capped, ledger-advisory) get no tier effect.
-- **Why 0.80** – The replay flips 128 of 537 past losses at 80% of fair value. At 0.90 the spend doubles and the price drifts to 92% of fair value.
-- **Assignment** – You tier by issue or by issue range ("Invincible #1-12"), through one command. The wish list has 97 series and 993 issues. A whole-series rule would tier 122 Invincible issues at once, so ranges are the unit.
-- **Hunt List** – A hunt-list book at or above its minimum grade counts as Must-Have, and its ceiling stays the cap. Below the minimum grade it gets the default rules. Only 4 of 22 hunt-list losses met the minimum grade.
-- **Advice, Not a Rule** – `comic-fmv` computes the Must-Have bid, and `/comic:buy` shows it at the existing bid gate as `Must-Have: $X (default $Y)`. You approve or override, as today.
+Every wish-list book has one of three tiers. You reviewed all 993 in the sheet.
+
+| Tier | Books | What It Means | Bid Rule |
+|---|---|---|---|
+| **Must-Have** | 47 | Big, costly keys you would regret losing | Bid FMV high |
+| **Want** | 147 | Keys around $50 to $80 raw, early Silver Age runs, artist runs | Bid at least 0.80 x FMV high |
+| **Fill-In** | 792 | Run filler | Today's rules, unchanged |
+
+Seven Uncanny X-Men rows duplicate The X-Men entries and leave in BUI-1539.
+
+## Tier Rules From Your Review
+
+- **Must-Have Is Big Keys Only** – First appearances and #1s of major characters, at Silver Age key prices.
+- **Hunt-List Status Is Not a Tier** – You moved ASM #134 to Fill-In and X-Men #96 and #108 to Want, all hunt-list books.
+- **Keys Around $50 to $80 Raw Are Want** – Examples are Cap #100, Hulk #180, FF #12, and ASM #20.
+- **Modern Run Issues Are Fill-In** – Unless they are a first appearance, such as Ultimate Fallout #4 (1st Miles Morales).
+- **New Books Default to Fill-In** – A book added later is Fill-In until you set its tier.
+
+## Bid Rules
+
+- **Must-Have** – The bid is FMV high. It skips the FMV-confidence haircut and the BUI-1219 median cap. The photo-grade haircut and the hunt-list ceiling still apply.
+- **Want** – The bid is `max(today's bid, 0.80 x fmv_high)`, never above FMV high. It skips the FMV-confidence haircut only.
+- **Fill-In** – No change.
+- **No FMV** – Refused, ceiling-capped, and ledger-advisory rows get no tier effect.
+- **Advice, Not a Rule** – `/comic:buy` shows the tier bid at the existing bid gate, such as `Must-Have: $X (default $Y)`. You approve or override, as today.
+
+## Evidence
+
+The replay matched 382 of 539 past losses to today's tiers, over 8 months. A loss "flips" when the tier bid beats the close plus one increment. That is an upper bound.
+
+| Tier | Losses | Rule | Books Won | Spend | Price vs. FMV Mid |
+|---|---|---|---|---|---|
+| Must-Have | 11 | 1.00 x high | 7 of 7 | $5,159 | 94% |
+| Must-Have | 11 | 0.90 x high | 5 of 7 | $4,234 | 91% |
+| Want | 101 | 0.80 x high | 24 | $1,861 | 84% |
+| Want | 101 | 0.90 x high | 42 | $2,973 | 91% |
+
+- **Why FMV High for Must-Have** – It wins every Must-Have book you lost, at 94% of fair value. A won book leaves the list, so this spend happens once.
+- **Why 0.80 for Want** – It wins 24 books for about $230 a month at 84% of fair value. At 0.90 the price drifts to 91%.
 
 ## Build
 
-1. **Store** – Add an optional `tier: "must_have"` field to `wish-list.json` items. The LOCG import no longer writes that file (BUI-208), so the field survives the sync, like the BUI-387 `year` stamp.
-2. **Server** – Add `POST /api/comics/wish-list/tier` to set or clear the tier by name or issue range. Return `tier` from the wish-list and collection-check reads.
-3. **Pricing** – Add a `--tier` input to `comic-fmv`, and apply the floor after `bid_factor`. Stamp `tier_floor=must_have` in the notes and carry `tier` in `--brief`.
-4. **Skills** – `/comic:buy` reads the tier from collection-check and passes it to `comic-fmv`. A new `/comic:wishlist-tier` sets tiers. The scan tools sort Must-Have first.
-5. **Deploy** – Server first, then the clients, per the repo rule.
-
-## Cost
-
-At 0.80, about $106 a month if 10% of wish-list books are Must-Have, and about $1,060 a month if all of them were. The figures are bounds from the replay, not forecasts.
+1. **Store** – Add an optional `tier` field (`must_have`, `want`, or `fill_in`) to `wish-list.json` items. The LOCG import no longer writes that file (BUI-208), so the field survives the sync, like the BUI-387 `year` stamp.
+2. **Server** – Add `POST /api/comics/wish-list/tier` to set tiers in bulk by name. Return `tier` from the wish-list and collection-check reads.
+3. **Load** – Load the reviewed sheet's tiers once through the new endpoint.
+4. **Pricing** – Add a `--tier` input to `comic-fmv`. Apply the tier floor after `bid_factor`, stamp `tier_floor=<tier>` in the notes, and carry `tier` in `--brief`.
+5. **Skills** – `/comic:buy` reads the tier from collection-check, passes it to `comic-fmv`, and shows it at the bid gate. `/comic:wishlist-add` takes an optional tier. The scan tools sort Must-Have first.
+6. **Deploy** – Server first, then the clients, per the repo rule.
 
 ## Out of Scope
 
-Tier-based digests, auto-tiering by key status, and any change to default-tier bids.
+Tier-based digests, auto-tiering new books by key status, and any change to Fill-In bids.
