@@ -42,6 +42,9 @@ AUTOSNIPE_CONFIG). An environment variable wins over the file.
                             (default ~/.local/state/comic-autosnipe/skips.json)
   AUTOSNIPE_REPO            repo root for grade-seats (default ~/Projects/comic-pipeline)
   AUTOSNIPE_DASHBOARD_URL   link printed in the message
+  AUTOSNIPE_PILOT           one book to search eBay for and snipe one copy of, off
+                            when empty (BUI-1566, see autosnipe_pilot.py):
+                            Amazing Spider-Man #149 (1975) | 6.0 | 40
 
 The message lists new snipes and the skips not reported before (or whose reason
 or price changed). On a night with nothing new it is one short line, or empty
@@ -70,6 +73,7 @@ from pathlib import Path
 
 from condition_defects import (DEFECT_LABELS, GRADE_FLOOR, GRADE_FLOOR_CODE, below_grade_floor,
                                grade_value)
+from ebay_fetch import usd_price
 
 CONFIG_DEFAULT = Path.home() / ".config" / "comic-autosnipe" / "env"
 DEFAULTS = {
@@ -82,6 +86,7 @@ DEFAULTS = {
     "AUTOSNIPE_SKIP_STATE": str(Path.home() / ".local" / "state" / "comic-autosnipe" / "skips.json"),
     "AUTOSNIPE_REPO": str(Path.home() / "Projects" / "comic-pipeline"),
     "AUTOSNIPE_DASHBOARD_URL": "http://mac-mini.tail9b7fa5.ts.net:8080/comics",
+    "AUTOSNIPE_PILOT": "",
     "COMICS_SERVER_URL": "http://localhost:8080",
 }
 ALLOWED_EDITIONS = {"single-issue", "annual", "giant-size", "king-size"}
@@ -236,6 +241,8 @@ SKIP_MESSAGES = {
     "lot_grade": ("The lot states no single grade", BUY),
     "lot_owned": ("You already own half or more of this lot", NOTHING),
     "duplicate": ("A second listing of a book that ends sooner elsewhere", NOTHING),
+    "pilot_book": ("May be the pilot book, which the pilot snipes on its own",
+                   "price it with /comic:buy if it is a different book"),
     "owned": ("You already own it", NOTHING),
     "maybe_owned": ("You may already own it", "check your collection"),
     "collection_stale": ("Your collection data is out of date", "sync it, then check this book"),
@@ -464,11 +471,18 @@ class Book:
 
     @property
     def price(self):
-        p = self.listing.get("current_price")
-        try:
-            return float(p) if p is not None else None
-        except (TypeError, ValueError):
-            return None
+        """The current bid in dollars, or None when unknown."""
+        return usd_price(self.listing)
+
+    def as_json(self):
+        return {"item_id": self.item_id, "name": self.name, "url": self.url,
+                "end": self.end.isoformat() if self.end else None, "grade": self.grade,
+                "grade_confidence": self.grade_confidence,
+                "grade_cached": self.grade_cached, "fmv": self.fmv,
+                "skip": self.skip, "skip_code": self.skip_code,
+                "skip_params": self.skip_params,
+                "status": self.status,
+                **({"lot": self.lot, "owned": self.owned} if self.lot else {})}
 
 
 # ---------- config and process helpers ----------
@@ -547,6 +561,15 @@ class Autosnipe:
         self.notes: list[str] = []
         self.alerts: list[str] = []  # plain-word problems that always send a message
         self.env = dict(os.environ, COMICS_SERVER_URL=cfg["COMICS_SERVER_URL"])
+        self.graded_new = 0  # new photo grades this run, counted against the cap
+        self.pilot = None
+        if cfg["AUTOSNIPE_PILOT"].strip():
+            try:
+                from autosnipe_pilot import Pilot
+                self.pilot = Pilot(self)
+            except Exception as e:  # noqa: BLE001 -- the watched run goes on without it
+                self.notes.append(f"pilot not started: {type(e).__name__}: {e}")
+                self.alerts.append("The one-book pilot could not start. Check the log.")
 
     # helpers
     def live(self):
@@ -834,6 +857,7 @@ class Autosnipe:
         cap = int(self.cfg["AUTOSNIPE_GRADE_MAX"])
         for b in fresh[cap:]:
             b.drop("grade_cap", f"Grade – over the {cap}-book grading cap for one run")
+        self.graded_new = len(fresh[:cap])
         self.grade_fresh(fresh[:cap], cache)
         self.save_grade_cache(cache)
 
@@ -941,8 +965,8 @@ class Autosnipe:
                 # build-batch needs one row per item. No comic_id: no FMV link.
                 lot_rows.append({"item_id": b.item_id, "comic_id": None,
                                  "max_bid": b.fmv["max_bid"], "flag_reason": None})
-        (self.workdir / "fmv_brief.json").write_text(
-            "\n".join([out.rstrip("\n"), *[json.dumps(r) for r in lot_rows]]) + "\n")
+        # A "rows" object: build-batch rejects a lone JSON line, a night with one book.
+        self.write("fmv_brief.json", {"rows": [*brief.values(), *lot_rows]})
 
     def price_lot(self, b, brief):
         books = {n: brief.get(f"lot:{b.item_id}:{n}") or {} for n in b.lot if n not in b.owned}
@@ -1002,21 +1026,27 @@ class Autosnipe:
                 total += bid
                 claimed += [(book, b.item_id, bool(b.lot)) for book in books]
 
+    def working_row(self, b):
+        """One gixen build-batch working-list row. The seller grade goes as a number:
+        build-batch stops the whole batch on text such as "Very Good+". b.grade is
+        already text or a number that comic-fmv, with the same grade map, accepted."""
+        seller_grade = None if b.lot or b.listing.get("certifier") else grade_value(b.seller_grade)
+        return {
+            "item_id": b.item_id, "title": b.name, "grade": None if b.lot else b.grade,
+            "listing_type": "Auction", "seller": b.listing.get("seller"),
+            **({"seller_grade": seller_grade} if seller_grade is not None else {}),
+            **({"photo_grade": b.photo_grade} if b.photo_grade is not None else {}),
+            **({"grade_confidence": b.grade_confidence} if b.grade_confidence else {}),
+            **{k: b.listing[k] for k in ("certifier", "cert_number", "label") if b.listing.get(k)},
+            "end_date_iso": b.listing.get("end_date_iso"),
+        }
+
     def add_snipes(self):
         todo = self.live()
         if not todo or self.dry_run:
             return
         brief = str(self.workdir / "fmv_brief.json")
-        wl = self.write("working_list.json", [{
-            "item_id": b.item_id, "title": b.name, "grade": None if b.lot else b.grade,
-            "listing_type": "Auction", "seller": b.listing.get("seller"),
-            **({"seller_grade": b.seller_grade}
-               if b.seller_grade and not b.lot and not b.listing.get("certifier") else {}),
-            **({"photo_grade": b.photo_grade} if b.photo_grade is not None else {}),
-            **({"grade_confidence": b.grade_confidence} if b.grade_confidence else {}),
-            **{k: b.listing[k] for k in ("certifier", "cert_number", "label") if b.listing.get(k)},
-            "end_date_iso": b.listing.get("end_date_iso"),
-        } for b in todo])
+        wl = self.write("working_list.json", [self.working_row(b) for b in todo])
         rows = str(self.workdir / "rows.json")
         self.call(["gixen", "build-batch", brief, wl, "--out", rows], "gixen build-batch")
         results = str(self.workdir / "add_results.json")
@@ -1111,6 +1141,8 @@ class Autosnipe:
     def execute(self):
         self.read_watchlist()
         self.fetch_and_identify()
+        if self.pilot:
+            self.pilot.claim_watched()
         self.drop_duplicates()
         self.check_collection()
         self.grade()
@@ -1118,6 +1150,8 @@ class Autosnipe:
         self.apply_spend_cap()
         self.add_snipes()
         self.record_outcomes()
+        if self.pilot:  # last, so it cannot hold up or fail the watched books
+            self.pilot.run()
 
     # output
     def sniped(self):
@@ -1128,15 +1162,8 @@ class Autosnipe:
 
     def summary(self):
         return {"dry_run": self.dry_run, "workdir": str(self.workdir), "notes": self.notes,
-                "books": [{"item_id": b.item_id, "name": b.name, "url": b.url,
-                           "end": b.end.isoformat() if b.end else None, "grade": b.grade,
-                           "grade_confidence": b.grade_confidence,
-                           "grade_cached": b.grade_cached, "fmv": b.fmv,
-                           "skip": b.skip, "skip_code": b.skip_code,
-                           "skip_params": b.skip_params,
-                           "status": b.status,
-                           **({"lot": b.lot, "owned": b.owned} if b.lot else {})}
-                          for b in self.books]}
+                "books": [b.as_json() for b in self.books],
+                **({"pilot": self.pilot.summary()} if self.pilot else {})}
 
 
 def skip_key(b):
@@ -1212,7 +1239,14 @@ def format_message(snipe, error=None, *, news=None, quiet_ok=False):
     if error:
         news = []
     head = "Watchlist Sniper (dry run, nothing added)" if snipe.dry_run else "Watchlist Sniper"
-    if not (error or sniped or news or snipe.alerts):
+    pilot = []
+    if snipe.pilot:
+        try:
+            pilot = snipe.pilot.lines()
+        except Exception as err:  # noqa: BLE001 -- never lose the watched message
+            snipe.notes.append(f"pilot message failed: {type(err).__name__}: {err}")
+            pilot = ["The one-book pilot could not report tonight. Check the log."]
+    if not (error or sniped or news or snipe.alerts or pilot):
         return "" if quiet_ok else f"{e(head)}: nothing new tonight."
 
     def link(b):
@@ -1234,6 +1268,8 @@ def format_message(snipe, error=None, *, news=None, quiet_ok=False):
         for b in news:
             reason, step = plain_skip(b)
             lines.append(f"• {link(b)} – {e(reason)}. Next: {e(step)}.")
+    if pilot:
+        lines += ["", *pilot]
     for alert in dict.fromkeys(snipe.alerts):
         lines.append(e(alert))
     lines.append(f"\n<a href=\"{e(snipe.cfg['AUTOSNIPE_DASHBOARD_URL'])}\">Dashboard</a>")
@@ -1276,6 +1312,8 @@ def main(argv=None):
     # Last, so a skip counts as reported only once its message is written.
     if not error and not snipe.dry_run:
         snipe.save_skip_state(state, news)
+        if snipe.pilot:
+            snipe.pilot.commit()
     return code
 
 

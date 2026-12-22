@@ -1,7 +1,9 @@
 """comic-autosnipe (BUI-1340): every gate skips, and only clean books are sniped."""
 
 import ast
+import importlib.util
 import json
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -10,6 +12,13 @@ import pytest
 import autosnipe
 from autosnipe import Autosnipe, consensus, format_message, load_config
 
+# The real gixen build-batch code, so a file it would reject fails here too.
+_spec = importlib.util.spec_from_file_location(
+    "gixen_add_batch", Path(__file__).parents[3] / "packages" / "gixen-cli" / "add_batch.py")
+add_batch = importlib.util.module_from_spec(_spec)
+sys.modules["gixen_add_batch"] = add_batch
+_spec.loader.exec_module(add_batch)
+
 NOW = datetime(2026, 11, 3, 15, 0, tzinfo=timezone.utc)
 
 
@@ -17,7 +26,11 @@ def iso(hours):
     return (NOW + timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
 
 
-def listing(iid, title, *, price=10.0, grade="VF 8.0", hours=48, **extra):
+def listing(iid, title, *, price=10.0, grade="8.0", hours=48, **extra):
+    # parse_item() gives the price as text. test_listing_price_has_the_real_shape
+    # holds this to it.
+    if not isinstance(price, str):
+        price = f"${price:.2f}"
     return {"item_id": iid, "title": title, "listing_type": "Auction",
             "current_price": price, "end_date_iso": iso(hours), "grade": grade,
             "grade_source": "title" if grade else "missing", "condition_defects": [],
@@ -81,9 +94,13 @@ class Fake:
                 out.append(json.dumps(base))
             return 0, "table\n" + "\n".join(out), ""
         if argv[:2] == ["gixen", "build-batch"]:
-            Path(argv[argv.index("--out") + 1]).write_text("[]")
             self.working_list = json.loads(Path(argv[3]).read_text())
-            self.brief = autosnipe.json_lines(Path(argv[2]).read_text())
+            try:
+                self.brief = add_batch.parse_brief_rows(Path(argv[2]).read_text())
+                self.built = add_batch.build_batch_rows(self.brief, self.working_list, None).rows
+            except add_batch.AddBatchError as e:
+                return 1, "", f"Error: {e}"
+            Path(argv[argv.index("--out") + 1]).write_text(json.dumps(self.built))
             return 0, "", ""
         if argv[:2] == ["gixen", "add-batch"]:
             rows = [{"item_id": w["item_id"], "status": self.add_status} for w in self.working_list]
@@ -113,7 +130,23 @@ def test_clean_book_is_sniped_and_recorded(tmp_path):
     s.execute()
     assert [b.item_id for b in s.sniped()] == ["1"]
     assert ["ebay-watchlist", "--record", "1", "--outcome", "sniped"] in fake.calls
-    assert fake.working_list[0]["seller_grade"] == "VF 8.0"
+    assert (fake.built[0]["seller_grade"], fake.built[0]["grade"]) == (8.0, 8.0)
+
+
+@pytest.mark.parametrize("singles,lots", [(1, 0), (2, 0), (0, 1), (1, 1), (0, 2), (2, 2)])
+def test_every_night_size_passes_the_real_build_batch(tmp_path, singles, lots):
+    listings = {f"s{n}": listing(f"s{n}", f"X-Men #{140 + n} (1981)") for n in range(singles)}
+    listings |= {f"l{n}": lot_listing(f"l{n}", f"{name} #1-4 Lot of 4 VF 1985")
+                 for n, name in zip(range(lots), ("Iron Man", "Daredevil"))}
+    fake = Fake(watch(*listings), listings)
+    s = make(fake, tmp_path, AUTOSNIPE_SPEND_CAP=1000)
+    s.execute()
+    assert {b.item_id: b.skip for b in s.books} == dict.fromkeys(listings)
+    assert {r["item_id"]: r["max_bid"] for r in fake.built} == {
+        i: 40 if i[0] == "s" else 136 for i in listings}
+    # A lot covers several comics, so only a single is linked to one.
+    assert {r["item_id"] for r in fake.built if "comic_id" in r} == {
+        i for i in listings if i[0] == "s"}
 
 
 def test_dry_run_adds_and_records_nothing(tmp_path):
@@ -226,6 +259,53 @@ def test_fmv_and_price_gates(tmp_path, fmv, reason):
     s = make(fake, tmp_path)
     s.execute()
     assert by_id(s)["1"].skip.startswith(reason)
+
+
+@pytest.mark.parametrize("value,currency", [("41.29", "USD"), ("1234.50", "USD"), ("25", "GBP"),
+                                            ("5.00", "CAD")])
+def test_listing_price_has_the_real_shape(value, currency):
+    import ebay_fetch
+    money = {"value": value, "currency": currency}
+    raw = {"itemId": "v1|1|0", "title": "X-Men #141 (1981)", "buyingOptions": ["AUCTION"],
+           "currentBidPrice": money, "price": money}
+    for parsed in (ebay_fetch.parse_item(raw), ebay_fetch.parse_item_summary(raw)):
+        book = autosnipe.Book("1", "u", "t", None, listing=parsed)
+        if currency == "USD":
+            assert parsed["current_price"] == listing("1", "t", price=float(value))["current_price"]
+            assert book.price == float(value)
+        else:
+            assert book.price is None
+
+
+@pytest.mark.parametrize("text,value", [("$1,234.50", 1234.5), ("$0.99", 0.99), ("$0.00", None),
+                                        ("GBP 41.29", None), ("C $41.29", None), ("$", None),
+                                        (None, None), ("$nan", None)])
+def test_current_bid_text(text, value):
+    assert autosnipe.Book("1", "u", "t", None, listing={"current_price": text}).price == value
+
+
+@pytest.mark.parametrize("price,skipped", [("$39.99", False), ("$40.00", True), ("$1,040.00", True),
+                                           ("GBP 90.00", False)])
+def test_a_single_at_or_over_the_max_bid_is_skipped(tmp_path, price, skipped):
+    fake = Fake(watch("1"), {"1": listing("1", "X-Men #141 (1981)", price=price)})
+    s = make(fake, tmp_path, AUTOSNIPE_GRADE_OVER=5000)  # the fake max bid is $40
+    s.execute()
+    assert (by_id(s)["1"].skip_code == "over_max") is skipped
+    assert any(c[:2] == ["gixen", "add-batch"] for c in fake.calls) is not skipped
+    if skipped:
+        assert f"Bidding is at {price.split('.')[0]}, max bid is $40" in format_message(s)
+
+
+@pytest.mark.parametrize("price,graded", [("$100.00", False), ("$100.01", True),
+                                          ("$1,250.00", True)])
+def test_a_stated_grade_is_checked_only_over_the_limit(tmp_path, price, graded):
+    seat = {"failed": False, "grade": 6.5, "confidence": "HIGH"}
+    fake = Fake(watch("1"), {"1": listing("1", "X-Men #141 (1981)", price=price)},
+                seats={"1": {"seats": [seat, seat]}}, fmv={"1": {"max_bid": 2000}})
+    s = make(fake, tmp_path, AUTOSNIPE_SPEND_CAP=5000)
+    s.execute()
+    assert by_id(s)["1"].grade == (6.5 if graded else "8.0")
+    assert any(c[0] == "grade-seats" for c in fake.calls) is graded
 
 
 def test_spend_cap_keeps_soonest_ending(tmp_path):
@@ -480,6 +560,13 @@ def test_a_price_or_reason_change_is_sent_again(tmp_path, monkeypatch):
     assert "Not clear which comic this is" in msg
 
 
+def test_an_over_max_skip_repeats_only_when_the_bid_moves(tmp_path, monkeypatch):
+    def sent(price):
+        fake = Fake(watch("1"), {"1": listing("1", "X-Men #141 (1981)", price=price)})
+        return "Bidding is at" in night(tmp_path, monkeypatch, fake, "--quiet-ok")[1]
+    assert [sent(p) for p in ("$41.29", "$41.29", "$43.50", "$43.50")] == [True, False, True, False]
+
+
 def test_ending_soon_does_not_repeat_a_reported_book(tmp_path, monkeypatch):
     night(tmp_path, monkeypatch, lot(), "--quiet-ok")
     assert night(tmp_path, monkeypatch, Fake(watch("1", hours=3), {}), "--quiet-ok") == (0, "")
@@ -661,8 +748,9 @@ def test_lot_gates(tmp_path, title, extra, code):
 
 
 def test_lot_current_bid_and_spend_cap_apply_to_the_whole_lot(tmp_path):
-    _, _, b = run_lot(tmp_path, lot_listing(price=136.0))  # max bid is $136
-    assert b.skip_code == "over_max"
+    for price, code in (("$135.99", None), ("$136.00", "over_max"), ("$1,136.00", "over_max")):
+        _, _, b = run_lot(tmp_path, lot_listing(price=price))  # max bid is $136
+        assert b.skip_code == code
     _, _, b = run_lot(tmp_path, cfg={"AUTOSNIPE_SPEND_CAP": 135})
     assert b.skip_code == "spend_cap"
 

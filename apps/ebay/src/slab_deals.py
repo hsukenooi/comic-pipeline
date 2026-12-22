@@ -32,7 +32,7 @@ import requests
 
 import grade_tokens
 from comic_identity import should_reject
-from ebay_fetch import get_token, load_config, search_by_keyword
+from ebay_fetch import get_token, load_config, search_by_keyword, usd_price
 from seller_scan import _server_base
 
 DEFAULT_SHORTLIST = 3
@@ -159,17 +159,6 @@ def _health_gate(base: str) -> None:
 # --- Step 2: active listings ----------------------------------------------
 
 
-def _price(item: dict) -> float | None:
-    """USD price of a parsed itemSummary, or None (no currency blending)."""
-    raw = item.get("current_price")
-    if not isinstance(raw, str) or not raw.startswith("$"):
-        return None
-    try:
-        return float(raw[1:].replace(",", ""))
-    except ValueError:
-        return None
-
-
 def _squash(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
@@ -224,7 +213,7 @@ def classify_listing(item: dict, *, title: str, issue: str,
             text, title, issue,
             release_year=str(year) if year else None, include_graded=True):
         return None, "rejected"
-    price = _price(item)
+    price = usd_price(item)
     if price is None:
         return None, "no_usd_price"
     return {
@@ -258,15 +247,16 @@ def screen_listings(items: list[dict], *, title: str, issue: str,
     return kept, dropped
 
 
-def search_listings(keyword: str, *, max_results: int) -> list[dict]:
-    """Browse API search over auctions and BIN. Hard-fails on a Browse error:
+def search_listings(keyword: str, *, max_results: int,
+                    buying_options: str = "AUCTION|FIXED_PRICE") -> list[dict]:
+    """Browse API search over auctions and BIN by default. Hard-fails on a Browse error:
     a failed search must not read as 'no listings'."""
     client_id, client_secret, base_url = load_config()
     token = get_token(client_id, client_secret, base_url)
     errors: list[str] = []
     items = search_by_keyword(keyword, token, base_url,
                               max_results=max_results,
-                              buying_options="AUCTION|FIXED_PRICE",
+                              buying_options=buying_options,
                               on_error=errors.append)
     if errors:
         raise SlabDealsError(f"eBay Browse search failed: {errors[0]}")

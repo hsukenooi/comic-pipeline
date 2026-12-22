@@ -2237,10 +2237,10 @@ class TestActiveAsks:
     """BUI-954: the active-ask ceiling — `search_active_asks` and its
     identity filter `_title_matches_ask_identity`, all network mocked."""
 
-    # ── _parse_active_ask_price ─────────────────────────────────────────
+    # ── usd_price ─────────────────────────────────────────
 
     def test_price_parses_usd(self):
-        assert ebay_fetch._parse_active_ask_price(
+        assert ebay_fetch.usd_price(
             {"current_price": "$1,495.00"}
         ) == 1495.00
 
@@ -2248,13 +2248,13 @@ class TestActiveAsks:
         """A non-USD price (GBP 25.00, no leading '$') is never counted —
         no FX conversion, and a display-only ceiling must not blend
         currencies (same posture as BUI-675's raw-comp currency gate)."""
-        assert ebay_fetch._parse_active_ask_price(
+        assert ebay_fetch.usd_price(
             {"current_price": "GBP 25.00"}
         ) is None
 
     def test_price_rejects_missing_or_unparseable(self):
-        assert ebay_fetch._parse_active_ask_price({}) is None
-        assert ebay_fetch._parse_active_ask_price(
+        assert ebay_fetch.usd_price({}) is None
+        assert ebay_fetch.usd_price(
             {"current_price": "$not-a-number"}
         ) is None
 
