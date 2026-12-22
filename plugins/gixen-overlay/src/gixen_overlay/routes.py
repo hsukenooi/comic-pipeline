@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Body, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Body, File, HTTPException, Query, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse
 
@@ -32,6 +32,8 @@ from gixen_overlay.db import (
     upsert_fmv,
     upsert_comps,
     append_fmv_history,
+    log_fmv_proposals,
+    list_fmv_proposals,
     link_fmv_to_bid,
     get_primary_fmv_for_bid,
     list_comics,
@@ -73,6 +75,7 @@ from gixen_overlay import locg_lookup
 from gixen_overlay.locg_lookup import resolve_year_and_locg
 from gixen_overlay.models import (
     UpsertComicRequest,
+    FmvProposalsRequest,
     CompsIngestRequest,
     CompsExcludeRequest,
     CompsExcludeByIdRequest,
@@ -600,6 +603,29 @@ async def api_upsert_comic(req: UpsertComicRequest, request: Request):
         "certifier": req.certifier,
         "label": req.label,
     }
+
+
+@router.post("/api/comics/fmv-proposals")
+async def api_log_fmv_proposals(req: FmvProposalsRequest, request: Request):
+    """Append the user's decisions on refused books to the proposal log
+    (BUI-1569). One bad row 422s the whole call. Repeating a call is safe: a
+    row identical to the item's latest is counted under `duplicates`.
+    Returns `{logged, duplicates}`."""
+    return log_fmv_proposals(
+        request.app.state.db, [p.model_dump() for p in req.proposals])
+
+
+@router.get("/api/comics/fmv-proposals")
+async def api_list_fmv_proposals(
+    request: Request, item_id: str | None = None,
+    limit: int = Query(default=500, ge=1, le=5000),
+):
+    """Logged proposals, newest first, each beside its auction's final price
+    (BUI-1569): `{count, proposals: [...]}`. An unknown price is null, with
+    `final_price_tried` naming the sources looked at. See
+    `list_fmv_proposals`."""
+    rows = list_fmv_proposals(request.app.state.db, item_id=item_id, limit=limit)
+    return {"count": len(rows), "proposals": rows}
 
 
 @router.post("/api/comics/comps")

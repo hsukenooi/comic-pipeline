@@ -19,6 +19,8 @@ from gixen_overlay.db import (
     FMV_LABEL_UNIVERSAL,
     FMV_LABELS,
     FMV_PRICING_BASES,
+    FMV_PROPOSAL_DECISIONS,
+    FMV_PROPOSAL_PATHS,
     FMV_PROVENANCES,
 )
 
@@ -1132,6 +1134,61 @@ class CompsRestampRequest(BaseModel):
         if not v:
             raise ValueError("items must be a non-empty list")
         return v
+
+
+class FmvProposalItem(BaseModel):
+    """One decision on a refused book (BUI-1569). `apps/fmv`'s
+    `record_decisions` is the only producer. `max_bid` fields are null for a
+    Skip; the shape checks keep a log row from contradicting itself."""
+
+    item_id: str = Field(min_length=1)
+    comic_id: int | None = None
+    fmv_id: int | None = None
+    grade: float | None = None
+    certifier: str = FMV_CERTIFIER_NONE
+    label: str = FMV_LABEL_UNIVERSAL
+    flag_reason: str
+    path: str
+    proposed_max_bid: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    final_max_bid: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    decision: str
+    evidence: str | None = None
+
+    @field_validator("certifier", mode="before")
+    @classmethod
+    def _certifier(cls, v: Any) -> str:
+        return _coerce_certifier(v)
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _label(cls, v: Any) -> str:
+        return _coerce_label(v)
+
+    @model_validator(mode="after")
+    def _shape(self) -> "FmvProposalItem":
+        for name, value, allowed in (
+            ("flag_reason", self.flag_reason, FMV_FLAG_REASONS),
+            ("path", self.path, FMV_PROPOSAL_PATHS),
+            ("decision", self.decision, FMV_PROPOSAL_DECISIONS),
+        ):
+            if value not in allowed:
+                raise ValueError(f"{name} must be one of: {', '.join(allowed)}")
+        if (self.path == "skip") != (self.proposed_max_bid is None):
+            raise ValueError("proposed_max_bid is null exactly when path is skip")
+        if self.decision == "skip" and self.final_max_bid is not None:
+            raise ValueError("a skip has no final_max_bid")
+        if self.decision == "change" and self.final_max_bid is None:
+            raise ValueError("a change needs a final_max_bid")
+        if (self.decision == "approve"
+                and self.final_max_bid != self.proposed_max_bid):
+            raise ValueError("an approve keeps the proposed number")
+        return self
+
+
+class FmvProposalsRequest(BaseModel):
+    """POST /api/comics/fmv-proposals."""
+
+    proposals: list[FmvProposalItem] = Field(min_length=1, max_length=500)
 
 
 class SlabWatchRequest(BaseModel):

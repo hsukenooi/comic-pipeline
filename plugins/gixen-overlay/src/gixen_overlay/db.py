@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Any
 
+from server.db import TOMBSTONE_STATUSES_SQL
+
 logger = logging.getLogger(__name__)
 
 # BUI-656: the comps ledger's closed vocabularies (KTD3). Single-sourced here
@@ -508,6 +510,34 @@ def create_tables(conn: sqlite3.Connection) -> None:
         "ON comps(provider, product_id, COALESCE(comic_id, -1), pool)"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_comps_comic ON comps(comic_id)")
+    # BUI-1569: the proposal log, one row per decision on a refused book, so
+    # the proposals can later be scored against what the auctions sold for.
+    # Append-only: nothing in this module updates or deletes a row. The ids are
+    # deliberately not foreign keys, so deleting a book keeps its log. The
+    # vocabularies are checked in `models.FmvProposalItem` only, because a
+    # CHECK here would need a table rebuild to widen.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS fmv_proposals (
+            id               INTEGER PRIMARY KEY,
+            item_id          TEXT NOT NULL,
+            comic_id         INTEGER,
+            fmv_id           INTEGER,
+            grade            REAL,
+            certifier        TEXT NOT NULL,
+            label            TEXT NOT NULL,
+            flag_reason      TEXT NOT NULL,
+            path             TEXT NOT NULL,
+            proposed_max_bid REAL,
+            final_max_bid    REAL,
+            decision         TEXT NOT NULL,
+            evidence         TEXT,
+            created_at       TEXT NOT NULL
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_fmv_proposals_item "
+        "ON fmv_proposals(item_id)"
+    )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_comps_observed ON comps(observed_at)"
     )
@@ -3202,6 +3232,93 @@ def upsert_fmv(
 # ---------------------------------------------------------------------------
 # fmv_history (BUI-659)
 # ---------------------------------------------------------------------------
+
+
+FMV_PROPOSAL_PATHS = ("ceiling_cap", "skip")
+FMV_PROPOSAL_DECISIONS = ("approve", "change", "skip")
+_FMV_PROPOSAL_FIELDS = (
+    "item_id", "comic_id", "fmv_id", "grade", "certifier", "label",
+    "flag_reason", "path", "proposed_max_bid", "final_max_bid", "decision",
+    "evidence",
+)
+
+
+def log_fmv_proposals(conn: sqlite3.Connection, proposals: list[dict]) -> dict:
+    """Append decisions on refused books to `fmv_proposals` (BUI-1569).
+
+    All or nothing. A row identical to the LATEST one for its item is a retry
+    and is counted, not appended. Comparing with the latest only means a
+    decision changed and then changed back is still recorded.
+    Returns `{logged, duplicates}`.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    columns = ", ".join(_FMV_PROPOSAL_FIELDS)
+    marks = ", ".join("?" for _ in _FMV_PROPOSAL_FIELDS)
+    logged = duplicates = 0
+    try:
+        for p in proposals:
+            values = tuple(p[f] for f in _FMV_PROPOSAL_FIELDS)
+            latest = conn.execute(
+                f"SELECT {columns} FROM fmv_proposals WHERE item_id = ? "
+                "ORDER BY id DESC LIMIT 1", (p["item_id"],)).fetchone()
+            if latest is not None and tuple(latest) == values:
+                duplicates += 1
+                continue
+            conn.execute(
+                f"INSERT INTO fmv_proposals ({columns}, created_at) "
+                f"VALUES ({marks}, ?)", (*values, now))
+            logged += 1
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {"logged": logged, "duplicates": duplicates}
+
+
+def list_fmv_proposals(conn: sqlite3.Connection, *, item_id: str | None = None,
+                       limit: int = 500) -> list[dict]:
+    """Newest-first proposals, each beside its auction's final price.
+
+    The price comes from our own bid when it resolved WON or LOST (the
+    tombstone is excluded, as in every results view), else from the comps
+    ledger, whose `product_id` is the eBay item id; that is what covers a
+    book we skipped. A best-offer comp is not used: its price is the list
+    price. `final_price_source` is 'bids', 'comps', or null, and
+    `final_price_tried` names the sources looked at.
+    """
+    where, params = ("WHERE item_id = ?", [item_id]) if item_id else ("", [])
+    rows = [dict(r) for r in conn.execute(
+        f"SELECT * FROM fmv_proposals {where} ORDER BY id DESC LIMIT ?",
+        (*params, limit)).fetchall()]
+    ids = sorted({r["item_id"] for r in rows})
+    from_bids: dict[str, float] = {}
+    from_comps: dict[str, float] = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        marks = ", ".join("?" for _ in chunk)
+        # Ascending id, so the newest bid row for an item wins the dict slot.
+        for b in conn.execute(
+            f"SELECT item_id, winning_bid FROM bids WHERE item_id IN ({marks}) "
+            f"AND status NOT IN ({TOMBSTONE_STATUSES_SQL}) "
+            "AND status IN ('WON', 'LOST') AND winning_bid IS NOT NULL "
+            "ORDER BY id", chunk):
+            from_bids[b["item_id"]] = b["winning_bid"]
+        for c in conn.execute(
+            f"SELECT product_id, price FROM comps WHERE product_id IN ({marks}) "
+            "AND price IS NOT NULL AND COALESCE(best_offer, 0) = 0 "
+            "ORDER BY id DESC", chunk):
+            from_comps[c["product_id"]] = c["price"]
+    for r in rows:
+        iid = r["item_id"]
+        if iid in from_bids:
+            r["final_price"] = from_bids[iid]
+            r["final_price_source"] = "bids"
+            r["final_price_tried"] = ["bids"]
+        else:
+            r["final_price"] = from_comps.get(iid)
+            r["final_price_source"] = "comps" if iid in from_comps else None
+            r["final_price_tried"] = ["bids", "comps"]
+    return rows
 
 
 def append_fmv_history(
