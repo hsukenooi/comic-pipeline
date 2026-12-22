@@ -10,6 +10,7 @@ import sys
 import click
 
 import fmv_runner
+import record_decisions as record_decisions_module
 import sentinel_probe as sentinel_probe_module
 
 
@@ -153,13 +154,34 @@ def _print_version(ctx: click.Context, param: click.Parameter, value: bool) -> N
                    "sensitivity gate). --out still writes its local file. "
                    "Cannot combine with --sentinel-probe or "
                    "--slab-watch-collect.")
+@click.option("--record-decisions", "decisions_path",
+              type=click.Path(exists=True), default=None,
+              help="BUI-1569: record the user's decisions on refused books "
+                   "instead of pricing. Takes a JSON list of {item_id, "
+                   "decision: approve|change|skip, max_bid}, saves each "
+                   "approved cap as a curated price, logs every proposal, and "
+                   "writes the overrides file for `gixen build-batch`. Every "
+                   "refused book in --results needs a decision, and approve "
+                   "must repeat the proposed number. Needs --results and "
+                   "--overrides-out. With --probe it only checks the files.")
+@click.option("--results", "results_path", type=click.Path(exists=True),
+              default=None,
+              help="The --out file of the pricing run being decided. Only "
+                   "with --record-decisions.")
+@click.option("--overrides-out", "overrides_path", type=click.Path(),
+              default=None,
+              help="Where --record-decisions writes the build-batch "
+                   "overrides. Replaced on success, removed on failure.")
 def cli(batch_path: str | None, out_path: str | None,
         max_age_days: float, force: bool, grade_window: float | None,
         quiet: bool, brief: bool, server_url: str | None,
         inversion_sweep: bool, sentinel_probe: bool,
         list_slab_watch: bool, slab_watch_collect: bool,
         unpriced_rerun: bool = False,
-        probe: bool = False) -> None:
+        probe: bool = False,
+        decisions_path: str | None = None,
+        results_path: str | None = None,
+        overrides_path: str | None = None) -> None:
     """Compute fair market value for a batch of comics.
 
     Pipeline per book:
@@ -200,6 +222,19 @@ def cli(batch_path: str | None, out_path: str | None,
             "warning: GIXEN_SERVER_URL is deprecated; use COMICS_SERVER_URL",
             err=True,
         )
+    if decisions_path or results_path or overrides_path:
+        if not (decisions_path and results_path and overrides_path):
+            raise click.UsageError(
+                "--record-decisions, --results, and --overrides-out go "
+                "together.")
+        if (batch_path or out_path or sentinel_probe or slab_watch_collect
+                or unpriced_rerun or inversion_sweep or list_slab_watch):
+            raise click.UsageError(
+                "--record-decisions cannot combine with a pricing run or "
+                "another mode.")
+        sys.exit(record_decisions_module.run_record_decisions(
+            results_path=results_path, decisions_path=decisions_path,
+            overrides_path=overrides_path, server_url=server_url, probe=probe))
     if probe and (sentinel_probe or slab_watch_collect or unpriced_rerun):
         raise click.UsageError(
             "--probe is a pricing no-write mode and cannot combine with "

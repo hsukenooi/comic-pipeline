@@ -5620,6 +5620,8 @@ class TestBriefProjection:
                   # BUI-954: the active-ask ceiling. Additive — null on every
                   # row without one.
                   "active_ask_low", "active_ask_n",
+                  # BUI-1569: what to do with a refused book. Additive.
+                  "proposal",
                   # BUI-1219: the median, five-tier bid tier, and what
                   # max_bid was built from. Additive.
                   "median", "bid_tier", "bid_basis",
@@ -5642,6 +5644,7 @@ class TestBriefProjection:
         brief = fmv_runner._brief_row(row)
         assert set(brief) == self.BRIEF_KEYS
         assert brief == {"item_id": "111", "comic_id": 42, "fmv_id": 7,
+                         "proposal": None,  # BUI-1569: not refused
                          "max_bid": 80, "flag_reason": None,
                          "confidence": "HIGH", "fmv_low": 90, "fmv_high": 100,
                          "fmv_notes": "window=n/a | cv=10% | label=HIGH",

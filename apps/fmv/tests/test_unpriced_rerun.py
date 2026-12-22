@@ -98,6 +98,16 @@ class TestSelection:
         assert [b["title"] for b in run.call_args.kwargs["books"]] == ["Live"]
         assert "1 superseded stub(s) skipped" in capsys.readouterr().out
 
+    def test_an_approved_curated_cap_takes_no_slot(self):
+        # BUI-1569: the run would only skip it, and it never moves.
+        curated = {**_row(1, "Curated", "1", flag="one_sided",
+                          updated="2026-01-01T00:00:00+00:00"),
+                   "fmv_provenance": "hand", "fmv_ceiling_cap": 60.0}
+        rows = [curated, _row(2, "Live", "1",
+                              updated="2026-05-01T00:00:00+00:00")]
+        _, run, _ = _go({"none": rows}, [_fresh()], max_requests=1)
+        assert [b["title"] for b in run.call_args.kwargs["books"]] == ["Live"]
+
     def test_malformed_identity_skipped_and_counted(self, capsys):
         by = {"none": [_row(1, "", "1"), _row(2, "Ok", "")] +
               [_row(3, "Fine", "2")]}

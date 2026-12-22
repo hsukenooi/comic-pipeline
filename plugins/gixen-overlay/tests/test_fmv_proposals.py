@@ -1,0 +1,365 @@
+"""BUI-1569: the proposal log, and `comic-fmv --record-decisions` against the
+real server.
+
+The end-to-end half runs apps/fmv's own code against the real routes and a
+temporary database. A mock at the contract boundary cannot test the contract
+(BUI-673), and here a mismatch would either lose an approved price or put it on
+the wrong row.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+import pytest
+
+from add_batch import AddBatchError, build_batch_rows
+
+from .conftest import _seeded_client
+
+FMV_SRC = Path(__file__).resolve().parents[3] / "apps" / "fmv" / "src"
+URL = "/api/comics/fmv-proposals"
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    store.mkdir()
+    with _seeded_client(tmp_path, monkeypatch, store) as c:
+        c.db_file = tmp_path / "test.db"
+        yield c
+
+
+def _row(**kw):
+    return {"item_id": "111", "comic_id": 1, "fmv_id": 2, "grade": 6.0,
+            "certifier": "none", "label": "universal",
+            "flag_reason": "one_sided", "path": "ceiling_cap",
+            "proposed_max_bid": 60, "final_max_bid": 60,
+            "decision": "approve", "evidence": "why", **kw}
+
+
+SKIP = {"path": "skip", "proposed_max_bid": None, "final_max_bid": None}
+
+
+def _post(client, *rows):
+    return client.post(URL, json={"proposals": list(rows)})
+
+
+def _get(client, **params):
+    return client.get(URL, params=params).json()["proposals"]
+
+
+# ─── The log ──────────────────────────────────────────────────────────────────
+
+def test_round_trip_keeps_every_field(client):
+    assert _post(client, _row()).json() == {"logged": 1, "duplicates": 0}
+    (got,) = _get(client)
+    for key, value in _row().items():
+        assert got[key] == value
+    assert got["created_at"]
+    assert got["final_price"] is None and got["final_price_source"] is None
+    assert got["final_price_tried"] == ["bids", "comps"]
+
+
+def test_a_repeat_is_not_appended_but_a_changed_mind_is(client):
+    a, b = _row(), _row(decision="change", final_max_bid=75)
+    _post(client, a)
+    assert _post(client, a).json() == {"logged": 0, "duplicates": 1}
+    _post(client, b)
+    assert _post(client, a).json() == {"logged": 1, "duplicates": 0}
+    assert [r["final_max_bid"] for r in _get(client)] == [60, 75, 60]
+
+
+@pytest.mark.parametrize("bad", [
+    {"path": "guess"},
+    {"decision": "maybe"},
+    {"flag_reason": "nope"},
+    {"path": "skip"},                                     # a skip with a number
+    {"proposed_max_bid": None, "final_max_bid": None},    # a cap without one
+    {"final_max_bid": 75},                                # approve != proposed
+    {"decision": "skip"},                                 # skip with a number
+    {"decision": "change", "final_max_bid": None},
+    {"proposed_max_bid": 0, "final_max_bid": 0},
+])
+def test_a_contradictory_row_rejects_the_whole_call(client, bad):
+    assert _post(client, _row(item_id="1"), _row(**bad)).status_code == 422
+    assert _get(client) == []
+
+
+def _db(client):
+    """A second connection: the server's own is bound to its thread."""
+    conn = sqlite3.connect(client.db_file)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _bid(client, item_id, status, price):
+    with _db(client) as conn:
+        conn.execute(
+            "INSERT INTO bids (item_id, max_bid, status, winning_bid) "
+            "VALUES (?, 50, ?, ?)", (item_id, status, price))
+
+
+def _comp(client, product_id, price, best_offer=None):
+    client.post("/api/comics/comps", json={"comic_id": None, "comps": [{
+        "product_id": product_id, "price": price, "title": "t",
+        "provider": "sold-comps", "pool": "raw", "provenance": "live",
+        "best_offer": best_offer}]}).raise_for_status()
+
+
+def test_final_price_comes_from_bids_then_the_comps_ledger(client):
+    _bid(client, "1", "LOST", 88.0)
+    _comp(client, "1", 80.0)
+    _bid(client, "2", "REMOVED", 99.0)      # tombstone: never read
+    _comp(client, "3", 45.0)                # skipped, so only the ledger has it
+    _comp(client, "4", 45.0, best_offer=1)  # list price, not a sale price
+    _bid(client, "5", "PENDING", None)
+    _post(client, _row(item_id="1"), *(
+        _row(item_id=i, decision="skip", **SKIP) for i in "2345"))
+    got = {r["item_id"]: (r["final_price"], r["final_price_source"],
+                          r["final_price_tried"]) for r in _get(client)}
+    both = ["bids", "comps"]
+    assert got == {"1": (88.0, "bids", ["bids"]), "2": (None, None, both),
+                   "3": (45.0, "comps", both), "4": (None, None, both),
+                   "5": (None, None, both)}
+
+
+def test_item_filter_and_limit(client):
+    _post(client, _row(item_id="1"), _row(item_id="2"))
+    assert [r["item_id"] for r in _get(client, item_id="1")] == ["1"]
+    assert [r["item_id"] for r in _get(client, limit=1)] == ["2"]
+    assert client.get(URL, params={"limit": 0}).status_code == 422
+
+
+# ─── comic-fmv against the real server ────────────────────────────────────────
+
+@pytest.fixture
+def fmv(client, monkeypatch):
+    """apps/fmv's runner, its HTTP calls sent to `client`, no provider calls."""
+    if not FMV_SRC.exists():
+        pytest.skip("apps/fmv not present; cross-package test skipped")
+    monkeypatch.syspath_prepend(str(FMV_SRC))
+    import requests
+    for name in ("fmv_runner", "record_decisions", "fmv_math", "pricecharting"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    import fmv_runner
+    import record_decisions
+
+    def send(method):
+        def call(url, *, params=None, json=None, timeout=None):
+            got = client.request(method, url.removeprefix("http://s"),
+                                 params=params, json=json)
+            resp = requests.Response()
+            resp.status_code, resp._content, resp.url = (
+                got.status_code, got.content, url)
+            return resp
+        return call
+    monkeypatch.setattr(requests, "get", send("GET"))
+    monkeypatch.setattr(requests, "post", send("POST"))
+    monkeypatch.delenv("FMV_CEILING_CAP", raising=False)
+    monkeypatch.setattr(fmv_runner, "_maybe_attach_active_ask_ceiling",
+                        lambda row: None)
+    monkeypatch.setattr(fmv_runner, "_apply_cgc_proxy_rescue",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(fmv_runner, "_apply_cgc_cross_check",
+                        lambda *a, **k: None)
+    yield fmv_runner, record_decisions
+    for name in ("fmv_runner", "record_decisions", "fmv_math", "pricecharting"):
+        sys.modules.pop(name, None)
+
+
+ABOVE = [(100, 7.0), (120, 7.0), (200, 8.0)]   # one_sided at 6.0: cap $60
+
+
+def _price(fmv_runner, monkeypatch, tmp_path, books, comps=None, **kw):
+    comps = ABOVE if comps is None else comps
+
+    def fetch(to_fetch, **_):
+        return [{"input": {"item_id": b.get("item_id"), "grade": b["grade"],
+                           "_req_id": b["_idx"]},
+                 "queries_used": [{"query": "q"}],
+                 "slab_comps": [],
+                 "comps": [] if b.get("certifier") else [
+                     {"product_id": f"{b['_idx']}-{n}", "title": "x",
+                      "provider": "sold-comps", "price": p, "grade": g, "sold_date": "",
+                      "buying_format": ""}
+                     for n, (p, g) in enumerate(comps)]}
+                for b in to_fetch]
+    monkeypatch.setattr(fmv_runner, "_fetch_comps", fetch)
+    out = tmp_path / "results.json"
+    fmv_runner.run(batch_path=None, out_path=str(out), max_age_days=7,
+                   force=False, quiet=False, server_url="http://s",
+                   books=books, **kw)
+    return json.loads(out.read_text())
+
+
+def _record(record_decisions, tmp_path, decisions, probe=False):
+    (tmp_path / "d.json").write_text(json.dumps(decisions))
+    overrides = tmp_path / "overrides.json"
+    code = record_decisions.run_record_decisions(
+        results_path=str(tmp_path / "results.json"),
+        decisions_path=str(tmp_path / "d.json"),
+        overrides_path=str(overrides), server_url="http://s", probe=probe)
+    return code, json.loads(overrides.read_text()) if overrides.exists() else None
+
+
+def _fmv_rows(client):
+    return [dict(r) for r in _db(client).execute(
+        "SELECT * FROM fmv ORDER BY id").fetchall()]
+
+
+BOOK = {"item_id": "111", "title": "Fantastic Four", "issue": "63",
+        "year": 1967, "variant": "Newsstand", "grade": 6.0}
+
+
+def test_an_approved_cap_is_saved_logged_and_survives_a_rerun(
+        client, fmv, monkeypatch, tmp_path, capsys):
+    runner, rec = fmv
+    # A base-cover sibling, so a save that dropped the variant would miss.
+    base = {**BOOK, "item_id": "222", "variant": None}
+    rows = _price(runner, monkeypatch, tmp_path, [BOOK, base])
+    assert rows[0]["proposal"]["path"] == "ceiling_cap"
+    assert rows[0]["proposal"]["max_bid"] == 60
+    before = _fmv_rows(client)
+
+    code, overrides = _record(rec, tmp_path, [
+        {"item_id": "111", "decision": "approve", "max_bid": 60},
+        {"item_id": "222", "decision": "skip"}])
+    assert code == 0
+    assert overrides == {"111": {"max_bid": 60}, "222": {"skip": True}}
+
+    after = _fmv_rows(client)
+    assert [r["id"] for r in after] == [r["id"] for r in before]
+    saved = next(r for r in after if r["id"] == rows[0]["fmv_id"])
+    assert (saved["provenance"], saved["ceiling_cap"], saved["pricing_basis"],
+            saved["flag_reason"]) == ("hand", 60, "ceiling", "one_sided")
+    assert saved["low"] is None and saved["high"] is None
+    assert saved["notes"].startswith(
+        "curated (BUI-1569): ceiling cap $60 accepted as proposed | ")
+    other = next(r for r in after if r["id"] == rows[1]["fmv_id"])
+    assert other["provenance"] == "machine"
+    assert {r["item_id"]: r["decision"] for r in _get(client)} == {
+        "111": "approve", "222": "skip"}
+
+    # The re-run: different comps, and the curated cap still stands.
+    capsys.readouterr()
+    (again,) = _price(runner, monkeypatch, tmp_path,
+                      [{**BOOK, "item_id": "333"}], [(900, 7.0), (900, 7.0)])
+    brief = runner._brief_row(again)
+    assert again["source"] == "skipped_hand_priced"
+    assert brief["max_bid"] == 60 and brief["flag_reason"] == "one_sided"
+    assert brief["fmv_low"] is None and brief["fmv_high"] is None
+    assert brief["fmv_id"] == saved["id"]
+    assert brief["proposal"]["curated"] is True
+    assert brief["proposal"]["max_bid"] == 60
+    line = next(ln for ln in capsys.readouterr().out.splitlines()
+                if "Fantastic Four #63" in ln)
+    assert "curated ceiling cap $60" in line and "$60 cap" in line
+
+    # Approving it again logs the new auction and leaves the saved row alone.
+    code, overrides = _record(rec, tmp_path, [
+        {"item_id": "333", "decision": "approve", "max_bid": 60}])
+    assert code == 0 and overrides == {"333": {"max_bid": 60}}
+    # build-batch bids it with that approval and refuses it without one.
+    working = [{"item_id": "333", "grade": 6.0}]
+    (built,) = build_batch_rows([brief], working, overrides).rows
+    assert (built["max_bid"], built["comic_id"]) == (60, brief["comic_id"])
+    with pytest.raises(AddBatchError):
+        build_batch_rows([brief], working)
+    assert next(r for r in _fmv_rows(client)
+                if r["id"] == saved["id"]) == saved
+    # Changing it does save, on the same row.
+    code, overrides = _record(rec, tmp_path, [
+        {"item_id": "333", "decision": "change", "max_bid": 85}])
+    assert code == 0 and overrides == {"333": {"max_bid": 85}}
+    changed = next(r for r in _fmv_rows(client) if r["id"] == saved["id"])
+    assert changed["ceiling_cap"] == 85
+    assert "changed by the user from $60 to $85" in changed["notes"]
+    assert len(_fmv_rows(client)) == len(after)
+
+
+def test_a_typed_number_on_a_slab_refusal_lands_on_the_slab_row(
+        client, fmv, monkeypatch, tmp_path, capsys):
+    runner, rec = fmv
+    slab = {**BOOK, "certifier": "cgc", "label": "signature_series",
+            "variant": None}
+    raw = {**BOOK, "item_id": "222", "variant": None}
+    # The certifier probe needs one stored row to read the schema from.
+    _price(runner, monkeypatch, tmp_path, [raw])
+    rows = _price(runner, monkeypatch, tmp_path, [slab, raw])
+    assert rows[0]["proposal"]["path"] == "skip"
+    code, overrides = _record(rec, tmp_path, [
+        {"item_id": "111", "decision": "change", "max_bid": 400},
+        {"item_id": "222", "decision": "approve", "max_bid": 60}])
+    assert code == 0
+    assert overrides == {"111": {"max_bid": 400}, "222": {"max_bid": 60}}
+    saved = {r["id"]: r for r in _fmv_rows(client)}
+    assert len(saved) == 2
+    got = saved[rows[0]["fmv_id"]]
+    assert (got["certifier"], got["label"], got["ceiling_cap"]) == (
+        "cgc", "signature_series", 400)
+    assert "set by the user; the tool proposed Skip" in got["notes"]
+    assert saved[rows[1]["fmv_id"]]["ceiling_cap"] == 60
+
+    (again,) = _price(runner, monkeypatch, tmp_path, [slab])
+    assert again["fmv"]["max_bid"] == 400
+    assert again["proposal"]["max_bid"] == 400
+    # As a Buy It Now listing the cap is shown, never offered as a bid (R34).
+    capsys.readouterr()
+    (bin_row,) = _price(runner, monkeypatch, tmp_path,
+                        [{**slab, "listing_type": "BIN"}])
+    assert bin_row["fmv"]["max_bid"] is None
+    assert bin_row["proposal"]["path"] == "skip"
+    out = capsys.readouterr().out
+    assert "curated ceiling cap $400" in out and "$None" not in out
+
+
+def test_a_stale_results_file_cannot_wipe_a_newer_price(
+        client, fmv, monkeypatch, tmp_path, capsys):
+    runner, rec = fmv
+    _price(runner, monkeypatch, tmp_path, [BOOK])
+    client.post("/api/comics", json={
+        **{k: BOOK[k] for k in ("title", "issue", "year", "variant", "grade")},
+        "fmv_low": 90, "fmv_high": 110, "fmv_comps": 6}).raise_for_status()
+    code, overrides = _record(rec, tmp_path, [
+        {"item_id": "111", "decision": "approve", "max_bid": 60}])
+    assert code == 1 and overrides is None
+    assert "out of date" in capsys.readouterr().err
+    assert _fmv_rows(client)[0]["high"] == 110
+    assert _get(client) == []
+
+
+def test_probe_writes_nothing(client, fmv, monkeypatch, tmp_path):
+    runner, rec = fmv
+    _price(runner, monkeypatch, tmp_path, [BOOK])
+    before = _fmv_rows(client)
+    code, overrides = _record(rec, tmp_path, [
+        {"item_id": "111", "decision": "approve", "max_bid": 60}], probe=True)
+    assert code == 0 and overrides is None
+    assert _fmv_rows(client) == before and _get(client) == []
+
+
+def test_a_probe_results_file_cannot_be_recorded(
+        client, fmv, monkeypatch, tmp_path, capsys):
+    runner, rec = fmv
+    _price(runner, monkeypatch, tmp_path, [BOOK], probe=True)
+    code, overrides = _record(rec, tmp_path, [
+        {"item_id": "111", "decision": "change", "max_bid": 60}])
+    assert code == 1 and overrides is None
+    assert "stored no row" in capsys.readouterr().err
+    assert _fmv_rows(client) == [] and _get(client) == []
+
+
+def test_the_table_is_created_on_an_existing_database():
+    from gixen_overlay.db import create_tables
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE bids (id INTEGER PRIMARY KEY, item_id TEXT, "
+                 "max_bid REAL, fmv_id INTEGER)")
+    create_tables(conn)
+    conn.execute("DROP TABLE fmv_proposals")
+    create_tables(conn)
+    create_tables(conn)
+    assert conn.execute("SELECT COUNT(*) FROM fmv_proposals").fetchone()[0] == 0
