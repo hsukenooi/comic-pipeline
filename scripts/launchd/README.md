@@ -155,6 +155,34 @@ scripts/launchd/install.sh com.comics.ebay-purchases-pull
 
 Logs: `~/.comics-server/ebay-purchases-pull.log` and `.error.log`.
 
+## com.comics.slab-buttons.plist (BUI-1562)
+
+Runs `ebay-slab-buttons` every five minutes. It reads the Snipe and Skip
+presses on the slab alerts, and **a Snipe press adds a real Gixen snipe** at
+the max bid the button showed (`slab_alerts.alerted_max_bid`). It replies under
+the alert with the result. It is the only `getUpdates` reader:
+`ebay-slab-alerts` stopped reading in the same change. Its first run copies the
+Telegram offset from the scan's state file while holding the scan's lock.
+
+Deploy the comics server first. An older server ignores `alerted_max_bid`, so
+every Snipe press would reply "Run /comic:buy" and add nothing (the scan logs a
+warning when it sees that). Then rehearse and install:
+
+```bash
+ebay-slab-buttons --dry-run
+scripts/launchd/install.sh com.comics.slab-buttons
+```
+
+The dry run adds nothing, sends nothing, and leaves the presses unread. Between
+the CLI install and this step, presses wait in Telegram (it keeps them 24 h).
+To stop sniping from Telegram, set `SLAB_ALERT_READ_BUTTONS` to `0` in both slab
+plists and reinstall them.
+
+State: `~/.comics-server/slab-buttons-state.json` (offset, queued presses, and
+one record per item it ever tried to add). Do not delete it: the record is what
+stops a second add. Logs: `~/.comics-server/slab-buttons.log` and `.error.log`.
+Heartbeat: `slab-buttons`.
+
 ## com.comics.em-batch-nightly.plist (BUI-972)
 
 Runs `scripts/em-batch-nightly.sh` at 01:00 every night: picks up to
@@ -218,7 +246,7 @@ drive's absence (bash exits 127 and nothing alerts).
 Only jobs that read the drive use the gate. As of 2026-12-11 that is
 `com.comics.grader-collect-fast` (its script lives under
 `~/comic-grader-fixtures`, a symlink to the drive). `ebay-purchases-pull`,
-`sentinel-probe`, `slab-alerts`, `slab-watch-collect`, and `unpriced-rerun` run
+`sentinel-probe`, `slab-alerts`, `slab-buttons`, `slab-watch-collect`, and `unpriced-rerun` run
 `uv` tools installed from this repo on the internal disk, so they do not need
 the drive. Gating them would make them fail whenever the drive is out. If the
 repo or the `uv` tool envs ever move to the drive, wrap those jobs too.

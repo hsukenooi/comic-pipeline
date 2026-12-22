@@ -73,16 +73,17 @@ def test_pre_bui1449_table_gains_drop_columns_and_keeps_rows(tmp_path):
     create_tables(conn)
     upsert_slab_alerts(conn, [_copy()])
     # Rebuild the table in its BUI-1419 shape, without the three drop columns.
-    for col in ("dropped_reason", "dropped_at", "dropped_price"):
+    for col in ("dropped_reason", "dropped_at", "dropped_price", "alerted_max_bid"):
         conn.execute(f"ALTER TABLE slab_alerts DROP COLUMN {col}")
     conn.commit()
     assert "dropped_price" not in {r[1] for r in conn.execute("PRAGMA table_info(slab_alerts)")}
     create_tables(conn)
     create_tables(conn)  # idempotent
     cols = {r[1] for r in conn.execute("PRAGMA table_info(slab_alerts)")}
-    assert {"dropped_reason", "dropped_at", "dropped_price"} <= cols
+    assert {"dropped_reason", "dropped_at", "dropped_price", "alerted_max_bid"} <= cols
     (row,) = list_slab_alerts(conn)
     assert row["item_id"] == "123456789012" and row["dropped_reason"] is None
+    assert row["alerted_max_bid"] is None  # an alert sent before BUI-1562
     conn.close()
 
 
@@ -175,3 +176,17 @@ def test_routes_drop_stamp_round_trip_and_clear(api):
     assert row["dropped_reason"] is None
     bad = dict(stamp, dropped_at="yesterday")
     assert api.post("/api/comics/slab-alerts", json={"copies": [bad]}).status_code == 422
+
+
+def test_routes_alerted_max_bid(api):
+    def post(**kw):
+        return api.post("/api/comics/slab-alerts", json={"copies": [_copy(**kw)]}).status_code
+
+    def stored():
+        (row,) = api.get("/api/comics/slab-alerts").json()["copies"]
+        return row["alerted_max_bid"]
+    assert post() == 200 and stored() is None
+    assert post(alerted_max_bid=402) == 200 and stored() == 402
+    assert post(price=850.0) == 200 and stored() == 402  # an observation keeps it
+    assert post(alerted_max_bid=None) == 200 and stored() is None
+    assert post(alerted_max_bid=401.6) == 422 and post(alerted_max_bid=0) == 422

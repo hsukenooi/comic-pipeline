@@ -7,8 +7,7 @@
     <string>com.comics.slab-alerts</string>
     <key>ProgramArguments</key>
     <array>
-        <!-- BUI-1419: one scan of the slab hunt list. Reads Act/Pass presses
-             (getUpdates), searches eBay, prices with comic-fmv graded mode,
+        <!-- BUI-1419: one scan of the slab hunt list. Searches eBay, prices with comic-fmv graded mode,
              and sends at most one Telegram message. Never bids or buys.
              Telegram creds come from ~/.config/tasks-to-linear.env (only the
              TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID lines are read). -->
@@ -30,11 +29,8 @@
         <string>0</string>
         <key>SLAB_ALERT_MAX_ITEM_FETCHES</key>
         <string>20</string>
-        <!-- Act/Pass buttons read getUpdates on the shared daily-automations
-             bot (BUI-1419). The only other getUpdates caller is
-             telegram_report.py's one-time chat-id helper. Both read one
-             update queue, so avoid running that helper while presses are
-             unread. -->
+        <!-- 1 puts Snipe/Skip buttons on the alerts. com.comics.slab-buttons
+             reads the presses (BUI-1562); keep this value the same there. -->
         <key>SLAB_ALERT_READ_BUTTONS</key>
         <string>1</string>
     </dict>

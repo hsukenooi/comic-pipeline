@@ -6664,6 +6664,28 @@ JOB_CONTRACTS: dict[str, dict[str, Any]] = {
             "216 h is nine days, so one missed run is slack, two are stale)."
         ),
     },
+    "slab-buttons": {
+        "cadence_hours": 1.0,
+        "success": (
+            "An `ebay-slab-buttons` run (BUI-1562) that read Telegram "
+            "getUpdates, stored every Act/Pass rating, and sent every reply. "
+            "A run with no taps still pings, and so does one that refused a "
+            "snipe: a refusal is the correct outcome, and the reply says why. "
+            "So does a run with SLAB_ALERT_READ_BUTTONS=0, which reads "
+            "nothing. A failed getUpdates, an unreadable state file, or an "
+            "unsent reply must not ping; they POST "
+            "/api/heartbeat/slab-buttons/failure instead. A dry run never "
+            "pings."
+        ),
+        "wired": True,
+        "ping": (
+            "apps/ebay/src/slab_buttons.py's main, via ping_heartbeat: POST "
+            "/api/heartbeat/slab-buttons (failure branch: /failure). "
+            "Best-effort: a failed ping never changes the run's exit code. "
+            "Scheduling: scripts/launchd/com.comics.slab-buttons.plist (every "
+            "300 s; the 1 h cadence tolerates a slow add or a short outage)."
+        ),
+    },
     "record-wins": {
         "cadence_hours": 72.0,
         "success": (

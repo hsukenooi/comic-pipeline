@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.comics.slab-buttons</string>
+    <key>ProgramArguments</key>
+    <array>
+        <!-- BUI-1562: reads Snipe/Skip presses on the slab alerts. A Snipe
+             press ADDS A REAL GIXEN SNIPE at the max bid the button showed.
+             Telegram creds come from ~/.config/tasks-to-linear.env (only the
+             TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID lines are read). -->
+        <string>/Users/hsukenooi/.local/bin/ebay-slab-buttons</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>COMICS_SERVER_URL</key>
+        <string>http://localhost:8080</string>
+        <key>PATH</key>
+        <string>/Users/hsukenooi/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <!-- This job alone calls getUpdates on the shared daily-automations
+             bot. telegram_report.py's one-time chat-id helper reads the same
+             queue, so avoid running it while presses are unread. Keep this
+             value the same in com.comics.slab-alerts.plist; 0 reads nothing
+             and adds nothing. -->
+        <key>SLAB_ALERT_READ_BUTTONS</key>
+        <string>1</string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>/Users/hsukenooi/.comics-server/slab-buttons.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/hsukenooi/.comics-server/slab-buttons.error.log</string>
+</dict>
+</plist>

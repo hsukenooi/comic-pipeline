@@ -431,45 +431,6 @@ def test_telegram_long_429_and_errors_hide_token(monkeypatch):
         sa.telegram_call("T", "getUpdates", {})
 
 
-def test_parse_ratings_filters_chat_and_format():
-    ups = [
-        {"update_id": 10, "callback_query": {"id": "a", "data": "sa:act:111111111111",
-                                             "message": {"chat": {"id": 42}}}},
-        {"update_id": 11, "callback_query": {"id": "b", "data": "sa:pass:111111111111",
-                                             "message": {"chat": {"id": 99}}}},
-        {"update_id": 12, "message": {"text": "hi"}},
-        {"update_id": 13, "callback_query": {"id": "c", "data": "other"}},
-        "junk",
-    ]
-    ratings, answers, offset = sa.parse_ratings(ups, "42")
-    assert ratings == [{"item_id": "111111111111", "rating": "act"}]
-    assert answers == ["a", "b", "c"] and offset == 14
-    assert sa.parse_ratings(None, "42") == ([], [], None)
-
-
-def test_process_ratings_offset_only_after_store(monkeypatch, tmp_path):
-    state = tmp_path / "s.json"
-    ups = [{"update_id": 5, "callback_query": {"id": "a", "data": "sa:act:111111111111",
-                                               "message": {"chat": {"id": 42}}}}]
-    calls = []
-    monkeypatch.setattr(sa, "telegram_call",
-                        lambda t, m, p, **k: calls.append((m, p)) or (ups if m == "getUpdates" else True))
-
-    def fail(*a):
-        raise sa.SlabAlertError("server down")
-    monkeypatch.setattr(sa, "_post", fail)
-    warnings = []
-    # a failed store warns, keeps the offset (the presses replay), answers nothing
-    assert sa.process_ratings("http://x", "T", "42", state, warnings) == 0
-    assert not state.exists() and warnings == ["1 ratings not stored: server down"]
-    assert [m for m, _ in calls] == ["getUpdates"]
-    monkeypatch.setattr(sa, "_post", lambda *a: {"recorded": 1})
-    assert sa.process_ratings("http://x", "T", "42", state) == 1
-    assert json.loads(state.read_text()) == {"telegram_offset": 6}
-    sa.process_ratings("http://x", "T", "42", state)
-    assert calls[-2] == ("getUpdates", {"timeout": 0, "offset": 6})
-
-
 def test_telegram_creds_reads_only_two_lines(tmp_path, monkeypatch):
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
@@ -529,20 +490,41 @@ def test_scan_sends_a_message_then_marks_alerted(server):
     s, _ = _scan(server)
     assert s["books"] == 1 and s["alerts"] == 1
     methods = [m for m, _ in server["tg"]]
-    assert methods == ["getUpdates", "sendMessage"]
-    message = server["tg"][1][1]
+    assert methods == ["sendMessage"]  # ebay-slab-buttons alone reads getUpdates
+    message = server["tg"][0][1]
     assert message["chat_id"] == "42" and "No returns" in message["text"]
     assert s["deferred"] == 0
     paths = [p for p, _ in server["posts"]]
     assert paths == ["/api/comics/slab-alerts", "/api/comics/slab-alerts"]
     mark = server["posts"][1][1]["copies"][0]
     assert mark["alerted_expected"] == 910.0 and mark["last_alerted_at"]
+    assert mark["alerted_max_bid"] is None  # Buy It Now: a tap must never bid
 
 
-def test_send_only_mode_skips_getupdates_and_buttons(server, monkeypatch):
+def test_auction_stamp_stores_the_button_price(server):
+    end = (NOW + timedelta(hours=5)).isoformat()
+    sa.scan(dry_run=False, now=NOW, out=lambda *_: None, fetch=lambda _id: full_item(),
+            search=lambda *a, **k: [summary(options=("AUCTION",), end=end)],
+            fmv=lambda rows, probe: {r["item_id"]: fmv() for r in rows})
+    text = server["tg"][0][1]["reply_markup"]["inline_keyboard"][0][0]["text"]
+    bid = server["posts"][-1][1]["copies"][0]["alerted_max_bid"]
+    assert isinstance(bid, int) and text == f"Snipe ${bid:,}"
+
+
+def test_old_server_without_max_bid_column_warns(server, capsys, monkeypatch):
+    monkeypatch.setattr(sa, "_lock", lambda path: None)  # the real lock lives per process
+    server["prev"] = [{"item_id": "999999999999", "comic_id": 9}]
+    s, _ = _scan(server)
+    assert any("alerted_max_bid" in w for w in s["warnings"])
+    assert "alerted_max_bid" in capsys.readouterr().err
+    server["prev"] = [{"item_id": "999999999999", "comic_id": 9, "alerted_max_bid": None}]
+    assert _scan(server)[0]["warnings"] == []
+
+
+def test_send_only_mode_has_no_buttons(server, monkeypatch):
     monkeypatch.setenv("SLAB_ALERT_READ_BUTTONS", "0")
     s, _ = _scan(server)
-    assert s["alerts"] == 1 and s["ratings"] == 0
+    assert s["alerts"] == 1
     assert [m for m, _ in server["tg"]] == ["sendMessage"]
     assert "callback_data" not in json.dumps(server["tg"][0][1])
 
@@ -560,7 +542,7 @@ def test_scan_does_not_realert_unchanged_copy(server):
     priced = []
     s, _ = _scan(server, fmv_fn=lambda rows, probe: priced.extend(rows) or {})
     assert s["alerts"] == 0 and priced == []
-    assert [m for m, _ in server["tg"]] == ["getUpdates"]
+    assert [m for m, _ in server["tg"]] == []
 
 
 def test_send_failure_leaves_copy_unalerted(server, monkeypatch):
@@ -618,7 +600,7 @@ def test_dry_run_writes_nothing(server):
 def test_low_confidence_sends_nothing(server):
     s, _ = _scan(server, fmv_fn=lambda rows, probe: {r["item_id"]: fmv(conf="LOW")
                                                      for r in rows})
-    assert s["alerts"] == 0 and [m for m, _ in server["tg"]] == ["getUpdates"]
+    assert s["alerts"] == 0 and [m for m, _ in server["tg"]] == []
     assert len(server["posts"]) == 1  # observations only
 
 
@@ -709,7 +691,7 @@ def test_scan_counts_unpriced_and_fetch_failed(server):
     s, _ = _scan(server, fmv_fn=lambda rows, probe: {
         r["item_id"]: sa.fmv_of_row(advisory_row()) for r in rows})
     assert s["unpriced"] == 1 and s["fmv_failed"] == 1 and s["alerts"] == 0
-    assert [m for m, _ in server["tg"]] == ["getUpdates"]
+    assert [m for m, _ in server["tg"]] == []
     assert sa.partial_problems(s)
     # dry run: the first scan still holds the process lock
     s = sa.scan(dry_run=True, now=NOW, search=lambda *a, **k: [summary("111111111119")],

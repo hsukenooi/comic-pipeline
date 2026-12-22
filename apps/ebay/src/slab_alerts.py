@@ -3,8 +3,8 @@
 
 One scan, run every 12 hours by `com.comics.slab-alerts`:
 
-  1. Ratings. Read Act/Pass button presses with Telegram `getUpdates` (from a
-     stored offset), store them on the comics server, then answer them.
+  1. Button presses are not read here (BUI-1562). `ebay-slab-buttons`
+     (slab_buttons.py) runs every five minutes and alone calls `getUpdates`.
   2. Hunt list. `GET /api/comics/slab-watch` items with both `min_grade` and
      `ceiling` set.
   3. Search. One eBay Browse search per book, screened by
@@ -28,8 +28,9 @@ One scan, run every 12 hours by `com.comics.slab-alerts`:
      drops the copy; no returns is shown in the alert, never dropped.
   9. Send. One Telegram message (HTML) per copy: Buy It Now first, largest
      discount first, then auctions by end time. The book name links to eBay.
-     Buttons: auction "Snipe $N" / "Skip" (they record act / pass; nothing
-     bids), Buy It Now "Open on eBay" / "Skip". At most MAX_PER_SCAN copies
+     Buttons: auction "Snipe $N" / "Skip", Buy It Now "Open on eBay" / "Skip".
+     This scan never bids: `ebay-slab-buttons` adds the snipe for a tap, at the
+     `alerted_max_bid` this scan stores when it stamps the alert. At most MAX_PER_SCAN copies
      per scan, auctions picked first because they cannot wait; the rest alert
      next scan (`deferred` in the summary). No message when nothing qualifies.
 
@@ -65,9 +66,10 @@ Env:
     SLAB_ALERT_DROP_TTL_DAYS     default 7 (how long a remembered drop skips the
                                  copy at an unchanged price)
     SLAB_ALERT_STATE_FILE        default ~/.comics-server/slab-alerts-state.json
-    SLAB_ALERT_READ_BUTTONS      default 1. 0 = send-only: no getUpdates and no
-                                 act/pass buttons, for a bot shared with other
-                                 jobs (getUpdates would consume their updates)
+    SLAB_ALERT_READ_BUTTONS      default 1. 0 = send-only: no act/pass
+                                 buttons, and `ebay-slab-buttons` reads nothing
+                                 (getUpdates would consume another job's updates
+                                 on a shared bot). Set it for both jobs
     TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID  (else read from
                                  ~/.config/tasks-to-linear.env, those two lines only)
 """
@@ -105,7 +107,6 @@ ALERT_CONFIDENCE = {"MEDIUM", "MEDIUM-HIGH", "HIGH"}
 # comic-fmv's BUI-663 ledger-advisory row (fmv_runner.SOURCE_LEDGER_ADVISORY):
 # a failed live fetch priced from stored comps, with `max_bid` withheld.
 ADVISORY_SOURCES = {"ledger-advisory", "ledger_advisory"}
-CALLBACK_RE = re.compile(r"^sa:(act|pass):(\d{6,20})$")
 TELEGRAM_ENV_FILE = Path.home() / ".config" / "tasks-to-linear.env"
 FMV_TIMEOUT = 3600
 _READ_TIMEOUT = 30
@@ -132,7 +133,7 @@ def _env_float(name: str, default: float, lo: float, hi: float) -> float:
 
 
 def read_buttons() -> bool:
-    """SLAB_ALERT_READ_BUTTONS: 1 (default) reads Act/Pass presses; 0 is send-only."""
+    """SLAB_ALERT_READ_BUTTONS: 1 (default) sends and reads buttons; 0 is send-only."""
     raw = os.environ.get("SLAB_ALERT_READ_BUTTONS", "1").strip().lower()
     if raw in ("1", "true", "yes", "on"):
         return True
@@ -194,16 +195,17 @@ def save_state(path: Path, state: dict) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".slab-alerts-")
     with os.fdopen(fd, "w") as f:
         json.dump(state, f)
+        f.flush()
+        os.fsync(f.fileno())  # ebay-slab-buttons relies on this before it bids
     os.replace(tmp, path)
 
 
 _LOCK_HANDLE = None
 
 
-def _lock(state_path: Path) -> None:
-    """One live scan at a time (launchd plus a manual run would double-alert).
-    The lock is held until the process exits."""
-    global _LOCK_HANDLE
+def try_lock(state_path: Path):
+    """The open handle of an exclusive lock beside `state_path`, or None when
+    another process holds it. Closing the handle (or exiting) releases it."""
     import fcntl
     state_path.parent.mkdir(parents=True, exist_ok=True)
     fh = open(state_path.with_suffix(".lock"), "w")
@@ -211,7 +213,17 @@ def _lock(state_path: Path) -> None:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         fh.close()
-        raise SlabAlertError("another ebay-slab-alerts scan is running") from None
+        return None
+    return fh
+
+
+def _lock(state_path: Path) -> None:
+    """One live scan at a time (launchd plus a manual run would double-alert).
+    The lock is held until the process exits."""
+    global _LOCK_HANDLE
+    fh = try_lock(state_path)
+    if fh is None:
+        raise SlabAlertError("another ebay-slab-alerts scan is running")
     _LOCK_HANDLE = fh
 
 
@@ -263,70 +275,6 @@ def telegram_call(token: str, method: str, payload: dict, *, retries: int = 3,
                 f"telegram {method} HTTP {resp.status_code}: {desc or 'no description'}")
         return data.get("result")
     raise SlabAlertError(f"telegram {method} still rate-limited after {retries} tries")
-
-
-def parse_ratings(updates: list, chat_id: str) -> tuple[list[dict], list[str], int | None]:
-    """(ratings, callback ids to answer, next offset) from getUpdates. Only a
-    `sa:act|pass:<item id>` press from our chat counts; everything else is
-    skipped but still confirmed past."""
-    ratings: list[dict] = []
-    answers: list[str] = []
-    last_id = None
-    for u in updates if isinstance(updates, list) else []:
-        if not isinstance(u, dict):
-            continue
-        if isinstance(u.get("update_id"), int):
-            last_id = max(last_id or u["update_id"], u["update_id"])
-        cq = u.get("callback_query")
-        if not isinstance(cq, dict):
-            continue
-        if cq.get("id"):
-            answers.append(str(cq["id"]))
-        chat = ((cq.get("message") or {}).get("chat") or {}).get("id")
-        m = CALLBACK_RE.match(str(cq.get("data") or ""))
-        if m is None or str(chat) != str(chat_id):
-            continue
-        ratings.append({"item_id": m.group(2), "rating": m.group(1)})
-    return ratings, answers, (last_id + 1 if last_id is not None else None)
-
-
-def process_ratings(base: str, token: str, chat_id: str, state_path: Path,
-                    warnings: list[str] | None = None) -> int:
-    """Store button presses, then advance the offset, then answer them.
-    Storing first means a crash replays the presses next scan (idempotent
-    on the server) instead of losing them. A failed read or store warns and
-    returns 0: ratings wait for the next scan, alerts still go."""
-    warnings = warnings if warnings is not None else []
-    state = load_state(state_path)
-    payload: dict[str, Any] = {"timeout": 0}
-    if isinstance(state.get("telegram_offset"), int):
-        payload["offset"] = state["telegram_offset"]
-    try:
-        updates = telegram_call(token, "getUpdates", payload)
-    except SlabAlertError as e:
-        warnings.append(f"ratings not read: {e}")
-        print(f"warning: {warnings[-1]}", file=sys.stderr)
-        return 0
-    ratings, answers, offset = parse_ratings(updates, chat_id)
-    if ratings:
-        try:
-            _post(base, "/api/comics/slab-alerts/ratings", {"ratings": ratings})
-        except SlabAlertError as e:
-            # Offset left where it was and nothing answered: Telegram keeps the
-            # presses (24 h, two scans) and the next scan stores them.
-            warnings.append(f"{len(ratings)} ratings not stored: {e}")
-            print(f"warning: {warnings[-1]}", file=sys.stderr)
-            return 0
-    if offset is not None:
-        state["telegram_offset"] = offset
-        save_state(state_path, state)
-    for cq_id in answers:
-        try:  # best effort: a press older than ~15 min can no longer be answered
-            telegram_call(token, "answerCallbackQuery",
-                          {"callback_query_id": cq_id, "text": "Recorded"}, retries=1)
-        except SlabAlertError:
-            pass
-    return len(ratings)
 
 
 # --- Comics server ----------------------------------------------------------
@@ -799,21 +747,21 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
         slab_deals._health_gate(base)
     except slab_deals.SlabDealsError as e:
         raise SlabAlertError(str(e)) from e
-    state_path = _state_file()
-    rated = 0
     warnings: list[str] = []
     buttons = read_buttons()
     if not dry_run:
-        _lock(state_path)
-        if buttons:
-            token, chat_id = telegram_creds()
-            rated = process_ratings(base, token, chat_id, state_path, warnings)
+        _lock(_state_file())
     books = hunt_list(base)
     if cfg["max_books"]:
         books = books[:cfg["max_books"]]
     listed = _get(base, "/api/comics/slab-alerts")
     prev_rows = {str(r["item_id"]): r for r in (listed.get("copies") or [])
                  if isinstance(r, dict) and r.get("item_id")}
+    if buttons and any("alerted_max_bid" not in r for r in prev_rows.values()):
+        # An older server ignores the field, so a Snipe tap would find no price.
+        warnings.append("the comics server does not store alerted_max_bid; deploy it, "
+                        "or Snipe taps will add nothing")
+        print(f"warning: {warnings[-1]}", file=sys.stderr)
     observations, eligible, errors = [], [], []
     stats: dict[str, Any] = {"fetch_failed": 0, "grade_mismatch": 0,
                              "auction_held": 0, "drop_remembered": 0,
@@ -843,7 +791,7 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
                "fmv_failed": sum(1 for c in eligible if c.get("fmv_failed")),
                "priced_pass": len(passed), **stats, "alerts": len(messages),
                "deferred": len(alerts) - len(messages),
-               "ratings": rated, "errors": errors, "warnings": warnings}
+               "errors": errors, "warnings": warnings}
     if dry_run:
         out("\n\n".join(m["text"] for _, m in messages)
             or "No copies qualify; no message would be sent.")
@@ -863,6 +811,9 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
                      "alerted_expected": c["expected"],
                      "alerted_best_offer": c["best_offer"],
                      "alerted_last_day": in_last_day(c, now),
+                     # The price a Snipe tap bids (BUI-1562): what the button says.
+                     "alerted_max_bid": (c["max_bid"] if c["listing_type"] == "Auction"
+                                         else None),
                      "dropped_reason": None, "dropped_at": None, "dropped_price": None}]})
                 sent.add(c["item_id"])
     finally:  # after the sends, so bookkeeping never delays an alert
