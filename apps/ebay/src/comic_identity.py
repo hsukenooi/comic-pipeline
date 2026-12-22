@@ -2277,6 +2277,7 @@ def later_printing_examples() -> str:
 # Ported verbatim from the frozen reference rules
 # (comic-slab-fixtures/edition-rules-2026-11-20/rules_final.py) so every slab
 # caller drops the same wrong-edition listings with the same reason strings.
+# _SLAB_ED_EXTRA (BUI-1564) is the one addition on top of the frozen rules.
 # Self-contained on purpose: every private name carries the _SLAB_ED_ /
 # _slab_ed_ prefix and nothing here reuses _LOT_RE, lot_count_mismatch, or the
 # edition / foreign-edition helpers above.
@@ -2307,6 +2308,15 @@ _SLAB_ED_MARKERS = re.compile(r"""comic\s*fest|\bhcf\b|convention|\bcon\s+ed|\bn
   |\b(?:russian|turkish|korean|japanese|chinese|polish|portuguese|indian|greek|german|italian|spanish|french|mexican|brazilian|foreign)\b
   |\b(?:russian|foreign|italian|spanish|german)\s+ed\b
   |(?<!newsstand\s)(?<!direct\s)(?<!first\s)(?<!1st\s)(?<!special\s)\bedition\b""", re.I | re.X)
+# BUI-1564: later printings the frozen markers miss ("SECOND (2ND) PRINT",
+# "2nd ptg") and custom-label slabs. A bare "2nd" is not enough: it usually
+# names a second appearance, so a printing word must follow the ordinal.
+_SLAB_ED_ORDINAL = r"(?:2nd|3rd|[4-9]th|second|third|fourth|fifth|later)"
+_SLAB_ED_EXTRA = re.compile(rf"""
+    \b{_SLAB_ED_ORDINAL}(?:[\s\-()\[\]]+{_SLAB_ED_ORDINAL})?[\s\-()\[\]]*(?:print(?:ing)?s?|ptg|prtg)\b
+  | \bcustom[\s\-]+(?:(?:cgc|cbcs)[\s\-]+)?label(?:ed)?\b
+  | \blabel[\s\-:]+custom\b
+  | \bcustom(?=[\W_]*$)""", re.I | re.X)
 # words that may precede "cover" without meaning a variant cover
 _SLAB_ED_COVER_OK = {
     "double", "wrap", "wraparound", "classic", "iconic", "kirby", "black", "white", "first",
@@ -2358,7 +2368,8 @@ def _slab_ed_marker(title):
             if s.split()[0] in _SLAB_ED_COVER_OK:
                 continue
         return ("signature:" if re.match(r"(?i)sig|ss|s\.s\.", m.group(0)) else "marker:") + m.group(0)
-    return None
+    extra = _SLAB_ED_EXTRA.search(title)
+    return "marker:" + extra.group(0) if extra else None
 
 
 def _slab_ed_lot(title):
