@@ -1,6 +1,6 @@
 # BUI-1497: Wish-List Tiers Design
 
-Status: draft for Hsu Ken's approval. Evidence: `docs/audit/2026-12-20-wish-list-tier-replay.md` and the tier sheet (https://claude.ai/artifact/UV4LGxDLCktHrbTg84xL2Q, revision 15).
+Status: draft for Hsu Ken's approval. Evidence: `docs/audit/2026-12-20-wish-list-tier-replay.md` and the tier sheet (https://claude.ai/artifact/UV4LGxDLCktHrbTg84xL2Q, revision 16).
 
 ## Problem
 
@@ -12,11 +12,11 @@ Every wish-list book has one of three tiers. You reviewed them in the sheet on 2
 
 | Tier | Books | What It Means | Bid Rule |
 |---|---|---|---|
-| **Must-Have** | 50 | Big, costly keys you would regret losing | Bid FMV high |
-| **Want** | 183 | Mid-price keys, early Silver Age runs, artist runs | Bid at least 0.80 x FMV high |
-| **Fill-In** | 721 | Run filler | Today's rules, unchanged |
+| **Must-Have** | 50 | Big, costly keys you would regret losing | 1.00 x FMV high |
+| **Want** | 182 | Mid-price keys, early Silver Age runs, artist runs | The higher of 0.80 x FMV high and today's bid |
+| **Fill-In** | 718 | Run filler | Today's bid (0.60 to 0.80 x FMV high, or the median sale) |
 
-The server holds 1,014 entries. The other 60 are drops and duplicates, which leave in `BUI-1539: Remove Seven Duplicate Uncanny X-Men Entries from the Wish List`.
+The server holds 1,014 entries. The other 64 are drops, duplicates, and owned books, which leave in `BUI-1539: Remove Seven Duplicate Uncanny X-Men Entries from the Wish List`.
 
 ## Tier Rules From Your Review
 
@@ -28,9 +28,18 @@ The server holds 1,014 entries. The other 60 are drops and duplicates, which lea
 
 ## Bid Rules
 
-- **Must-Have** – The bid is FMV high. It skips the FMV-confidence haircut and the BUI-1219 median cap. The photo-grade haircut and the hunt-list ceiling still apply.
-- **Want** – The bid is `max(today's bid, 0.80 x fmv_high)`, never above FMV high. It skips the FMV-confidence haircut only.
-- **Fill-In** – No change.
+Each rule sets the maximum bid. FMV high is the top of the fair-value range.
+
+| Case | Fill-In (Today) | Want | Must-Have |
+|---|---|---|---|
+| Good price data (MEDIUM tier or better) | Median sale, up to FMV high | Median sale or 0.80 x high, whichever is higher | 1.00 x high |
+| Thin price data, no photo grade | 0.80 x high | 0.80 x high | 1.00 x high |
+| Thin price data, solid photo grade | 0.60 or 0.70 x high | 0.80 x high | 1.00 x high |
+| Interpolated price (no direct sales) | 0.60 x high | 0.80 x high | 1.00 x high |
+| Shaky photo grade (medium-low or low) | 0.60 or 0.70 x high | Same as Fill-In | Same as Fill-In |
+
+- **Shaky Photo Grade Wins Over Tier** – The tier lifts a bid cut for thin price data. It never lifts a bid cut because the photos don't support the grade. The replay does not model this cut, so its results are optimistic.
+- **Hunt-List Ceiling** – It still caps every tier.
 - **No FMV** – Refused, ceiling-capped, and ledger-advisory rows get no tier effect.
 - **Advice, Not a Rule** – `/comic:buy` shows the tier bid at the existing bid gate, such as `Must-Have: $X (default $Y)`. You approve or override, as today.
 
