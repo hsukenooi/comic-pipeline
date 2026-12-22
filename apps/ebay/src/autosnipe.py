@@ -27,6 +27,8 @@ lots.json beside the skip state until the auction ends, so no later run bids on
 one of them again.
  10. gixen build-batch + add-batch --verify (skipped in a dry run)
  11. ebay-watchlist --record                sniped, owned, and defect rows only
+ 12. price watched items that are not comics (BUI-1560, see autosnipe_price.py):
+     at most three a night, recommended under "Needs You", never bid on
 
 Config: KEY=VALUE lines in ~/.config/comic-autosnipe/env (override the path with
 AUTOSNIPE_CONFIG). An environment variable wins over the file.
@@ -67,6 +69,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -252,6 +255,29 @@ SKIP_MESSAGES = {
     "spend_cap": (lambda p, now: f"Over the {money(p['cap'])} nightly spend limit", "snipe it by hand if you want it"),
     "add_failed": (lambda p, now: ADD_WORDS.get(p.get("status"), "The snipe was not added"), "check Gixen"),
 }
+
+
+def _priced(advice):
+    """A recommendation's line (BUI-1560). "why" is model text, escaped with the rest."""
+    def line(p, now):
+        sold = f"{p['count']} sold {'copy' if p['count'] == 1 else 'copies'}"
+        return f"{advice(p)} ({sold}{', ' + p['why'] if p['why'] else ''})"
+    return line
+
+
+SKIP_MESSAGES.update({
+    "non_comic_unpriced": ("Not a comic", "price it by hand if you want it"),
+    "no_comps": ("Not a comic, and no sold comps found", "price it by hand if you want it"),
+    "price_bid": (_priced(lambda p: f"Bid up to {money(p['price'])}"), "bid by hand if you want it"),
+    "price_offer": (_priced(lambda p: f"Offer {money(p['price'])}"),
+                    "send the offer by hand if you want it"),
+    "price_buy": (_priced(lambda p: "Buy it"), "buy it by hand if you want it"),
+    "price_skip": (_priced(lambda p: "Do not buy it"), NOTHING),
+})
+# Skips that mean the title was not read as a comic. Outside eBay's comic
+# category they mean "not a comic"; a book the run can read stays a comic.
+UNREAD_CODES = {"unclear_book", "not_comic", "lot"}
+COMIC_CATEGORY = "259104"  # Comics & Graphic Novels
 UNKNOWN_SKIP = ("Skipped for an unlisted reason", "check the listing")
 
 
@@ -264,6 +290,12 @@ def plain_skip(book):
         except (KeyError, TypeError, ValueError):
             reason, step = UNKNOWN_SKIP
     return reason, step
+
+
+def outside_comics(item):
+    """True or False from eBay's category, None when the listing gives none."""
+    path = item.get("category_id_path")
+    return COMIC_CATEGORY not in str(path).split("|") if path else None
 
 
 def issue_list(issues):
@@ -456,6 +488,7 @@ class Book:
     status: str | None = None     # add-batch row status
     lot: list = field(default_factory=list)    # a lot's issue numbers
     owned: list = field(default_factory=list)  # the lot issues already owned
+    watch_price: str | None = None  # set for a watched Buy It Now item (BUI-1560)
 
     def drop(self, code, text, **params):
         self.skip_code, self.skip, self.skip_params = code, text, params
@@ -546,8 +579,10 @@ def last_error_line(stderr):
 # ---------- the pipeline ----------
 
 class Autosnipe:
-    def __init__(self, cfg, *, run=run_cmd, fetch=None, now=None, workdir=None):
+    def __init__(self, cfg, *, run=run_cmd, fetch=None, now=None, workdir=None, pricer=None):
         self.cfg = cfg
+        self.started = time.monotonic()
+        self.pricer = pricer  # None: built when the run reaches it
         self.run = run
         self.fetch = fetch or fetch_listings
         self.now = now or datetime.now(timezone.utc)
@@ -639,6 +674,7 @@ class Autosnipe:
             not_comic = any(reject_code(r) == "not_comic" for r in reasons)
             if ident.is_lot:
                 self.identify_lot(b, item, ident, reasons, not_comic)
+                self.divert_non_comic(b, item)
                 continue
             elif not ident.series or not ident.issue or (ident.confidence or 0) < 0.8:
                 b.drop("not_comic" if not_comic else "unclear_book",
@@ -649,6 +685,7 @@ class Autosnipe:
                 b.drop(reject_code(reasons[0]), f"Identify – {reasons[0]}")
             if b.skip:
                 b.record = "non_comic" if "trading card" in b.skip.lower() else None
+                self.divert_non_comic(b, item)
                 continue
             b.series = f"{ident.series} Annual" if ident.edition == "annual" else ident.series
             b.issue = str(ident.issue)
@@ -656,6 +693,25 @@ class Autosnipe:
             b.grade = item.get("grade") or item.get("grade_from_description")
             b.seller_grade = b.grade
             self.drop_defects(b, item)
+
+    def divert_non_comic(self, b, item):
+        """Mark an unread item outside the comic category for a price (BUI-1560).
+
+        It is not recorded as seen, so it is still watched when its price changes.
+        """
+        if b.skip_code in UNREAD_CODES and outside_comics(item):
+            b.drop("non_comic_unpriced", f"{b.skip} (not in the comic category)")
+            b.record = None
+
+    def price_non_comics(self):
+        """Never raises, and adds nothing to Gixen."""
+        try:
+            if self.pricer is None:
+                from autosnipe_price import Pricer
+                self.pricer = Pricer(self)
+            self.pricer.run()
+        except Exception as e:  # noqa: BLE001 -- the watched message still goes out
+            self.notes.append(f"price stage failed: {type(e).__name__}: {e}")
 
     def drop_defects(self, b, item):
         defects = item.get("condition_defects") or []
@@ -1152,6 +1208,7 @@ class Autosnipe:
         self.record_outcomes()
         if self.pilot:  # last, so it cannot hold up or fail the watched books
             self.pilot.run()
+        self.price_non_comics()  # after the pilot, on the time it left
 
     # output
     def sniped(self):
@@ -1168,7 +1225,10 @@ class Autosnipe:
 
 def skip_key(b):
     """What makes a skip the same skip on a later night."""
-    return {"code": b.skip_code, "params": b.skip_params, "price": b.price}
+    # A recommendation carries its own price ("at"), so a bid that moved on a
+    # night it was not re-priced does not send the old advice again.
+    price = None if "at" in b.skip_params else b.price
+    return {"code": b.skip_code, "params": b.skip_params, "price": price}
 
 
 def consensus(book):
