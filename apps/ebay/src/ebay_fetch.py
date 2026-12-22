@@ -948,7 +948,10 @@ def edition_warning(title, item_specifics, cover_year=None):
     return reason
 
 
-def parse_item(data):
+BODY_TEXT_MAX = 20000
+
+
+def parse_item(data, *, with_body=False):
     """Parse Browse API response into structured output."""
     item_id_raw = data.get("itemId", "")
     # Strip v1|...|0 wrapper
@@ -998,6 +1001,7 @@ def parse_item(data):
     # listing of a store, which is what made the BUI-919 investigation think
     # the text was unreachable.
     condition_description = data.get("conditionDescription")
+    full_note = condition_description
     # Classify the FULL text, then truncate only what is echoed out — a cap
     # applied first could hide a defect named at the end of a long note.
     # BUI-1471: the full item `description` (HTML) rides on the same getItem
@@ -1070,7 +1074,7 @@ def parse_item(data):
         certified=bool(certification.certifier),
         era_range=_parse_era_range(item_specifics.get("Era")),
     )
-    return {
+    parsed = {
         "item_id": item_id,
         "title": title,
         "listing_type": listing_type,
@@ -1122,6 +1126,14 @@ def parse_item(data):
         "listing_url": listing_url,
         "seller": seller,
     }
+    if with_body:
+        # BUI-1559: the seller's own text, for comic-autosnipe's lot gates.
+        # Opt-in so that no CLI output or table ever carries it.
+        body = html_to_text(data.get("description")) or ""
+        parsed["description_text"] = body[:BODY_TEXT_MAX]
+        parsed["text_truncated"] = len(body) > BODY_TEXT_MAX or (
+            isinstance(full_note, str) and full_note != condition_description)
+    return parsed
 
 
 def _extract_seller_username(arg):

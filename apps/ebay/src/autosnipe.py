@@ -103,8 +103,9 @@ LOT_MAX_BOOKS = 12
 # The one "#"-anchored issue range or list in a lot title.
 _NUM = r"\d{1,3}(?!\.?\d)"
 LOT_SPAN = re.compile(rf"#\s*{_NUM}(?:\s*(?:-|,|/|&|through)\s*#?\s*{_NUM})*", re.I)
-LOT_COUNT = re.compile(r"\b(?:lot|set)(?:\s+of)?\s+(\d{1,3})\b"
-                       r"|\b(\d{1,3})[\s-]*(?:comic\s+)?(?:lot|comics?|books?|issues?)\b", re.I)
+LOT_COUNT = re.compile(r"\b(?:lot|set)(?:\s+of)?\s+(\d{1,3})\b(?!\.\d)"
+                       r"|(?<![\d.#])\b(\d{1,3})[\s-]*(?:comic\s+)?(?:lot|comics?|books?|issues?)\b",
+                       re.I)
 LOT_PARTIAL = re.compile(r"\b(?:pick|choose|choice|each|missing|except|incomplete|minus|skips?)\b", re.I)
 # Words left in the series text mean the series was not read cleanly, or there
 # is more than one series.
@@ -113,13 +114,23 @@ LOT_SERIES_NOISE = re.compile(
     r"bronze|silver|copper|key|huge)\b|\bcomics\b(?!\s+presents)", re.I)
 _GRADE_WORD = (r"(?:near\s+mint|very\s+fine|very\s+good|mint|fine|good|fair|poor|"
                r"nm|vfn|vf|fn|vg|gd|fr|pr|\d\.\d)")
-LOT_GRADE_RANGE = re.compile(
-    rf"(?<![a-z\d.]){_GRADE_WORD}[+-]?\s*(?:to|thru|through|or|-|–|—|~|/)\s*{_GRADE_WORD}(?![a-z\d])"
-    r"|\b(?:mixed|varied|various|varying|average|avg|up\s+to)\b", re.I)
+_GRADE_SPAN = (rf"(?<![a-z\d.]){_GRADE_WORD}[+-]?\s*(?:to|thru|through|or|-|–|—|~|/)\s*"
+               rf"{_GRADE_WORD}(?![a-z\d])")
+LOT_GRADE_SPAN = re.compile(_GRADE_SPAN, re.I)
+LOT_GRADE_RANGE = re.compile(_GRADE_SPAN + r"|\b(?:mixed|varied|various|varying|average|avg|up\s+to)\b",
+                             re.I)
 # Every grade token, bare letters included ("F", "G+"), for a title or description.
 LOT_GRADE_TOKEN = re.compile(
     r"(?<![a-z\d.'’])(?:near\s+mint|very\s+fine|very\s+good|mint|fine|good|fair|poor|"
     r"nm|vfn|vf|fn|vg|gd|fr|pr|f|g|m|\d\.\d)(?:\+|-(?![a-z\d]))?(?![a-z\d'’])", re.I)
+# In a listing body a grade word ("good", "fine") is a grade only near an issue
+# number or in a sentence about condition. These forms are grades anywhere.
+LOT_GRADE_PLAIN = re.compile(
+    r"(?<![A-Za-z\d.'’])(?:NM|VFN|VF|FN|VG|GD|FR|PR|(?i:near\s+mint|very\s+fine))"
+    r"(?:\+|-(?![A-Za-z\d]))?(?![A-Za-z\d'’])"
+    r"|(?<![$\d.])(?:10\.0|\d\.\d)(?![\d.%\"]|\s*(?i:in|inch|inches|lbs?|oz|days?|mm|cm)\b)")
+LOT_GRADE_CONTEXT = re.compile(r"\b(?:grades?|graded|grading|condition|cond|shape)\b", re.I)
+LOT_GRADE_IDIOM = re.compile(r"\bgood\s+(?:luck|day)\b|\bfine\s+print\b", re.I)
 # The only words a lot title may hold besides its series, issues, count, grade
 # and year. An unknown word may change what is in the lot.
 LOT_WORDS = frozenset(
@@ -129,8 +140,44 @@ LOT_WORDS = frozenset(
 LOT_EDITION = re.compile(
     r"\b(?:annuals?|specials?|giant|king|treasury|milestone|editions?|penney|mexican|spanish|"
     r"french|german|italian|brazilian|canadian|australian|foreign|uk|pence|whitman|variants?|"
-    r"reprints?|facsimile|covers?|coverless|only|no|not|without)\b", re.I)
+    r"reprints?|facsimile|covers?|coverless|only|no|not|without|"
+    r"replica|reproductions?|repro|photocopy|custom|restored|restoration|restore|trimmed|"
+    r"repaired|repairs?|cleaned|pressed|conserved|recolou?red|colou?r\s+touch(?:ed)?|married|"
+    r"rebound|bound|detached|incomplete|low[\s-]*grade|poor|damaged?|water|worn|stained|torn|"
+    r"ripped|taped|tape|rust(?:y)?|brittle|mold(?:y)?|creased|clipped|loose|readers?|beater|filler|"
+    r"dutch|japanese|chinese|korean|portuguese|swedish|norwegian|danish|finnish|greek|turkish|"
+    r"arabic|hebrew|israeli|indian|filipino|russian|polish|european|british|argentin\w+|"
+    r"colombian)\b", re.I)
 LOT_LEFT_OUT = re.compile(r"\b(?:not\s+included|without|missing|except)\b|\bgrades?\b[^.]*\brang", re.I)
+# Prose (condition note, snippet, listing body) that changes what is in the lot.
+# Narrower than LOT_EDITION: store text says "no", "only" and "cover" freely.
+LOT_PROSE = re.compile(
+    r"\b(?:reprint(?:s|ed)?|facsimiles?|replicas?|reproductions?|photocop\w+|variants?|annuals?|"
+    r"restored|restoration|trimmed|married|colou?r\s+touch(?:ed)?|low[\s-]*grade|coverless|"
+    r"foreign|mexican|spanish|french|german|italian|brazilian|canadian|australian|dutch|pence|"
+    r"whitman|incomplete|excluding|sold\s+separately|you\s+pick|pick\s+your|your\s+choice|"
+    r"choose)\b"
+    r"|\b(?:2nd|3rd|[4-9]th|second|third|fourth|later)\s+print"
+    r"|\bnot\s+incl|(?:\bnot|n['’]t)\s+(?:in|part\s+of)\s+(?:this|the)\s+(?:lot|set|sale|listing|auction)\b"
+    r"|\bonly\s+#?\s*\d{1,3}\b(?!\s*(?:-\s*)?(?:business|days?|hours?))|\b\d{1,3}\s+only\b"
+    r"|\b(?:just|only)\s+the\b|\b(?:a\s+reader|reader\s+cop(?:y|ies)|lower\s+grade|rough|coupons?|"
+    r"lack(?:s|ing)?)\b"
+    r"|\b(?:receiv(?:e|ing)|get|bidding\s+on)\s+(?:just\s+|only\s+)?(?:one|1|a\s+single|that\s+one)\b"
+    r"|\bcovers?\s+only\b|\b(?:no|lacks?|lacking|without)\s+(?:(?:front|back|the|its|a)\s+)*covers?\b"
+    r"|(?:\bnot|n['’]t)\s+(?:include|contain)|\bno\s+(?:#|issues?\b)"
+    r"|\b(?:price|bid|listing)\s+(?:is\s+)?(?:for|per)\s+(?:each|one|1|a\s+single)\b"
+    r"|\b(?:per|for\s+each)\s+(?:comic|book|issue)\b|\beach\s+(?:comic|book|issue)\s+(?:is\s+)?sold\b"
+    r"|\b(?:grades?|conditions?)\b[^.!?]{0,40}\b(?:var(?:y|ies|ied|ious|ying)|rang\w*|mixed|differ\w*|"
+    r"average|avg|up\s+to)\b"
+    r"|\b(?:var(?:y|ies|ied|ious|ying)|mixed|average|avg)\b[^.!?]{0,20}\b(?:grades?|conditions?)\b",
+    re.I)
+# Issue numbers a body names: "#299", "#298-300", "issues 298, 299".
+LOT_NAMED = re.compile(
+    r"(?:#|\bissues?\s*#?)\s*\d+(?![.\d])(?:\s*(?:-|,|/|&|through|to|and)\s*#?\s*\d+(?![.\d]))*", re.I)
+_COUNT_WORDS = ("two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+                "twelve")
+LOT_WORD_COUNT = re.compile(
+    rf"\b({'|'.join(_COUNT_WORDS)}|both)\s+(?:comic\s+)?(?:comics?|books?|issues?)\b", re.I)
 YEAR = re.compile(r"(?<![#\d])(?:19[3-9]\d|20\d\d)(?!\d)")
 # Words too common to show that two series names are the same book.
 SERIES_STOPWORDS = frozenset(
@@ -185,7 +232,7 @@ SKIP_MESSAGES = {
     "lot_size": (f"A lot of more than {LOT_MAX_BOOKS} books", BUY),
     "lot_count": ("The lot's book count does not match its issue numbers", BUY),
     "lot_year": ("The lot's year is missing or unclear", BUY),
-    "lot_words": ("The lot title says more than the run can read", BUY),
+    "lot_words": ("The lot listing says more than the run can read", BUY),
     "lot_grade": ("The lot states no single grade", BUY),
     "lot_owned": ("You already own half or more of this lot", NOTHING),
     "duplicate": ("A second listing of a book that ends sooner elsewhere", NOTHING),
@@ -268,16 +315,56 @@ def lot_year(item, title):
     return cover or next(iter(years), None), True
 
 
-def lot_grade_ok(item, title, grade):
+def lot_prose(item):
+    """The seller's text outside the title."""
+    return " . ".join(str(item.get(k) or "") for k in
+                      ("condition_description", "description_snippet", "description_text"))
+
+
+def prose_grade_ok(text, value, issues):
+    """No sentence of the listing's text states another grade, or a range."""
+    numbers = re.compile(rf"#\s*\d|(?<![\d.$])(?:{'|'.join(issues)})(?![\d.])|\d\.\d")
+    for sentence in re.split(r"(?<!\d)[.!?;]+|[.!?;]+(?!\d)", LOT_GRADE_IDIOM.sub(" ", text)):
+        if LOT_GRADE_SPAN.search(sentence):
+            return False
+        about = LOT_GRADE_CONTEXT.search(sentence)
+        found = [m.group() for m in LOT_GRADE_PLAIN.finditer(sentence)]
+        found += [m.group() for m in LOT_GRADE_TOKEN.finditer(sentence)
+                  if about or numbers.search(sentence[max(0, m.start() - 25):m.end() + 12])]
+        if any(grade_value(g) != value for g in found):
+            return False
+    return True
+
+
+def lot_prose_problem(item, issues):
+    """(code, text) when the listing's text disagrees with the title's lot, else None."""
+    text = lot_prose(item)
+    words = ("lot_words", "Identify – lot title or description says more than can be read")
+    if item.get("text_truncated") or LOT_PROSE.search(text) or LOT_LEFT_OUT.search(text):
+        return words
+    named = {int(n) for span in LOT_NAMED.findall(text) for n in re.findall(r"\d+", span)}
+    if named - {int(n) for n in issues}:
+        return words
+    rest = LOT_NAMED.sub(" ", text)
+    counts = [int(a or b) for a, b in LOT_COUNT.findall(rest)]
+    counts += [2 if w.lower() == "both" else _COUNT_WORDS.index(w.lower()) + 2
+               for w in LOT_WORD_COUNT.findall(rest)]
+    if any(c != len(issues) for c in counts):
+        return "lot_count", "Identify – lot count does not match its issues"
+    return None
+
+
+def lot_grade_ok(item, title, grade, issues):
     """One grade, the same everywhere the listing states one."""
     value = grade_value(grade)
     if value is None or LOT_GRADE_RANGE.search(f"{title} | {grade}"):
         return False
-    texts = [title, item.get("condition_description") or "", item.get("description_snippet") or ""]
-    return not any(
-        LOT_GRADE_RANGE.search(text)
-        or any(grade_value(g) != value for g in LOT_GRADE_TOKEN.findall(text))
-        for text in texts)
+    # The title and the condition note are about these books: read every token.
+    if any(LOT_GRADE_RANGE.search(text)
+           or any(grade_value(g) != value for g in LOT_GRADE_TOKEN.findall(text))
+           for text in (title, LOT_GRADE_IDIOM.sub(" ", item.get("condition_description") or ""))):
+        return False
+    return prose_grade_ok(lot_prose(item), value, issues)
 
 
 def lot_extra_words(title, series):
@@ -589,17 +676,19 @@ class Autosnipe:
         if b.skip:
             return
         b.year, year_ok = lot_year(item, b.title)
-        text = f"{item.get('condition_description') or ''} {item.get('description_snippet') or ''}"
-        if not lot_grade_ok(item, b.title, b.grade):
+        problem = lot_prose_problem(item, issues)
+        if not lot_grade_ok(item, b.title, b.grade, issues):
             b.drop("lot_grade", "Grade – the lot states no single grade")
         elif below_grade_floor(b.grade):
             b.drop("low_grade", f"Grade – seller grade is {GRADE_FLOOR:g} or lower")
             b.record = "skipped"
         elif not year_ok or not b.year:
             b.drop("lot_year", "Identify – lot year missing or unclear")
-        elif (LOT_EDITION.search(b.title) or LOT_LEFT_OUT.search(f"{b.title} {text}")
+        elif (LOT_EDITION.search(b.title) or LOT_LEFT_OUT.search(b.title)
               or lot_extra_words(b.title, b.series)):
             b.drop("lot_words", "Identify – lot title or description says more than can be read")
+        elif problem:
+            b.drop(*problem)
 
     def drop_duplicates(self):
         seen = {}
@@ -1105,7 +1194,7 @@ def fetch_listings(item_ids):
     for iid in item_ids:
         data = ebay_fetch.fetch_item(iid, token, base_url)
         if data:
-            out[iid] = ebay_fetch.parse_item(data)
+            out[iid] = ebay_fetch.parse_item(data, with_body=True)
     return out
 
 

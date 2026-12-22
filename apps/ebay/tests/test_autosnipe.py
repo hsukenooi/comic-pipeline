@@ -772,3 +772,76 @@ def test_unreadable_lots_file_stops_the_run(tmp_path):
     (tmp_path / "lots.json").write_text("{nope")
     with pytest.raises(autosnipe.RunError, match="sniped lots"):
         run_lot(tmp_path, plain_lot())
+
+
+# The seller's text outside the title is read too (BUI-1559).
+CLEAN_BODY = (
+    "Up for auction is a lot of 3 comics: Amazing Spider-Man #298, #299 and #300, all VF. "
+    "Please see the photos for condition. Each comic ships bagged and boarded in a sturdy box. "
+    "Shipping is $5.00 and we combine shipping. Returns accepted within 30 days. "
+    "Check out our other listings! All sales final, good luck bidding and have a good day.")
+
+
+@pytest.mark.parametrize("field", ["description_text", "condition_description",
+                                   "description_snippet"])
+def test_lot_with_a_clean_body_still_prices(tmp_path, field):
+    _, _, b = run_lot(tmp_path, plain_lot(**{field: CLEAN_BODY}))
+    assert not b.skip, b.skip
+
+
+@pytest.mark.parametrize("note", [
+    "Issue 299 is not included", "grades: 298 VF, 299 VG", "grades: 298 vf, 299 vg",
+    "Does not include issue 299", "These are reprints", "Facsimile editions",
+    "issue 299 has no cover", "Covers only", "Mexican editions", "Grades vary",
+    "Lot has 2 comics", "Price is for each comic", "2nd print", "You get two books",
+    "Includes #298 and #301", "Books are in good condition", "299 is a 6.0",
+    "These have been trimmed", "Low grade copies",
+    "299 not incl.", "Only 298 and 300", "298 and 300 only", "299 is a reader",
+    "299 is NOT in this lot", "You will receive one comic", "299 lacks the centerfold",
+    "Doesn't include 299", "299 isn’t in this lot",
+])
+@pytest.mark.parametrize("field", ["description_text", "condition_description",
+                                   "description_snippet"])
+def test_lot_whose_text_disagrees_is_skipped(tmp_path, field, note):
+    _, fake, b = run_lot(tmp_path, plain_lot(**{field: note}))
+    assert b.skip_code in {"lot_words", "lot_grade", "lot_count"}, b.skip
+    assert not any(c[:2] == ["gixen", "add-batch"] for c in fake.calls)
+
+
+def test_lot_with_cut_off_text_is_skipped(tmp_path):
+    _, _, b = run_lot(tmp_path, plain_lot(description_text=CLEAN_BODY, text_truncated=True))
+    assert b.skip_code == "lot_words"
+
+
+@pytest.mark.parametrize("word", [
+    "Replica", "Restored", "Trimmed", "Dutch", "Low Grade", "Coverless", "Reproduction",
+    "Japanese", "Color Touch", "Damaged",
+])
+def test_lot_condition_word_before_the_issues_is_skipped(tmp_path, word):
+    title = f"{word} Amazing Spider-Man #298-300 lot VF 1988"
+    _, fake, b = run_lot(tmp_path, plain_lot(title))
+    assert b.skip
+    assert not any(c[:2] == ["gixen", "add-batch"] for c in fake.calls)
+
+
+def test_a_decimal_grade_before_lot_is_not_a_count(tmp_path):
+    _, _, b = run_lot(tmp_path, plain_lot("Amazing Spider-Man #298-300 8.5 Lot 1988", grade="8.5"))
+    assert not b.skip, b.skip
+
+
+def test_single_book_ignores_the_body(tmp_path):
+    item = listing("9", "Amazing Spider-Man #300 (1988)",
+                   description_text="Reprint. Grades vary. #1 seller.")
+    _, _, b = run_lot(tmp_path, item)
+    assert not b.skip, b.skip
+
+
+def test_body_text_is_opt_in_and_bounded():
+    import ebay_fetch
+    data = {"itemId": "v1|1|0", "title": "X", "description": "<p>Issue &amp; more</p>"}
+    assert "description_text" not in ebay_fetch.parse_item(data)
+    parsed = ebay_fetch.parse_item(data, with_body=True)
+    assert (parsed["description_text"], parsed["text_truncated"]) == ("Issue & more", False)
+    for key in ("description", "conditionDescription"):
+        long = {**data, key: "a " * ebay_fetch.BODY_TEXT_MAX}
+        assert ebay_fetch.parse_item(long, with_body=True)["text_truncated"]
