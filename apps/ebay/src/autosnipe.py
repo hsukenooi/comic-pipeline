@@ -1,5 +1,7 @@
 """comic-autosnipe: snipe watched eBay auctions unattended (BUI-1340).
 
+The user-facing name is Watchlist Sniper (BUI-1558).
+
 The nightly routine in ~/.claude runs this once a night. It is /comic:buy with
 every user gate replaced by a fixed skip rule, so a book is sniped only when
 every check passes. Anything uncertain is skipped and listed with its reason.
@@ -29,8 +31,14 @@ AUTOSNIPE_CONFIG). An environment variable wins over the file.
   AUTOSNIPE_GRADE_MAX=5     photo-grade at most this many new books a run (BUI-1350)
   AUTOSNIPE_GRADE_CACHE     grade verdicts kept by item ID until the auction ends
                             (default ~/.local/state/comic-autosnipe/grades.json)
+  AUTOSNIPE_SKIP_STATE      skips already reported, kept until the auction ends
+                            (default ~/.local/state/comic-autosnipe/skips.json)
   AUTOSNIPE_REPO            repo root for grade-seats (default ~/Projects/comic-pipeline)
   AUTOSNIPE_DASHBOARD_URL   link printed in the message
+
+The message lists new snipes and the skips not reported before (or whose reason
+or price changed). On a night with nothing new it is one short line, or empty
+with --quiet-ok. A dry run never writes the skip state.
 
 Output: the plain-text message on stdout (or --message-out), the full JSON
 summary at --json-out. Exit 0 ok, 2 needs attention (a row failed to land),
@@ -62,17 +70,102 @@ DEFAULTS = {
     "AUTOSNIPE_GRADE_OVER": "100",
     "AUTOSNIPE_GRADE_MAX": "5",
     "AUTOSNIPE_GRADE_CACHE": str(Path.home() / ".local" / "state" / "comic-autosnipe" / "grades.json"),
+    "AUTOSNIPE_SKIP_STATE": str(Path.home() / ".local" / "state" / "comic-autosnipe" / "skips.json"),
     "AUTOSNIPE_REPO": str(Path.home() / "Projects" / "comic-pipeline"),
     "AUTOSNIPE_DASHBOARD_URL": "http://mac-mini.tail9b7fa5.ts.net:8080/comics",
     "COMICS_SERVER_URL": "http://localhost:8080",
 }
 ALLOWED_EDITIONS = {"single-issue", "annual", "giant-size", "king-size"}
 SLAB_REASON = re.compile(r"slab|cgc|cbcs", re.I)
+STATED_LOT = re.compile(r"\blot\s+of\s+(\d{1,3})\b", re.I)
 CONF_RANK = {"HIGH": 4, "MEDIUM-HIGH": 3.5, "MEDIUM": 3, "MEDIUM-LOW": 2, "LOW": 1}
 CONF_MAP = {"HIGH": "high", "MEDIUM-HIGH": "medium", "MEDIUM": "medium",
             "MEDIUM-LOW": "medium-low", "LOW": "low"}
 LANDED = {"added", "updated"}
 SPLIT = "graders split by a full grade or more"
+NO_VERDICT = "grading did not return a result"
+TOO_FEW_SEATS = "too few grader seats returned a grade"
+GRADE_SKIP_CODES = {SPLIT: "graders_split", NO_VERDICT: "grading_failed",
+                    TOO_FEW_SEATS: "grading_failed"}
+
+# Telegram wording (BUI-1558). Each skip code maps to (reason, next step). Neither
+# may carry seller text or a code name. A function gets the skip params and the
+# current bid.
+DEFECT_WORDS = {"moisture": "Water damage", "rust": "Rust", "loose_staple": "Loose staple",
+                "tape": "Tape", "missing_piece": "Missing piece"}
+EDITION_WORDS = {"facsimile": "A facsimile reprint", "reprint": "A later printing",
+                 "collected": "A collected edition, not a single issue",
+                 "treasury": "A treasury edition"}
+BUY = "price it with /comic:buy"
+NOTHING = "nothing to do"
+ADD_WORDS = {"indeterminate": "Gixen may or may not have this snipe",
+             "blocked": "A bidding rule blocked the snipe",
+             "not_attempted": "The snipe was not tried"}
+
+
+def money(v):
+    return f"${float(v):,.0f}" if v is not None else "?"
+
+
+def _defects(p):
+    words = [DEFECT_WORDS.get(c, "A condition problem") for c in p.get("defects", [])]
+    return " and ".join(words) or "A condition problem"
+
+
+SKIP_MESSAGES = {
+    "no_end_time": ("eBay shows no end time", "check the listing"),
+    "ends_soon": (lambda p, now: f"Ends in under {p['hours']} hours", "bid by hand if you want it"),
+    "fetch_failed": ("The listing did not load", "check the listing"),
+    "buy_it_now": ("Buy It Now, not an auction", "buy it by hand if you want it"),
+    "lot": (lambda p, now: f"Lot of {p['count']} books" if p.get("count") else "A lot of several books", BUY),
+    "unclear_book": ("Not clear which comic this is", BUY),
+    "not_comic": ("Not a comic", "remove it from your watchlist"),
+    "edition": (lambda p, now: EDITION_WORDS.get(p.get("edition"), "Not a standard issue"), BUY),
+    "slab": ("A graded slab the listing data does not confirm", BUY),
+    "digital": ("A digital copy", "remove it from your watchlist"),
+    "foreign": ("A foreign edition", NOTHING),
+    "listing_rejected": ("The listing title did not pass the checks", BUY),
+    "seller_defect": (lambda p, now: f"{_defects(p)} (you cut these)", NOTHING),
+    "low_grade": (f"Graded {GRADE_FLOOR:g} or lower (you cut these)", NOTHING),
+    "photo_defect": (lambda p, now: f"{_defects(p)} in the photos (you cut these)", NOTHING),
+    "low_confidence": ("The photos are not enough to grade it", BUY),
+    "graders_split": ("The graders disagree on the grade", BUY),
+    "grading_failed": ("Photo grading failed", BUY),
+    "no_photos": ("The listing photos did not load", BUY),
+    "grade_cap": ("Still waiting for a photo grade", "price it with /comic:buy if it ends soon"),
+    "duplicate": ("A second listing of a book that ends sooner elsewhere", NOTHING),
+    "owned": ("You already own it", NOTHING),
+    "maybe_owned": ("You may already own it", "check your collection"),
+    "collection_stale": ("Your collection data is out of date", "sync it, then check this book"),
+    "needs_manual": ("Sales are too thin or mixed to price it", "price it by hand"),
+    "no_price": ("No price could be worked out", BUY),
+    "over_max": (lambda p, now: f"Bidding is at {money(now)}, max bid is {money(p['max_bid'])}", NOTHING),
+    "spend_cap": (lambda p, now: f"Over the {money(p['cap'])} nightly spend limit", "snipe it by hand if you want it"),
+    "add_failed": (lambda p, now: ADD_WORDS.get(p.get("status"), "The snipe was not added"), "check Gixen"),
+}
+UNKNOWN_SKIP = ("Skipped for an unlisted reason", "check the listing")
+
+
+def plain_skip(book):
+    """(reason, next step) in plain words for a skipped book."""
+    reason, step = SKIP_MESSAGES.get(book.skip_code, UNKNOWN_SKIP)
+    if callable(reason):
+        try:
+            reason = reason(book.skip_params, book.price)
+        except (KeyError, TypeError, ValueError):
+            reason, step = UNKNOWN_SKIP
+    return reason, step
+
+
+def reject_code(reason):
+    """Skip code for one identify_comic reject reason."""
+    text = reason.lower()
+    return next((code for needle, code in REJECT_CODES if needle in text), "listing_rejected")
+
+
+REJECT_CODES = (("trading card", "not_comic"), ("slab", "slab"), ("digital", "digital"),
+                ("foreign", "foreign"), ("no series text", "unclear_book"),
+                ("no issue number", "unclear_book"))
 
 
 class RunError(Exception):
@@ -95,9 +188,14 @@ class Book:
     grade_confidence: str | None = None
     grade_cached: bool = False    # the photo grade came from an earlier run
     fmv: dict = field(default_factory=dict)
-    skip: str | None = None       # reason, once a gate drops the book
+    skip: str | None = None       # debug reason, once a gate drops the book
+    skip_code: str | None = None  # stable key into SKIP_MESSAGES
+    skip_params: dict = field(default_factory=dict)
     record: str | None = None     # watchlist outcome to record (live runs only)
     status: str | None = None     # add-batch row status
+
+    def drop(self, code, text, **params):
+        self.skip_code, self.skip, self.skip_params = code, text, params
 
     @property
     def name(self):
@@ -184,6 +282,7 @@ class Autosnipe:
         self.dry_run = truthy(cfg["AUTOSNIPE_DRY_RUN"])
         self.books: list[Book] = []
         self.notes: list[str] = []
+        self.alerts: list[str] = []  # plain-word problems that always send a message
         self.env = dict(os.environ, COMICS_SERVER_URL=cfg["COMICS_SERVER_URL"])
 
     # helpers
@@ -223,9 +322,10 @@ class Autosnipe:
             if b.end and b.end <= self.now:
                 continue
             if b.end is None:
-                b.skip = "Timing – no end time on the watchlist"
+                b.drop("no_end_time", "Timing – no end time on the watchlist")
             elif b.end < min_end:
-                b.skip = f"Timing – ends within {self.cfg['AUTOSNIPE_MIN_HOURS']} hours"
+                hours = self.cfg["AUTOSNIPE_MIN_HOURS"]
+                b.drop("ends_soon", f"Timing – ends within {hours} hours", hours=hours)
             self.books.append(b)
 
     def fetch_and_identify(self):
@@ -237,25 +337,30 @@ class Autosnipe:
         for b in todo:
             item = got.get(b.item_id)
             if not item:
-                b.skip = "Identify – listing fetch failed"
+                b.drop("fetch_failed", "Identify – listing fetch failed")
                 continue
             b.listing = item
             b.title = item.get("title") or b.title
             b.end = parse_time(item.get("end_date_iso")) or b.end
             if item.get("listing_type") == "BIN":
-                b.skip = "Identify – Buy It Now, not an auction"
+                b.drop("buy_it_now", "Identify – Buy It Now, not an auction")
                 continue
             ident = identify_comic(b.title)
             reasons = [r for r in (ident.reject_reasons or [])
                        if not (item.get("certifier") and SLAB_REASON.search(r))]
+            not_comic = any(reject_code(r) == "not_comic" for r in reasons)
             if ident.is_lot:
-                b.skip = "Identify – lot listing"
+                stated = STATED_LOT.search(b.title)
+                count = (int(stated.group(1)) if stated
+                         else len(getattr(ident, "constituent_issues", None) or []))
+                b.drop("lot", "Identify – lot listing", count=count if count > 1 else None)
             elif not ident.series or not ident.issue or (ident.confidence or 0) < 0.8:
-                b.skip = "Identify – series or issue uncertain"
+                b.drop("not_comic" if not_comic else "unclear_book",
+                       "Identify – series or issue uncertain")
             elif ident.edition not in ALLOWED_EDITIONS:
-                b.skip = f"Identify – {ident.edition} edition"
+                b.drop("edition", f"Identify – {ident.edition} edition", edition=ident.edition)
             elif reasons:
-                b.skip = f"Identify – {reasons[0]}"
+                b.drop(reject_code(reasons[0]), f"Identify – {reasons[0]}")
             if b.skip:
                 b.record = "non_comic" if "trading card" in b.skip.lower() else None
                 continue
@@ -269,9 +374,12 @@ class Autosnipe:
                 d = defects[0]
                 if d.get("code") == GRADE_FLOOR_CODE:
                     # BUI-1496: the seller grade is at or below the floor.
-                    b.skip = f"Grade – seller grade \"{d.get('phrase', '')}\" is {GRADE_FLOOR:g} or lower"
+                    b.drop("low_grade",
+                           f"Grade – seller grade \"{d.get('phrase', '')}\" is {GRADE_FLOOR:g} or lower")
                 else:
-                    b.skip = f"Grade – seller notes {d.get('code', 'a defect')}: \"{d.get('phrase', '')}\""
+                    b.drop("seller_defect",
+                           f"Grade – seller notes {d.get('code', 'a defect')}: \"{d.get('phrase', '')}\"",
+                           defects=[d.get("code")])
                 b.record = "skipped"
 
     def drop_duplicates(self):
@@ -279,7 +387,8 @@ class Autosnipe:
         for b in sorted(self.live(), key=lambda x: x.end or self.now):
             key = (b.series.lower(), b.issue, b.year)
             if key in seen:
-                b.skip = f"Duplicate – another listing of this book ends first ({seen[key]})"
+                b.drop("duplicate",
+                       f"Duplicate – another listing of this book ends first ({seen[key]})")
             else:
                 seen[key] = b.item_id
 
@@ -301,13 +410,14 @@ class Autosnipe:
         for b, r in zip(todo, results):
             status = r.get("match_status")
             if status == "in_collection":
-                b.skip, b.record = "Collection – already owned", "skipped"
+                b.drop("owned", "Collection – already owned")
+                b.record = "skipped"
             elif status != "not_in_cache":
-                b.skip = f"Collection – {r.get('verdict') or status}"
+                b.drop("maybe_owned", f"Collection – {r.get('verdict') or status}")
             elif r.get("flags"):
-                b.skip = "Collection – check flagged a possible false match"
+                b.drop("maybe_owned", "Collection – check flagged a possible false match")
             elif "stale" in str(r.get("verdict", "")):
-                b.skip = "Collection – collection cache is stale"
+                b.drop("collection_stale", "Collection – collection cache is stale")
 
     def needs_grade(self, b):
         if b.listing.get("certifier"):
@@ -342,17 +452,25 @@ class Autosnipe:
             tmp.replace(path)
         except OSError as e:
             self.notes.append(f"could not save the grade cache: {e}")
+            self.alerts.append("Photo grades could not be saved, so books will be graded again.")
 
     def apply_grade(self, b, entry):
         if "skip" in entry:
-            b.skip = f"Grade – {entry['skip']}"
+            text = str(entry["skip"])
+            if text.startswith("grader reports "):
+                seen = text.split(" in the photos")[0]
+                b.drop("photo_defect", f"Grade – {text}",
+                       defects=[c for c, label in DEFECT_LABELS.items() if label in seen])
+            else:
+                b.drop(GRADE_SKIP_CODES.get(text, "grading_failed"), f"Grade – {text}")
             if entry.get("record"):
                 b.record = "skipped"
         elif entry["confidence"] == "LOW":
-            b.skip = f"Grade – photo grade {entry['grade']} has low confidence"
+            b.drop("low_confidence", f"Grade – photo grade {entry['grade']} has low confidence")
         elif below_grade_floor(entry["grade"]):
             # BUI-1496: the photo grade outranks the seller's.
-            b.skip = f"Grade – photo grade {float(entry['grade']):.1f} is {GRADE_FLOOR:g} or lower"
+            b.drop("low_grade",
+                   f"Grade – photo grade {float(entry['grade']):.1f} is {GRADE_FLOOR:g} or lower")
             b.record = "skipped"
         else:
             b.photo_grade = b.grade = entry["grade"]
@@ -373,7 +491,7 @@ class Autosnipe:
         fresh.sort(key=lambda b: b.end or self.now)
         cap = int(self.cfg["AUTOSNIPE_GRADE_MAX"])
         for b in fresh[cap:]:
-            b.skip = f"Grade – over the {cap}-book grading cap for one run"
+            b.drop("grade_cap", f"Grade – over the {cap}-book grading cap for one run")
         self.grade_fresh(fresh[:cap], cache)
         self.save_grade_cache(cache)
 
@@ -388,7 +506,7 @@ class Autosnipe:
         for n, b in enumerate(todo, 1):
             folder = gdir / f"comic-{n}"
             if not any(folder.glob("img-*.jpg")):
-                b.skip = "Grade – listing photos could not be downloaded"
+                b.drop("no_photos", "Grade – listing photos could not be downloaded")
                 continue
             books.append(b)
             spec_books.append({"item_id": b.item_id, "comic": b.name, "folder": str(folder),
@@ -397,6 +515,7 @@ class Autosnipe:
         if not books:
             if rc != 0:
                 self.notes.append(f"grade-photos failed: {last_error_line(err)}")
+                self.alerts.append("Photo grading failed. Check the log.")
             return
         spec = self.write("seats.json", {"workdir": str(gdir), "books": spec_books})
         rc, out, err = self.run(["grade-seats", spec, "--json"], cwd=self.cfg["AUTOSNIPE_REPO"],
@@ -406,6 +525,7 @@ class Autosnipe:
         except (json.JSONDecodeError, AttributeError, KeyError):
             report = {}
             self.notes.append(f"grade-seats failed (exit {rc}): {last_error_line(err)}")
+            self.alerts.append("Photo grading failed. Check the log.")
         for b in books:
             verdict = consensus(report.get(b.item_id))
             rule = rule_defect(report.get(b.item_id))
@@ -455,17 +575,19 @@ class Autosnipe:
             r = brief.get(b.item_id)
             b.fmv = r or {}
             if not r:
-                b.skip = "FMV – no result row"
+                b.drop("no_price", "FMV – no result row")
             elif r.get("source") == "ledger-advisory":
-                b.skip = "FMV – live comps fetch failed (ledger advisory only)"
+                b.drop("no_price", "FMV – live comps fetch failed (ledger advisory only)")
             elif str(r.get("source") or "").startswith("skipped_"):
-                b.skip = f"FMV – lookup failed ({r['source']})"
+                b.drop("no_price", f"FMV – lookup failed ({r['source']})")
             elif r.get("flag_reason"):
-                b.skip = f"FMV – needs manual pricing ({r['flag_reason']})"
+                b.drop("needs_manual", f"FMV – needs manual pricing ({r['flag_reason']})")
             elif not r.get("max_bid") or not r.get("comic_id"):
-                b.skip = "FMV – no max bid computed"
+                b.drop("no_price", "FMV – no max bid computed")
             elif b.price is not None and b.price >= float(r["max_bid"]):
-                b.skip = f"Price – current bid ${b.price:g} is at or above max bid ${r['max_bid']:g}"
+                b.drop("over_max",
+                       f"Price – current bid ${b.price:g} is at or above max bid ${r['max_bid']:g}",
+                       max_bid=float(r["max_bid"]))
                 b.record = "over_cap"
 
     def apply_spend_cap(self):
@@ -474,7 +596,7 @@ class Autosnipe:
         for b in sorted(self.live(), key=lambda x: x.end or self.now):
             bid = float(b.fmv["max_bid"])
             if total + bid > cap:
-                b.skip = f"Spend cap – ${bid:g} would pass the ${cap:g} run cap"
+                b.drop("spend_cap", f"Spend cap – ${bid:g} would pass the ${cap:g} run cap", cap=cap)
             else:
                 total += bid
 
@@ -508,7 +630,8 @@ class Autosnipe:
             if b.status in LANDED:
                 b.record = "sniped"
             else:
-                b.skip = f"Snipe add – {b.status}" + (f": {r['error']}" if r.get("error") else "")
+                error = f": {r['error']}" if r.get("error") else ""
+                b.drop("add_failed", f"Snipe add – {b.status}{error}", status=b.status)
 
     def record_outcomes(self):
         if self.dry_run:
@@ -520,6 +643,53 @@ class Autosnipe:
                                   env=self.env)
             if rc != 0:
                 self.notes.append(f"could not record {b.item_id}: {last_error_line(err)}")
+
+    # skips already reported (BUI-1558)
+    def load_skip_state(self):
+        """Reported skips for live auctions. Anything unreadable is reported again."""
+        try:
+            data = json.loads(Path(self.cfg["AUTOSNIPE_SKIP_STATE"]).read_text())
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as e:
+            self.notes.append(f"skip state unreadable, reporting every skip ({e})")
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {k: v for k, v in data.items() if isinstance(v, dict)
+                and (v.get("end") is None or (parse_time(v["end"]) or self.now) > self.now)}
+
+    def news(self, state):
+        """Skipped books to report: new, changed, or a snipe that failed to land."""
+        out = []
+        for b in self.books:
+            if not b.skip:
+                continue
+            old = state.get(b.item_id)
+            if b.status or old is None:
+                out.append(b)
+            # An already reported book that is now about to end has not changed.
+            elif b.skip_code != "ends_soon" and skip_key(b) != {
+                    k: old.get(k) for k in ("code", "params", "price")}:
+                out.append(b)
+        return out
+
+    def save_skip_state(self, state, reported):
+        """Record what the written message reported. Never called for a dry run."""
+        kept = dict(state)
+        for b in self.books:
+            if not b.skip:
+                kept.pop(b.item_id, None)
+        for b in reported:
+            kept[b.item_id] = {**skip_key(b), "end": b.end.isoformat() if b.end else None}
+        path = Path(self.cfg["AUTOSNIPE_SKIP_STATE"])
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(kept, indent=2, sort_keys=True))
+            tmp.replace(path)
+        except OSError as e:
+            print(f"could not save the skip state: {e}", file=sys.stderr)
 
     def execute(self):
         self.read_watchlist()
@@ -545,13 +715,20 @@ class Autosnipe:
                            "end": b.end.isoformat() if b.end else None, "grade": b.grade,
                            "grade_confidence": b.grade_confidence,
                            "grade_cached": b.grade_cached, "fmv": b.fmv,
-                           "skip": b.skip, "status": b.status} for b in self.books]}
+                           "skip": b.skip, "skip_code": b.skip_code,
+                           "skip_params": b.skip_params,
+                           "status": b.status} for b in self.books]}
+
+
+def skip_key(b):
+    """What makes a skip the same skip on a later night."""
+    return {"code": b.skip_code, "params": b.skip_params, "price": b.price}
 
 
 def consensus(book):
     """(grade, CONFIDENCE) from one grade-seats book, or a skip reason string."""
     if not book:
-        return "grading did not return a result"
+        return NO_VERDICT
     adj = book.get("adjudicator")
     if adj:
         return float(adj["grade"]), str(adj.get("confidence", "")).upper()
@@ -563,7 +740,7 @@ def consensus(book):
         return float(c["grade"]), str(c.get("confidence", "")).upper()
     seats = [s for s in book.get("seats", []) if not s.get("failed")]
     if len(seats) < 2:
-        return "too few grader seats returned a grade"
+        return TOO_FEW_SEATS
     grade = statistics.median_low([float(s["grade"]) for s in seats])
     conf = min((str(s.get("confidence", "")).upper() for s in seats),
                key=lambda c: CONF_RANK.get(c, 0))
@@ -602,39 +779,43 @@ def fetch_listings(item_ids):
     return out
 
 
-def money(v):
-    return f"${float(v):,.0f}" if v is not None else "?"
+def format_message(snipe, error=None, *, news=None, quiet_ok=False):
+    """The Telegram text (HTML parse mode, so every field is escaped).
 
-
-def format_message(snipe, error=None):
-    """The Telegram text (HTML parse mode, so every field is escaped)."""
+    news is the skips to report (default: all). Nothing to say returns one short
+    line, or "" with quiet_ok.
+    """
     e = html.escape
-    sniped = snipe.sniped()
-    skipped = [b for b in snipe.books if b.skip]
-    head = "Autosnipe (dry run, nothing added)" if snipe.dry_run else "Autosnipe"
+    # A failed run lists only the snipes that are known to have landed.
+    sniped = [b for b in snipe.sniped() if not error or b.status in LANDED]
+    if news is None:
+        news = [b for b in snipe.books if b.skip]
+    if error:
+        news = []
+    head = "Watchlist Sniper (dry run, nothing added)" if snipe.dry_run else "Watchlist Sniper"
+    if not (error or sniped or news or snipe.alerts):
+        return "" if quiet_ok else f"{e(head)}: nothing new tonight."
+
+    def link(b):
+        return f"<a href=\"{e(b.url)}\">{e(b.name)}</a>"
+
     lines = [f"<b>{e(head)}</b>"]
     if error:
         lines.append(f"Run failed: {e(error)}")
-        lines.append("No snipes were added after this point.")
-    verb = "Would snipe" if snipe.dry_run else "Sniped"
+        lines.append("Next: check Gixen, then the log.")
     if sniped:
+        verb = "Would snipe" if snipe.dry_run else "Sniped"
         lines.append(f"\n<b>{verb} ({len(sniped)})</b>")
         for b in sniped:
-            f = b.fmv
-            grade = f"{b.grade}" + (f" photo, {b.grade_confidence}" if b.photo_grade is not None else "")
-            grade += ", cached" if b.grade_cached else ""
             ends = b.end.strftime("%a %d %b %H:%M UTC") if b.end else "?"
-            lines.append(f"• <a href=\"{e(b.url)}\">{e(b.name)}</a> – grade {e(str(grade))}, "
-                         f"FMV {money(f.get('fmv_low'))}–{money(f.get('fmv_high'))}, "
-                         f"max bid {money(f.get('max_bid'))}, now {money(b.price)}, ends {e(ends)}")
-    elif not error:
-        lines.append(f"\n{verb}: none.")
-    if skipped:
-        lines.append(f"\n<b>Skipped ({len(skipped)})</b>")
-        for b in skipped:
-            lines.append(f"• <a href=\"{e(b.url)}\">{e(b.name)}</a> – {e(b.skip)}")
-    for n in snipe.notes:
-        lines.append(f"Note: {e(n)}")
+            lines.append(f"• {link(b)} – max bid {money(b.fmv.get('max_bid'))}, ends {e(ends)}")
+    if news:
+        lines.append(f"\n<b>Needs You ({len(news)})</b>")
+        for b in news:
+            reason, step = plain_skip(b)
+            lines.append(f"• {link(b)} – {e(reason)}. Next: {e(step)}.")
+    for alert in dict.fromkeys(snipe.alerts):
+        lines.append(e(alert))
     lines.append(f"\n<a href=\"{e(snipe.cfg['AUTOSNIPE_DASHBOARD_URL'])}\">Dashboard</a>")
     return "\n".join(lines)
 
@@ -643,6 +824,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="comic-autosnipe", description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true",
                         help="add no snipes and record nothing (overrides the config)")
+    parser.add_argument("--quiet-ok", action="store_true",
+                        help="write an empty message when there is nothing new")
     parser.add_argument("--message-out", help="write the message here instead of stdout")
     parser.add_argument("--json-out", help="write the JSON summary here")
     parser.add_argument("--config", help="config file (default ~/.config/comic-autosnipe/env)")
@@ -661,13 +844,18 @@ def main(argv=None):
         error, code = f"{type(e).__name__}: {e}", 1
     if code == 0 and snipe.failed_adds():
         code = 2
-    message = format_message(snipe, error)
+    state = snipe.load_skip_state()
+    news = [] if error else snipe.news(state)
+    message = format_message(snipe, error, news=news, quiet_ok=args.quiet_ok)
     if args.message_out:
         Path(args.message_out).write_text(message)
-    else:
-        print(message)
+    elif message:
+        print(message, flush=True)
     if args.json_out:
         Path(args.json_out).write_text(json.dumps({**snipe.summary(), "error": error}, indent=2))
+    # Last, so a skip counts as reported only once its message is written.
+    if not error and not snipe.dry_run:
+        snipe.save_skip_state(state, news)
     return code
 
 

@@ -1,5 +1,6 @@
 """comic-autosnipe (BUI-1340): every gate skips, and only clean books are sniped."""
 
+import ast
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -89,6 +90,7 @@ class Fake:
 
 def make(fake, tmp_path, **cfg):
     cfg.setdefault("AUTOSNIPE_GRADE_CACHE", tmp_path / "grades.json")
+    cfg.setdefault("AUTOSNIPE_SKIP_STATE", tmp_path / "skips.json")
     conf = dict(autosnipe.DEFAULTS, **{k: str(v) for k, v in cfg.items()})
     return Autosnipe(conf, run=fake, fetch=fake.fetch, now=NOW, workdir=tmp_path)
 
@@ -256,8 +258,10 @@ def test_message_escapes_and_lists_reasons(tmp_path):
     s = make(fake, tmp_path)
     s.execute()
     msg = format_message(s)
-    assert "Sniped (1)" in msg and "max bid $40" in msg and "FMV $40–$50" in msg
-    assert "Tom &amp; Jerry &lt;b&gt;" in msg and "Identify – lot" in msg
+    assert "Watchlist Sniper" in msg and "Sniped (1)" in msg and "max bid $40, ends" in msg
+    assert "Needs You (1)" in msg and "Tom &amp; Jerry &lt;b&gt;" in msg
+    assert "Lot of 5 books. Next: price it with /comic:buy." in msg
+    assert "Identify" not in msg
 
 
 def test_config_file_and_env_precedence(tmp_path):
@@ -304,7 +308,6 @@ def test_grade_is_cached_and_reused_next_night(tmp_path):
     b = by_id(s2)["1"]
     assert grade_calls(second) == [] and b.grade_cached and not b.skip
     assert b.grade == 6.0 and b.grade_confidence == "medium"
-    assert "photo, medium, cached" in format_message(s2)
     assert s2.summary()["books"][0]["grade_cached"] is True
 
 
@@ -426,3 +429,142 @@ def test_grading_cap_grades_soonest_ending_first(tmp_path):
     assert b["1"].skip == "Grade – over the 1-book grading cap for one run"
     assert not b["2"].skip and not b["3"].skip and b["3"].grade_cached
     assert "1" not in json.loads((tmp_path / "grades.json").read_text())
+
+
+# ---------- BUI-1558: report once, in plain words ----------
+
+LOT = "Spider-Man comic lot of 10"
+
+
+def night(tmp_path, monkeypatch, fake, *argv, **cfg):
+    """One run of main() against the fake; returns (exit code, message)."""
+    cfg.setdefault("AUTOSNIPE_GRADE_CACHE", tmp_path / "grades.json")
+    cfg.setdefault("AUTOSNIPE_SKIP_STATE", tmp_path / "skips.json")
+    (tmp_path / "work").mkdir(exist_ok=True)
+    s = make(fake, tmp_path / "work", **cfg)
+    monkeypatch.setattr(autosnipe, "Autosnipe", lambda _cfg: s)
+    out = tmp_path / "msg.txt"
+    rc = autosnipe.main(["--config", str(tmp_path / "none"), "--message-out", str(out), *argv])
+    return rc, out.read_text()
+
+
+def lot(price=10.0, title=LOT, **kw):
+    return Fake(watch("1"), {"1": listing("1", title, price=price)}, **kw)
+
+
+def test_a_repeat_skip_sends_nothing(tmp_path, monkeypatch):
+    rc, msg = night(tmp_path, monkeypatch, lot(), "--quiet-ok")
+    assert rc == 0 and "<b>Watchlist Sniper</b>" in msg and "Needs You (1)" in msg
+    assert night(tmp_path, monkeypatch, lot(), "--quiet-ok") == (0, "")
+    assert night(tmp_path, monkeypatch, lot()) == (0, "Watchlist Sniper: nothing new tonight.")
+
+
+def test_a_new_skip_is_sent_without_the_repeats(tmp_path, monkeypatch):
+    night(tmp_path, monkeypatch, lot(), "--quiet-ok")
+    fake = Fake(watch("1", "2"), {"1": listing("1", LOT),
+                                  "2": listing("2", "Batman #227 (1970)", condition_defects=[
+                                      {"code": "loose_staple", "phrase": "Top staple is loose"}])})
+    _, msg = night(tmp_path, monkeypatch, fake, "--quiet-ok")
+    assert "Needs You (1)" in msg and "Loose staple (you cut these)" in msg
+    assert "loose_staple" not in msg and "Top staple" not in msg and "u/1" not in msg
+
+
+def test_a_price_or_reason_change_is_sent_again(tmp_path, monkeypatch):
+    night(tmp_path, monkeypatch, lot(), "--quiet-ok")
+    assert "Needs You (1)" in night(tmp_path, monkeypatch, lot(price=12.0), "--quiet-ok")[1]
+    _, msg = night(tmp_path, monkeypatch, lot(price=12.0, title="Batman comics"), "--quiet-ok")
+    assert "Not clear which comic this is" in msg
+
+
+def test_ending_soon_does_not_repeat_a_reported_book(tmp_path, monkeypatch):
+    night(tmp_path, monkeypatch, lot(), "--quiet-ok")
+    assert night(tmp_path, monkeypatch, Fake(watch("1", hours=3), {}), "--quiet-ok") == (0, "")
+
+
+def test_state_is_forgotten_when_the_auction_ends(tmp_path, monkeypatch):
+    path = tmp_path / "skips.json"
+    path.write_text(json.dumps({"old": {"code": "lot", "end": iso(-1)},
+                                "live": {"code": "lot", "end": iso(5)}}))
+    night(tmp_path, monkeypatch, lot(), "--quiet-ok")
+    assert set(json.loads(path.read_text())) == {"1", "live"}
+
+
+def test_a_dry_run_writes_no_state(tmp_path, monkeypatch):
+    _, msg = night(tmp_path, monkeypatch, lot(), "--quiet-ok", AUTOSNIPE_DRY_RUN=1)
+    assert "dry run" in msg and not (tmp_path / "skips.json").exists()
+
+
+def test_an_unwritten_message_marks_nothing_reported(tmp_path, monkeypatch):
+    (tmp_path / "msg.txt").mkdir()
+    with pytest.raises(OSError):
+        night(tmp_path, monkeypatch, lot())
+    assert not (tmp_path / "skips.json").exists()
+
+
+@pytest.mark.parametrize("junk", [b"{not json", b"[1]", b'{"1": 7}', b"\xff\xfe"])
+def test_corrupted_state_reports_the_skip(tmp_path, monkeypatch, junk):
+    (tmp_path / "skips.json").write_bytes(junk)
+    rc, msg = night(tmp_path, monkeypatch, lot(), "--quiet-ok")
+    assert rc == 0 and "Needs You (1)" in msg
+
+
+def test_a_failed_snipe_always_sends(tmp_path, monkeypatch):
+    def fake():
+        return Fake(watch("1"), {"1": listing("1", "X-Men #141 (1981)")}, add_status="failed")
+    for _ in range(2):
+        rc, msg = night(tmp_path, monkeypatch, fake(), "--quiet-ok")
+        assert rc == 2 and "The snipe was not added. Next: check Gixen." in msg
+
+
+def test_a_failed_run_sends_claims_no_snipes_and_keeps_state(tmp_path, monkeypatch):
+    fake = Fake(watch("1", "2"), {"1": listing("1", "X-Men #141 (1981)"), "2": listing("2", LOT)},
+                fail={"locg collection": "server unreachable"})
+    rc, msg = night(tmp_path, monkeypatch, fake, "--quiet-ok")
+    assert rc == 1 and "Run failed" in msg and "Sniped" not in msg
+    assert not (tmp_path / "skips.json").exists()
+
+
+def test_grading_failure_alert_sends_on_a_repeat_night(tmp_path, monkeypatch):
+    def fake():
+        return Fake(watch("1"), ungraded("1"), fail={"grade-seats " + str(
+            tmp_path / "work" / "seats.json"): "boom"})
+    for _ in range(2):
+        _, msg = night(tmp_path, monkeypatch, fake(), "--quiet-ok")
+        assert "Photo grading failed. Check the log." in msg and "boom" not in msg
+
+
+def test_cached_photo_defect_is_worded_without_the_grader_note(tmp_path):
+    (tmp_path / "grades.json").write_text(json.dumps({"1": {
+        "skip": 'grader reports tape in the photos: "tape - spine"', "end": iso(96)}}))
+    s = make(Fake(watch("1"), ungraded("1")), tmp_path)
+    s.execute()
+    msg = format_message(s)
+    assert "Tape in the photos (you cut these)" in msg and "spine" not in msg
+
+
+def test_every_skip_code_has_a_plain_sentence():
+    tree = ast.parse(Path(autosnipe.__file__).read_text())
+    codes = set(autosnipe.GRADE_SKIP_CODES.values()) | {c for _, c in autosnipe.REJECT_CODES}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "drop":
+            codes |= {n.value for n in ast.walk(node.args[0])
+                      if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+    codes |= {"listing_rejected", "grading_failed"}
+    assert {"lot", "not_comic", "add_failed", "over_max"} <= codes
+    assert codes <= set(autosnipe.SKIP_MESSAGES)
+
+
+def test_an_unmapped_code_gets_a_generic_sentence():
+    b = autosnipe.Book("1", "u", "t", None)
+    b.drop("brand_new_code", "debug")
+    assert autosnipe.plain_skip(b) == autosnipe.UNKNOWN_SKIP
+
+
+@pytest.mark.parametrize("title,words", [
+    ("Batman trading card #1", "Not a comic. Next: remove it from your watchlist."),
+    ("Spider-Man comic lot of 12", "Lot of 12 books. Next: price it with /comic:buy."),
+])
+def test_identify_skips_read_plainly(tmp_path, title, words):
+    s = make(Fake(watch("1"), {"1": listing("1", title)}), tmp_path)
+    s.execute()
+    assert words in format_message(s)
