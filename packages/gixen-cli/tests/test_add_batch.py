@@ -1464,6 +1464,26 @@ def test_build_batch_rows_needs_manual_with_override_max_bid_succeeds():
     assert result.rows[0]["comic_id"] == 42
 
 
+@pytest.mark.parametrize("overrides", [None, {"1": {"group": 2}}, {"1": {"max_bid": None}}])
+def test_build_batch_rows_capped_refusal_without_approved_max_bid_is_hard_error(overrides):
+    brief = [_brief("1", comic_id=42, max_bid=60, flag_reason="one_sided")]
+    with pytest.raises(AddBatchError, match=r"ceiling cap of \$60"):
+        build_batch_rows(brief, [_wl_row("1")], overrides)
+
+
+def test_build_batch_rows_capped_refusal_builds_at_the_override_max_bid():
+    brief = [_brief("1", comic_id=42, max_bid=60, flag_reason="too_wide")]
+    result = build_batch_rows(brief, [_wl_row("1")], {"1": {"max_bid": 55}})
+    assert [r["max_bid"] for r in result.rows] == [55]
+
+
+def test_build_batch_rows_capped_refusal_with_skip_is_dropped():
+    brief = [_brief("1", comic_id=42, max_bid=60, flag_reason="one_sided")]
+    result = build_batch_rows(brief, [_wl_row("1")], {"1": {"skip": True}})
+    assert result.rows == []
+    assert result.skipped == [{"item_id": "1", "reason": "user_skip"}]
+
+
 def test_build_batch_rows_needs_manual_with_skip_override_is_skipped_not_error():
     brief = [_brief("1", comic_id=42, max_bid=None, flag_reason="too_sparse")]
     working_list = [_wl_row("1")]

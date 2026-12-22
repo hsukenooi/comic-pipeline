@@ -1217,9 +1217,11 @@ def build_batch_rows(
     fires when both are present) — and it is reported in `.unlinked`, never
     silently.
 
-    A needs-manual row (`flag_reason` set, brief `max_bid` null) with no
-    override `max_bid` and no `skip` is a hard AddBatchError — there is no
-    honest number to bid, and this function never fabricates one.
+    A needs-manual row (`flag_reason` set) with no override `max_bid` and no
+    `skip` is a hard AddBatchError, whatever the brief `max_bid` says. A null
+    one leaves no honest number to bid. A non-null one is the BUI-1028
+    ceiling cap on a still-refused row, which is bid only when the user
+    approves that number for that book (BUI-1567).
 
     Raises AddBatchError for any structurally invalid input: a working-list
     row (or override) missing/duplicating `item_id`, an override key that
@@ -1302,6 +1304,16 @@ def build_batch_rows(
             grade_confidence = _optional_grade_confidence(row)
         except _RowValidationError as e:
             raise AddBatchError(f"item_id {item_id!r}: {e}") from None
+
+        flag_reason = brief_row.get("flag_reason")
+        if flag_reason and row_overrides.get("max_bid") is None and max_bid is not None:
+            raise AddBatchError(
+                f"item_id {item_id!r} is needs-manual (flag_reason="
+                f"{flag_reason!r}) with a ceiling cap of ${max_bid:g} and no "
+                "override max_bid or skip — approve a number (override.max_bid, "
+                f"{max_bid:g} to accept the cap) or skip it explicitly "
+                "(override.skip); a refused row is never bid without approval"
+            )
 
         if max_bid is None:
             raise AddBatchError(

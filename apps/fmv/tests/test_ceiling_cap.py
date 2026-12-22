@@ -307,6 +307,7 @@ def test_the_posted_body_is_flagged_with_the_cap_in_its_own_field(monkeypatch):
 
 def test_the_ordinary_refused_body_is_unchanged_by_this_change(monkeypatch):
     """Flag off: the refused row's POST body has none of the new keys."""
+    monkeypatch.setenv("FMV_CEILING_CAP", "0")
     out, _ = _compute(monkeypatch)
     bodies = []
     with patch("fmv_runner._post_json",

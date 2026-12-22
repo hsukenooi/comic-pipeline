@@ -250,7 +250,7 @@ python3 -c "import json; r=json.load(open('<results.json>')); print(sum(1 for x 
 
 **Flagging rules** (apply when presenting the table to the user):
 - `source: "ledger-advisory"` (BUI-663) → present as **advisory (ledger)**, show the band, propose **no** max bid. Check this BEFORE `flag_reason` — the row's `flag_reason` is null, so the rule below will not catch it (see the ledger-advisory note in Step 3)
-- `flag_reason` set (on the brief line) → present as **needs-manual (`<reason>`)**, no max bid; user hand-prices or skips (see the needs-manual note in Step 3)
+- `flag_reason` set (on the brief line) → present as **needs-manual (`<reason>`)**, no proposed max bid; user hand-prices or skips. A ceiling-capped row also shows its cap, bid only on explicit approval (see the needs-manual note in Step 3)
 - LOW or MEDIUM-LOW with `n ≤ 3` → call out explicitly; user may want to skip or set a conservative max
 - Auction ends within 24h → mark with **⚠️ ends <date>** in the Notes column. Always surface urgency before max-bid approval
 - CV >100% → suspect a wild outlier survived; check the comp pool in the JSON output
@@ -276,7 +276,7 @@ The CLI returns `max_bid` per row. On a raw row in the VERY HIGH, HIGH, or MEDIU
 
 Clean-number rounding: $5 step below $50, $10 step from $50–$200, $25 step above $200.
 
-A `needs-manual` row (`flag_reason` set) has no CLI-computed max bid. Present it without a proposed number; the user supplies a hand-derived max bid (via the `fmv.md` interpolation / CGC-proxy methods) or skips it. Don't fabricate a max from the absent FMV. **A refused graded (slab) row carries its evidence along with the reason (BUI-940)** — row 5 above: the exact-grade sale with its sold date, and the nearest priced rung below/above the target grade, straight off the brief line's `fmv_notes` (`exact=`/`below=`/`above=` tokens) — present it beside `manual_review=<reason>` so the user can hand-price without reopening the results file. A raw `needs-manual` row, or a graded pre-fetch punt (`label_*`/`certifier_other`) that never fetched comps, carries none of this — present those with the reason alone, same as before. **Either kind may also carry the `active_ask_low`/`active_ask_n` ceiling (BUI-954)** — present it as `asks from $X (nN)` next to the reason when non-null; it's a display-only market signal (the lowest current Buy It Now ask for this identity), never a number to derive a max bid from.
+A `needs-manual` row (`flag_reason` set) has no CLI-computed max bid, except a ceiling-capped one (BUI-1028, Step 3). Present an uncapped row without a proposed number; the user supplies a hand-derived max bid (via the `fmv.md` interpolation / CGC-proxy methods) or skips it. Present a capped row with its cap; the user approves that number, supplies another, or skips it. Don't fabricate a max from the absent FMV. **A refused graded (slab) row carries its evidence along with the reason (BUI-940)** — row 5 above: the exact-grade sale with its sold date, and the nearest priced rung below/above the target grade, straight off the brief line's `fmv_notes` (`exact=`/`below=`/`above=` tokens) — present it beside `manual_review=<reason>` so the user can hand-price without reopening the results file. A raw `needs-manual` row, or a graded pre-fetch punt (`label_*`/`certifier_other`) that never fetched comps, carries none of this — present those with the reason alone, same as before. **Either kind may also carry the `active_ask_low`/`active_ask_n` ceiling (BUI-954)** — present it as `asks from $X (nN)` next to the reason when non-null; it's a display-only market signal (the lowest current Buy It Now ask for this identity), never a number to derive a max bid from.
 
 An **advisory (ledger)** row (`source: "ledger-advisory"`, BUI-663) is the same rule with a sharper edge, because unlike a needs-manual row it *does* show a band: the band came from stored comps after the live fetch failed, and `max_bid` is `null` on purpose. Present the range in the FMV column and `—` in Max Bid, noting `LEDGER-ADVISORY — not a live price`. Its `provenance` reads the bare `ledger-advisory` token (BUI-949) — deliberately not a tier/count cell, since there is no live-priced tier behind it. **Do not compute `0.8 × fmv_high` yourself** — the withheld cap is the entire safety property of this row, and a proposed number reinstates exactly the risk it was withheld to avoid. It also has no `comic_id`, so even if the user hand-prices it, Step 5's FMV link will not attach; prefer re-running `comic-fmv` once sold-comps.com recovers.
 
@@ -350,14 +350,15 @@ gixen build-batch fmv_brief.json working_list.json --overrides overrides.json --
   certifier, since those are raw photo-assessed observations and a certified
   grade has no photo grade to compare against.
 - `--overrides overrides.json` — only needed when Step 4's gate changed
-  anything from the CLI-computed default: `{"<item_id>": {"max_bid": ...,
-  "group": ..., "skip": true}}`. Omit the flag when nothing was overridden.
+  anything from the CLI-computed default, or approved a ceiling cap:
+  `{"<item_id>": {"max_bid": ..., "group": ..., "skip": true}}`. Omit the flag when nothing was overridden.
 
 The builder never drops `comic_id` (PER-140) and never fabricates a max bid
 for a needs-manual row — it hard-fails (`AddBatchError`, nonzero exit) instead
-if a working-list item has no matching brief row, or a needs-manual row has
-neither an override nor `skip`. Fix the input and re-run rather than patching
-`rows.json` by hand.
+if a working-list item has no matching brief row, or a needs-manual row
+(capped or not) has neither an override `max_bid` nor `skip`. For a capped row
+the user approves, put the cap in `overrides.json` as its `max_bid`. Fix the
+input and re-run rather than patching `rows.json` by hand.
 
 **Gate: user approves the full batch** (the item_id + max_bid list) before any add is attempted — same approval point `snipe-add.md` gates on, just moved ahead of one CLI call instead of N.
 
