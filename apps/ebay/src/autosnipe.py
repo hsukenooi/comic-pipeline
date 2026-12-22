@@ -20,7 +20,8 @@ Flow (each step shells out to the same console script /comic:buy uses):
   9. price and spend-cap gates
 
 A lot (BUI-1559) is priced from its issues and never photo-graded. Its max bid
-is 0.85 x the summed caps of the books you do not own, less its shipping once.
+is 0.85 x the summed caps of the books you do not own. As for a single book,
+shipping is not taken off.
 It is added with no FMV link: one bid covers several comics.
  10. gixen build-batch + add-batch --verify (skipped in a dry run)
  11. ebay-watchlist --record                sniped, owned, and defect rows only
@@ -165,7 +166,6 @@ SKIP_MESSAGES = {
     "lot_count": ("The lot's book count does not match its issue numbers", BUY),
     "lot_year": ("The lot shows no year, so the series run is unclear", BUY),
     "lot_grade": ("The lot states no single grade", BUY),
-    "lot_shipping": ("The lot's shipping cost is not shown", BUY),
     "lot_owned": ("You already own half or more of this lot", NOTHING),
     "duplicate": ("A second listing of a book that ends sooner elsewhere", NOTHING),
     "owned": ("You already own it", NOTHING),
@@ -514,8 +514,6 @@ class Autosnipe:
             b.record = "skipped"
         elif not b.year:
             b.drop("lot_year", "Identify – lot shows no year")
-        elif item.get("shipping_usd") is None:
-            b.drop("lot_shipping", "Price – lot shipping cost unknown")
 
     def drop_duplicates(self):
         seen = {}
@@ -780,13 +778,7 @@ class Autosnipe:
                 b.drop(problem[0], f"{problem[1]} for #{issue}")
                 return
         total = sum(float(r["max_bid"]) for r in books.values())
-        # comic-fmv caps come from item prices, so shipping comes off once here.
-        shipping = float(b.listing["shipping_usd"])
-        bid = math.floor(round(LOT_FACTOR * total - shipping, 6))
-        if bid <= 0:
-            b.drop("no_price", "FMV – shipping is more than the lot is worth")
-            return
-        b.fmv.update(max_bid=bid, cap_total=total, shipping=shipping)
+        b.fmv.update(max_bid=math.floor(round(LOT_FACTOR * total, 6)), cap_total=total)
 
     def apply_spend_cap(self):
         """The nightly cap, and one snipe per book across lots and singles."""
@@ -985,8 +977,7 @@ def fetch_listings(item_ids):
     for iid in item_ids:
         data = ebay_fetch.fetch_item(iid, token, base_url)
         if data:
-            out[iid] = dict(ebay_fetch.parse_item(data),
-                            shipping_usd=ebay_fetch.summary_shipping_usd(data))
+            out[iid] = ebay_fetch.parse_item(data)
     return out
 
 

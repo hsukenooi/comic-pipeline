@@ -578,8 +578,8 @@ def test_identify_skips_read_plainly(tmp_path, title, words):
 LOT_TITLE = "Amazing Spider-Man #1-4 lot VF (1985)"
 
 
-def lot_listing(iid="9", title=LOT_TITLE, *, shipping=6.0, **extra):
-    return listing(iid, title, grade=extra.pop("grade", "VF"), shipping_usd=shipping, **extra)
+def lot_listing(iid="9", title=LOT_TITLE, **extra):
+    return listing(iid, title, grade=extra.pop("grade", "VF"), **extra)
 
 
 def run_lot(tmp_path, item=None, cfg=None, **fake_kw):
@@ -592,11 +592,11 @@ def run_lot(tmp_path, item=None, cfg=None, **fake_kw):
 def test_priced_lot_builds_one_snipe(tmp_path):
     s, fake, b = run_lot(tmp_path, collection={"2": {"match_status": "in_collection"}})
     assert not b.skip, b.skip
-    # 0.85 x (3 unowned x $40) = $102, less $6 shipping once.
-    assert b.fmv["max_bid"] == 96 and b.owned == ["2"]
+    # 0.85 x (3 unowned x $40) = $102.
+    assert b.fmv["max_bid"] == 102 and b.owned == ["2"]
     assert [w["item_id"] for w in fake.working_list] == ["9"]
     assert [r for r in fake.brief if r["item_id"] == "9"] == [
-        {"item_id": "9", "comic_id": None, "max_bid": 96, "flag_reason": None}]
+        {"item_id": "9", "comic_id": None, "max_bid": 102, "flag_reason": None}]
     sent = json.loads((tmp_path / "fmv_in.json").read_text())
     assert [r["item_id"] for r in sent] == ["lot:9:1", "lot:9:3", "lot:9:4"]
     assert all(r["year"] == 1985 and r["grade"] == "VF" for r in sent)
@@ -649,8 +649,6 @@ def test_lot_uncertain_collection_verdict_skips(tmp_path, key, verdict, code):
     ("Amazing Spider-Man #1-4 lot mixed grades (1985)", {}, "lot_grade"),
     ("Amazing Spider-Man #1-4 lot VF", {"cover_year": None}, "lot_year"),
     ("Amazing Spider-Man #1-4 lot VF 1963 1999", {"cover_year": None}, "lot_year"),
-    (LOT_TITLE, {"shipping": None}, "lot_shipping"),
-    (LOT_TITLE, {"shipping": 500.0}, "no_price"),
     (LOT_TITLE, {"certifier": "cgc"}, "slab"),
     (LOT_TITLE, {"condition_defects": [{"code": "rust", "phrase": "rust"}]}, "seller_defect"),
 ])
@@ -661,9 +659,9 @@ def test_lot_gates(tmp_path, title, extra, code):
 
 
 def test_lot_current_bid_and_spend_cap_apply_to_the_whole_lot(tmp_path):
-    _, _, b = run_lot(tmp_path, lot_listing(price=130.0))  # max bid is $130
+    _, _, b = run_lot(tmp_path, lot_listing(price=136.0))  # max bid is $136
     assert b.skip_code == "over_max"
-    _, _, b = run_lot(tmp_path, cfg={"AUTOSNIPE_SPEND_CAP": 129})
+    _, _, b = run_lot(tmp_path, cfg={"AUTOSNIPE_SPEND_CAP": 135})
     assert b.skip_code == "spend_cap"
 
 
