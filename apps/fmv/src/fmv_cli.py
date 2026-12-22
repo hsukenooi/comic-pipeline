@@ -154,8 +154,10 @@ def _print_version(ctx: click.Context, param: click.Parameter, value: bool) -> N
                    "sensitivity gate). --out still writes its local file. "
                    "Cannot combine with --sentinel-probe or "
                    "--slab-watch-collect.")
+# Not `exists=True` on either input: a missing file must reach `record`, which
+# removes the old overrides file before it reports the error.
 @click.option("--record-decisions", "decisions_path",
-              type=click.Path(exists=True), default=None,
+              type=click.Path(), default=None,
               help="BUI-1569: record the user's decisions on refused books "
                    "instead of pricing. Takes a JSON list of {item_id, "
                    "decision: approve|change|skip, max_bid}, saves each "
@@ -164,7 +166,7 @@ def _print_version(ctx: click.Context, param: click.Parameter, value: bool) -> N
                    "refused book in --results needs a decision, and approve "
                    "must repeat the proposed number. Needs --results and "
                    "--overrides-out. With --probe it only checks the files.")
-@click.option("--results", "results_path", type=click.Path(exists=True),
+@click.option("--results", "results_path", type=click.Path(),
               default=None,
               help="The --out file of the pricing run being decided. Only "
                    "with --record-decisions.")

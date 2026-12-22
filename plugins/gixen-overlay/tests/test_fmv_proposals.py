@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ def client(tmp_path, monkeypatch):
 def _row(**kw):
     return {"item_id": "111", "comic_id": 1, "fmv_id": 2, "grade": 6.0,
             "certifier": "none", "label": "universal",
-            "flag_reason": "one_sided", "path": "ceiling_cap",
+            "flag_reason": "one_sided", "path": "ceiling_cap", "source": "tool",
             "proposed_max_bid": 60, "final_max_bid": 60,
             "decision": "approve", "evidence": "why", **kw}
 
@@ -54,7 +55,8 @@ def _get(client, **params):
 # ─── The log ──────────────────────────────────────────────────────────────────
 
 def test_round_trip_keeps_every_field(client):
-    assert _post(client, _row()).json() == {"logged": 1, "duplicates": 0}
+    assert _post(client, _row()).json() == {
+        "logged": 1, "duplicates": 0, "saved": [], "restored": []}
     (got,) = _get(client)
     for key, value in _row().items():
         assert got[key] == value
@@ -66,14 +68,15 @@ def test_round_trip_keeps_every_field(client):
 def test_a_repeat_is_not_appended_but_a_changed_mind_is(client):
     a, b = _row(), _row(decision="change", final_max_bid=75)
     _post(client, a)
-    assert _post(client, a).json() == {"logged": 0, "duplicates": 1}
+    assert _post(client, a).json() == {"logged": 0, "duplicates": 1, "saved": [], "restored": []}
     _post(client, b)
-    assert _post(client, a).json() == {"logged": 1, "duplicates": 0}
+    assert _post(client, a).json() == {"logged": 1, "duplicates": 0, "saved": [], "restored": []}
     assert [r["final_max_bid"] for r in _get(client)] == [60, 75, 60]
 
 
 @pytest.mark.parametrize("bad", [
     {"path": "guess"},
+    {"source": "guess"},
     {"decision": "maybe"},
     {"flag_reason": "nope"},
     {"path": "skip"},                                     # a skip with a number
@@ -95,11 +98,12 @@ def _db(client):
     return conn
 
 
-def _bid(client, item_id, status, price):
+def _bid(client, item_id, status, price, prior_status=None):
     with _db(client) as conn:
         conn.execute(
-            "INSERT INTO bids (item_id, max_bid, status, winning_bid) "
-            "VALUES (?, 50, ?, ?)", (item_id, status, price))
+            "INSERT INTO bids (item_id, max_bid, status, winning_bid, "
+            "prior_status) VALUES (?, 50, ?, ?, ?)",
+            (item_id, status, price, prior_status))
 
 
 def _comp(client, product_id, price, best_offer=None):
@@ -112,18 +116,22 @@ def _comp(client, product_id, price, best_offer=None):
 def test_final_price_comes_from_bids_then_the_comps_ledger(client):
     _bid(client, "1", "LOST", 88.0)
     _comp(client, "1", 80.0)
-    _bid(client, "2", "REMOVED", 99.0)      # tombstone: never read
+    _bid(client, "2", "REMOVED", 99.0, "PENDING")   # cancelled, never resolved
     _comp(client, "3", 45.0)                # skipped, so only the ledger has it
     _comp(client, "4", 45.0, best_offer=1)  # list price, not a sale price
     _bid(client, "5", "PENDING", None)
+    # Swept after it ended: `prior_status` keeps what it resolved as.
+    _bid(client, "6", "REMOVED", 77.0, "LOST")
+    _bid(client, "7", "REMOVED", 66.0)      # swept before prior_status existed
     _post(client, _row(item_id="1"), *(
-        _row(item_id=i, decision="skip", **SKIP) for i in "2345"))
+        _row(item_id=i, decision="skip", **SKIP) for i in "234567"))
     got = {r["item_id"]: (r["final_price"], r["final_price_source"],
                           r["final_price_tried"]) for r in _get(client)}
     both = ["bids", "comps"]
     assert got == {"1": (88.0, "bids", ["bids"]), "2": (None, None, both),
                    "3": (45.0, "comps", both), "4": (None, None, both),
-                   "5": (None, None, both)}
+                   "5": (None, None, both), "6": (77.0, "bids", ["bids"]),
+                   "7": (None, None, both)}
 
 
 def test_item_filter_and_limit(client):
@@ -149,6 +157,8 @@ def fmv(client, monkeypatch):
 
     def send(method):
         def call(url, *, params=None, json=None, timeout=None):
+            # `requests` drops a None parameter; the test client sends it empty.
+            params = {k: v for k, v in (params or {}).items() if v is not None}
             got = client.request(method, url.removeprefix("http://s"),
                                  params=params, json=json)
             resp = requests.Response()
@@ -173,7 +183,8 @@ def fmv(client, monkeypatch):
 ABOVE = [(100, 7.0), (120, 7.0), (200, 8.0)]   # one_sided at 6.0: cap $60
 
 
-def _price(fmv_runner, monkeypatch, tmp_path, books, comps=None, **kw):
+def _price(fmv_runner, monkeypatch, tmp_path, books, comps=None,
+           out="results.json", force=False, **kw):
     comps = ABOVE if comps is None else comps
 
     def fetch(to_fetch, **_):
@@ -188,18 +199,19 @@ def _price(fmv_runner, monkeypatch, tmp_path, books, comps=None, **kw):
                      for n, (p, g) in enumerate(comps)]}
                 for b in to_fetch]
     monkeypatch.setattr(fmv_runner, "_fetch_comps", fetch)
-    out = tmp_path / "results.json"
+    out = tmp_path / out
     fmv_runner.run(batch_path=None, out_path=str(out), max_age_days=7,
-                   force=False, quiet=False, server_url="http://s",
+                   force=force, quiet=False, server_url="http://s",
                    books=books, **kw)
     return json.loads(out.read_text())
 
 
-def _record(record_decisions, tmp_path, decisions, probe=False):
+def _record(record_decisions, tmp_path, decisions, probe=False,
+            results="results.json"):
     (tmp_path / "d.json").write_text(json.dumps(decisions))
     overrides = tmp_path / "overrides.json"
     code = record_decisions.run_record_decisions(
-        results_path=str(tmp_path / "results.json"),
+        results_path=str(tmp_path / results),
         decisions_path=str(tmp_path / "d.json"),
         overrides_path=str(overrides), server_url="http://s", probe=probe)
     return code, json.loads(overrides.read_text()) if overrides.exists() else None
@@ -329,6 +341,252 @@ def test_a_stale_results_file_cannot_wipe_a_newer_price(
     assert "out of date" in capsys.readouterr().err
     assert _fmv_rows(client)[0]["high"] == 110
     assert _get(client) == []
+
+
+FF98 = {"item_id": "98", "title": "Fantastic Four", "issue": "1",
+        "year": 1998, "grade": 6.0}
+FF61 = {**FF98, "item_id": "61", "year": 1961}
+
+
+def _change(item_id, number):
+    return {"item_id": item_id, "decision": "change", "max_bid": number}
+
+
+def _approve(item_id, number=60):
+    return {"item_id": item_id, "decision": "approve", "max_bid": number}
+
+
+def _skip(item_id):
+    return {"item_id": item_id, "decision": "skip"}
+
+
+def _cap(client, fmv_id):
+    row = next(r for r in _fmv_rows(client) if r["id"] == fmv_id)
+    return row["provenance"], row["ceiling_cap"]
+
+
+@pytest.mark.parametrize("year", [1961, "1961"])
+def test_a_curated_cap_never_reaches_another_volume(
+        client, fmv, monkeypatch, tmp_path, year):
+    runner, rec = fmv
+    (old,) = _price(runner, monkeypatch, tmp_path, [FF98])
+    assert _record(rec, tmp_path, [_change("98", 6)])[0] == 0
+    curated = next(r for r in _fmv_rows(client) if r["id"] == old["fmv_id"])
+
+    (new,) = _price(runner, monkeypatch, tmp_path, [{**FF61, "year": year}])
+    assert new["source"] == "fresh"
+    assert new["proposal"]["curated"] is False
+    assert new["proposal"]["max_bid"] == 60
+    assert new["fmv_id"] != old["fmv_id"]
+    assert _record(rec, tmp_path, [_change("61", 9000)])[0] == 0
+    assert _cap(client, new["fmv_id"]) == ("hand", 9000)
+    assert next(r for r in _fmv_rows(client)
+                if r["id"] == old["fmv_id"]) == curated
+    # Both volumes have a row now, and each still finds its own.
+    rows = _price(runner, monkeypatch, tmp_path, [FF98, FF61])
+    assert [(r["fmv_id"] if "fmv_id" in r else r["db_row"]["fmv_id"],
+             r["proposal"]["max_bid"]) for r in rows] == [
+        (old["fmv_id"], 6), (new["fmv_id"], 9000)]
+
+
+def test_curating_one_of_two_volumes_leaves_the_other_priceable(
+        client, fmv, monkeypatch, tmp_path):
+    runner, rec = fmv
+    _price(runner, monkeypatch, tmp_path, [FF98, FF61])
+    assert _record(rec, tmp_path, [_change("98", 6), _skip("61")])[0] == 0
+    rows = _price(runner, monkeypatch, tmp_path, [FF98, FF61])
+    assert [r["source"] for r in rows] == ["skipped_hand_priced", "fresh"]
+    # With no year there is no telling them apart: still no price at all.
+    (blind,) = _price(runner, monkeypatch, tmp_path, [{**FF98, "year": None}])
+    assert blind["source"] == "skipped_lookup_error"
+
+
+def test_a_priced_curated_row_is_not_reused_for_another_volume_by_locg_id(
+        client, fmv, monkeypatch, tmp_path):
+    runner, _ = fmv
+    client.post("/api/comics", json={
+        **{k: FF98[k] for k in ("title", "issue", "year", "grade")},
+        "locg_id": 5, "fmv_low": 4, "fmv_high": 6, "fmv_comps": 6,
+        "fmv_provenance": "hand"}).raise_for_status()
+    (row,) = _price(runner, monkeypatch, tmp_path, [{**FF61, "locg_id": 5}])
+    assert row["source"] == "fresh"
+    (row,) = _price(runner, monkeypatch, tmp_path, [{**FF98, "locg_id": 5}])
+    assert row["fmv"]["fmv_high"] == 6
+
+
+@pytest.mark.parametrize("stored,book,words", [
+    (None, 1961, "saved with no year"),
+    (1998, None, "saved for the 1998 book"),
+])
+def test_a_missing_year_keeps_the_curated_row_and_says_so(
+        client, fmv, monkeypatch, tmp_path, stored, book, words):
+    """A write with either year missing can land on the row, so it is still
+    protected, and a save goes back to that same row."""
+    runner, rec = fmv
+    (first,) = _price(runner, monkeypatch, tmp_path, [{**FF98, "year": stored}])
+    assert _record(rec, tmp_path, [_change("98", 6)])[0] == 0
+    # A sibling volume with no price at this grade. Writing by title and year
+    # would move the save onto it.
+    with _db(client) as conn:
+        conn.execute("INSERT INTO comics (title, issue, year) "
+                     "VALUES ('Fantastic Four', '1', 2018)")
+    (row,) = _price(runner, monkeypatch, tmp_path, [{**FF98, "year": book}])
+    assert row["source"] == "skipped_hand_priced"
+    assert words in row["proposal"]["evidence"]
+    assert _record(rec, tmp_path, [_change("98", 7)])[0] == 0
+    assert [(r["id"], r["ceiling_cap"]) for r in _fmv_rows(client)] == [
+        (first["fmv_id"], 7)]
+
+
+@pytest.mark.parametrize("comps,cap", [
+    (None, 60),                       # the machine cap comes back
+    ([(100, 4.0), (120, 4.0)], None),  # a plain refusal comes back
+])
+def test_the_stored_row_follows_the_last_decision(
+        client, fmv, monkeypatch, tmp_path, comps, cap):
+    runner, rec = fmv
+    (row,) = _price(runner, monkeypatch, tmp_path, [BOOK], comps)
+    assert row["proposal"]["max_bid"] == cap
+    before = _fmv_rows(client)
+    for number in (6000, 500):
+        code, overrides = _record(rec, tmp_path, [_change("111", number)])
+        assert code == 0 and overrides == {"111": {"max_bid": number}}
+        assert _cap(client, row["fmv_id"]) == ("hand", number)
+    assert _record(rec, tmp_path, [_skip("111")]) == (0, {"111": {"skip": True}})
+    assert _fmv_rows(client) == before
+    assert before[0]["provenance"] == "machine"
+    # Skipping twice, then changing back, both still work.
+    assert _record(rec, tmp_path, [_skip("111")])[0] == 0
+    assert _record(rec, tmp_path, [_change("111", 70)])[0] == 0
+    assert _cap(client, row["fmv_id"]) == ("hand", 70)
+    assert [r["decision"] for r in _get(client)] == [
+        "change", "skip", "change", "change"]
+
+
+def test_a_skip_or_approve_goes_back_to_the_earlier_curated_cap(
+        client, fmv, monkeypatch, tmp_path):
+    runner, rec = fmv
+    (row,) = _price(runner, monkeypatch, tmp_path, [BOOK])
+    assert _record(rec, tmp_path, [_change("111", 80)])[0] == 0
+    before = _fmv_rows(client)
+    _price(runner, monkeypatch, tmp_path, [BOOK], out="later.json")
+    _price(runner, monkeypatch, tmp_path, [BOOK], out="twin.json")
+    for undo in (_skip("111"), _approve("111", 80)):
+        # A skip with nothing saved from this file leaves the cap alone.
+        assert _record(rec, tmp_path, [undo], results="later.json")[0] == 0
+        assert _fmv_rows(client) == before
+        assert _record(rec, tmp_path, [_change("111", 900)],
+                       results="later.json")[0] == 0
+        assert _cap(client, row["fmv_id"]) == ("hand", 900)
+        # Another run that saw the same stored row does not own this save.
+        assert _record(rec, tmp_path, [_skip("111")],
+                       results="twin.json")[0] == 0
+        assert _cap(client, row["fmv_id"]) == ("hand", 900)
+        assert _record(rec, tmp_path, [undo], results="later.json")[0] == 0
+        assert _fmv_rows(client) == before
+
+
+@pytest.mark.parametrize("decision", [
+    _change("111", 60), _change("111", 6000), _approve("111")])
+def test_an_older_results_file_cannot_replace_a_newer_curated_cap(
+        client, fmv, monkeypatch, tmp_path, capsys, decision):
+    runner, rec = fmv
+    _price(runner, monkeypatch, tmp_path, [BOOK], out="old.json")
+    _price(runner, monkeypatch, tmp_path, [BOOK])
+    assert _record(rec, tmp_path, [_change("111", 45)])[0] == 0
+    before = _fmv_rows(client)
+    logged = len(_get(client))
+    code, overrides = _record(rec, tmp_path, [decision], results="old.json")
+    assert code == 1 and overrides is None
+    assert "changed since" in capsys.readouterr().err
+    assert _fmv_rows(client) == before and len(_get(client)) == logged
+
+
+def test_one_refused_save_saves_and_logs_nothing(
+        client, fmv, monkeypatch, tmp_path):
+    runner, rec = fmv
+    other = {**BOOK, "item_id": "222", "issue": "64"}
+    rows = _price(runner, monkeypatch, tmp_path, [BOOK, other], out="old.json")
+    _price(runner, monkeypatch, tmp_path, [other])
+    assert _record(rec, tmp_path, [_change("222", 45)])[0] == 0
+    logged = len(_get(client))
+    code, overrides = _record(
+        rec, tmp_path, [_change("111", 70), _change("222", 90)],
+        results="old.json")
+    assert code == 1 and overrides is None
+    assert _cap(client, rows[0]["fmv_id"]) == ("machine", 60)
+    assert _cap(client, rows[1]["fmv_id"]) == ("hand", 45)
+    assert len(_get(client)) == logged
+
+
+def test_two_auctions_of_one_book_store_the_lowest_approved_number(
+        client, fmv, monkeypatch, tmp_path, capsys):
+    runner, rec = fmv
+    twin = {**BOOK, "item_id": "222"}
+    rows = _price(runner, monkeypatch, tmp_path, [BOOK, twin])
+    fmv_id = rows[0]["fmv_id"]
+    assert rows[1]["fmv_id"] == fmv_id
+    before = _fmv_rows(client)
+    for pair in ((85, 60), (60, 85)):
+        code, overrides = _record(rec, tmp_path, [
+            _change("111", pair[0]), _change("222", pair[1])])
+        assert code == 0
+        assert overrides == {"111": {"max_bid": pair[0]},
+                             "222": {"max_bid": pair[1]}}
+        assert _cap(client, fmv_id) == ("hand", 60)
+        out = capsys.readouterr().out
+        assert "lowest" in out and "$60" in out and "$85" in out
+    for pair in ([_change("111", 85), _skip("222")],
+                 [_skip("111"), _change("222", 85)]):
+        assert _record(rec, tmp_path, pair)[0] == 0
+        assert _cap(client, fmv_id) == ("hand", 85)
+    assert _record(rec, tmp_path, [_skip("111"), _skip("222")])[0] == 0
+    assert _fmv_rows(client) == before
+
+
+def test_an_old_cap_is_marked_and_force_prices_it_again(
+        client, fmv, monkeypatch, tmp_path):
+    runner, rec = fmv
+    (first,) = _price(runner, monkeypatch, tmp_path, [BOOK])
+    assert _record(rec, tmp_path, [_change("111", 500)])[0] == 0
+    (row,) = _price(runner, monkeypatch, tmp_path, [BOOK])
+    assert row["proposal"]["old_cap"] is False
+    assert "saved today" in row["proposal"]["evidence"]
+    for days, old in ((30, False), (31, True)):
+        when = datetime.now(timezone.utc) - timedelta(days=days, minutes=1)
+        with _db(client) as conn:
+            conn.execute("UPDATE fmv SET updated_at=?", (when.isoformat(),))
+        (row,) = _price(runner, monkeypatch, tmp_path, [BOOK])
+        assert row["proposal"]["old_cap"] is old
+        assert f"saved {days} days ago" in row["proposal"]["evidence"]
+        assert ("--force" in row["proposal"]["evidence"]) is old
+        assert row["proposal"]["max_bid"] == 500    # kept until he says so
+
+    (forced,) = _price(runner, monkeypatch, tmp_path, [BOOK],
+                       [(200, 7.0), (200, 7.0), (300, 8.0)], force=True)
+    assert forced["source"] == "fresh"
+    assert (forced["proposal"]["max_bid"], forced["proposal"]["curated"],
+            forced["proposal"]["old_cap"]) == (120, False, False)
+    assert _cap(client, first["fmv_id"]) == ("machine", 120)
+    # The next normal run prices it like any other book.
+    (again,) = _price(runner, monkeypatch, tmp_path, [BOOK])
+    assert again["proposal"]["max_bid"] == 60
+    # Also when the fresh fetch finds no sales at all.
+    assert _record(rec, tmp_path, [_change("111", 500)])[0] == 0
+    (forced,) = _price(runner, monkeypatch, tmp_path, [BOOK], [], force=True)
+    assert forced["proposal"]["path"] == "skip"
+    assert _cap(client, first["fmv_id"]) == ("machine", None)
+
+
+def test_the_log_says_whether_a_number_was_curated(
+        client, fmv, monkeypatch, tmp_path):
+    runner, rec = fmv
+    _price(runner, monkeypatch, tmp_path, [BOOK])
+    assert _record(rec, tmp_path, [_approve("111")])[0] == 0
+    _price(runner, monkeypatch, tmp_path, [{**BOOK, "item_id": "222"}])
+    assert _record(rec, tmp_path, [_approve("222")])[0] == 0
+    assert {r["item_id"]: r["source"] for r in _get(client)} == {
+        "111": "tool", "222": "curated"}
 
 
 def test_probe_writes_nothing(client, fmv, monkeypatch, tmp_path):

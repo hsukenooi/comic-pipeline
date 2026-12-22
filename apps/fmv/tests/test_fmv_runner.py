@@ -1352,18 +1352,36 @@ class TestSplitByDbCacheVariantNarrowsTheKey:
         assert list(skipped_hand) == [0]
         assert skipped_hand[0]["fmv_id"] == 733
 
-    def test_duplicate_year_siblings_still_fail_closed(self):
-        """`year` is NOT part of `upsert_comic`'s key, so it must not narrow
-        the guard's. The live table's 10 residual duplicate-year groups stay
-        undecidable, which is the correct bucket for them — narrowing by year
-        would hide a hand-priced row the write can still hit."""
+    @pytest.mark.parametrize("year", [None, "unknown"])
+    def test_duplicate_year_siblings_fail_closed_without_a_year(self, year):
+        """BUI-1569: a write with no usable year can reconcile onto either
+        sibling, so nothing may narrow the key."""
         twin = dict(self.BASE, id=999, fmv_id=998, year=1976,
                     fmv_notes="window=±0.5 | cv=20%")
         (cached, needs, skipped_hand, force_notes, lookup_err) = self._split(
-            [self._book()], [self.BASE, twin])
+            [{**self._book(), "year": year}], [self.BASE, twin])
         assert needs == [] and skipped_hand == {}
         assert list(lookup_err) == [0]
         assert "undecidable" in lookup_err[0]
+
+    def test_a_yearless_sibling_still_fails_closed(self):
+        """A yeared write absorbs or promotes a yearless row, so a yearless
+        curated row is at risk whatever the book's year is."""
+        twin = dict(self.BASE, id=999, fmv_id=998, year=None)
+        machine = dict(self.BASE, fmv_notes="window=±0.5 | cv=20%")
+        (cached, needs, skipped_hand, force_notes, lookup_err) = self._split(
+            [self._book()], [machine, twin])
+        assert needs == [] and list(lookup_err) == [0]
+
+    def test_known_years_tell_duplicate_year_siblings_apart(self):
+        """BUI-1569: a write that carries a year never lands on a row of
+        another known year (`upsert_comic`)."""
+        twin = dict(self.BASE, id=999, fmv_id=998, year=1976,
+                    fmv_notes="window=±0.5 | cv=20%")
+        (cached, needs, skipped_hand, force_notes, lookup_err) = self._split(
+            [self._book(), {**self._book(), "year": 1976}], [self.BASE, twin])
+        assert skipped_hand == {0: self.BASE}
+        assert [b["_idx"] for b in needs] == [1] and lookup_err == {}
 
     def test_force_still_echoes_the_hand_notes_it_will_overwrite(self):
         """BUI-533's overwrite-AND-echo contract must survive the narrower

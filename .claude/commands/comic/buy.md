@@ -214,7 +214,7 @@ comic-fmv --batch <working_list.json> --out <results.json> --brief
 
 **Certified (slab) rows (BUI-930)** carry the same `item_id`/`title`/`issue`/`year`/`grade` plus `certifier`, `label`, `page_quality`, `cert_number`, and `listing_type` — pass Step 1's values straight through. **Drop `grade_confidence` for these rows**; `comic-fmv` ignores it (a certified grade is not a photo judgement), so sending one is a no-op, not a haircut. A certified row never touches the raw market: no raw pool, no CGC-proxy rescue, no cross check, no ungraded anchor, no first-party comps, and none of §7a's discount factors — it prices from that certifier's own slab sales at that label only.
 
-**Output:** Human FMV table to stdout, followed by one compact JSON line per row (`--brief`, BUI-362; `fmv_low`/`fmv_high`/`fmv_notes` added BUI-505; `source` added BUI-549; `certifier`/`label`/`pricing_basis` added BUI-930; `provenance` added BUI-949; `active_ask_low`/`active_ask_n` added BUI-954; `proposal` added BUI-1569): `{item_id, comic_id, fmv_id, max_bid, fmv_low, fmv_high, fmv_notes, flag_reason, confidence, source, certifier, label, pricing_basis, provenance, active_ask_low, active_ask_n, proposal}`. `proposal` is `{path, max_bid, evidence, curated}` on a refused row and `null` on every other row (see Refused rows below). `active_ask_low`/`active_ask_n` are the lowest current Buy It Now ask on a refused row, when one was found. It is an ask, not a sold price: never propose it. The row's `proposal.evidence` already quotes it. `certifier`/`label`/`pricing_basis` are `null` on a raw row (unchanged shape for every existing consumer) and carry the price identity (`certifier`, `label`) plus how the band was produced (`pricing_basis`: `direct`|`lone_sale`|`interpolated`|`ladder`|`proxy`) on a priced row — thread `certifier`/`label`/`cert_number` into `gixen build-batch` at Step 5 the same way `comic_id`/`fmv_id` already are. `provenance` (BUI-949) is never `null` — a short "what the price rests on" string built straight from the structured fields (never parsed out of `fmv_notes`): `exact n2`/`ladder 4 rungs` (+ `pq widened`/`ledger-drop N`) on a priced certified row, `direct n7`/`interpolated n5`/`proxy n3` (+ `haircut grade`/`haircut fmv`/`haircut both` below the standard 0.80 factor) on a priced raw row, `refused <reason>` or the bare `<reason>` on a refused row, `n/a` or a skip token otherwise — carry it into Step 4's table and present it at both decision points: the BIN stop, and the max-bid approval gate. (Any skip-count summary lines print to stderr, not stdout — BUI-549 — so stdout under `--brief` is pure JSON Lines.) The full structured JSON still lands at `--out`, but **do not read the `--out` file into context** — it's dominated by `queries_used`/`trimmed_pool` (~6k tokens for 7 rows). The brief lines carry everything Steps 4–5 need; keep `--out` on disk for deep dives only (e.g. inspecting the comp pool when CV >100%).
+**Output:** Human FMV table to stdout, followed by one compact JSON line per row (`--brief`, BUI-362; `fmv_low`/`fmv_high`/`fmv_notes` added BUI-505; `source` added BUI-549; `certifier`/`label`/`pricing_basis` added BUI-930; `provenance` added BUI-949; `active_ask_low`/`active_ask_n` added BUI-954; `proposal` added BUI-1569): `{item_id, comic_id, fmv_id, max_bid, fmv_low, fmv_high, fmv_notes, flag_reason, confidence, source, certifier, label, pricing_basis, provenance, active_ask_low, active_ask_n, proposal}`. `proposal` is `{path, max_bid, evidence, curated, old_cap}` on a refused row and `null` on every other row (see Refused rows below). `active_ask_low`/`active_ask_n` are the lowest current Buy It Now ask on a refused row, when one was found. It is an ask, not a sold price: never propose it. The row's `proposal.evidence` already quotes it. `certifier`/`label`/`pricing_basis` are `null` on a raw row (unchanged shape for every existing consumer) and carry the price identity (`certifier`, `label`) plus how the band was produced (`pricing_basis`: `direct`|`lone_sale`|`interpolated`|`ladder`|`proxy`) on a priced row — thread `certifier`/`label`/`cert_number` into `gixen build-batch` at Step 5 the same way `comic_id`/`fmv_id` already are. `provenance` (BUI-949) is never `null` — a short "what the price rests on" string built straight from the structured fields (never parsed out of `fmv_notes`): `exact n2`/`ladder 4 rungs` (+ `pq widened`/`ledger-drop N`) on a priced certified row, `direct n7`/`interpolated n5`/`proxy n3` (+ `haircut grade`/`haircut fmv`/`haircut both` below the standard 0.80 factor) on a priced raw row, `refused <reason>` or the bare `<reason>` on a refused row, `n/a` or a skip token otherwise — carry it into Step 4's table and present it at both decision points: the BIN stop, and the max-bid approval gate. (Any skip-count summary lines print to stderr, not stdout — BUI-549 — so stdout under `--brief` is pure JSON Lines.) The full structured JSON still lands at `--out`, but **do not read the `--out` file into context** — it's dominated by `queries_used`/`trimmed_pool` (~6k tokens for 7 rows). The brief lines carry everything Steps 4–5 need; keep `--out` on disk for deep dives only (e.g. inspecting the comp pool when CV >100%).
 
 Each brief line includes the internal `comic_id` (and `fmv_id`) returned by `POST /api/comics`. These IDs are how `bids.comic_id` / `bids.fmv_id` get populated downstream — capture them now so Step 5 can thread them into `gixen add-batch` (via `gixen build-batch`, BUI-435). A row with `comic_id: null` means the DB upsert was skipped (no FMV computed, e.g. `n=0`) — that row will not be linkable; flag it before the user approves a max bid. Full rationale for why this capture matters (PER-140): `docs/solutions/workflow-issues/buy-orchestrator-dispatch-pattern-and-comic-id-chain.md`.
 
@@ -223,7 +223,10 @@ Each brief line includes the internal `comic_id` (and `fmv_id`) returned by `POS
 - **Ceiling Cap** (`path: "ceiling_cap"`) – `proposal.max_bid` is a bid cap built from the sales above the target grade (0.60 x the median of the lowest grade at or above it, rounded down), not a fair value. A cap this low usually loses the auction. Never raise it, apply a bid rung to it, or show it as an FMV.
 - **Skip** (`path: "skip"`) – there is no number to propose, and `proposal.evidence` says why. Never derive one from the evidence, a Buy It Now ask, or the comp pool.
 
-"Curated" means a price the user set or approved outside the pricing math. `proposal.curated: true` means the cap was saved on an earlier run (`source: "skipped_hand_priced"`): the CLI reuses it and does not recompute it. It still needs approval for this auction.
+"Curated" means a price the user set or approved outside the pricing math. `proposal.curated: true` means the cap was saved on an earlier run (`source: "skipped_hand_priced"`): the CLI reuses it and does not recompute it. It still needs approval for this auction. `proposal.old_cap: true` means it was saved more than 30 days ago. A normal run never replaces a curated cap, however old. To price such a book again:
+
+1. Run `comic-fmv --force` on a batch file that holds only that book. `--force` replaces every curated cap in its batch, so never use it on the full list.
+2. Re-run the full Step 3 command without `--force`, and use its new results and brief files from here on.
 
 A row with a `comic_id` but no `flag_reason`, no `max_bid`, and no `fmv_high` is not a refusal: this run found no usable sales, and the comics server kept the price from an earlier run. Say so, and take the user's own number or a skip in the same decisions file.
 
@@ -237,7 +240,7 @@ A row with a `comic_id` but no `flag_reason`, no `max_bid`, and no `fmv_high` is
 
 Flags worth knowing:
 - `--max-age-days N` (default 7) — reuses FMVs already in the comics server's DB if `fmv_updated_at` is recent; rarely engages inside `/comic:buy` since this flow never resolves a `locg_id` (BUI-153 — see the doc link above for why).
-- `--force` — bypasses both the sold-comps response cache and the DB cache; use only when you suspect a stale comp pool
+- `--force` — bypasses both the sold-comps response cache and the DB cache; use only when you suspect a stale comp pool, or to price an old curated cap again (above)
 
 **Provider request budget (BUI-570).** The sold-comps.com API is a shared, finite budget, and this step is where a run spends it. Before a batch above ~50 books:
 
@@ -284,10 +287,13 @@ Clean-number rounding: $5 step below $50, $10 step from $50–$200, $25 step abo
 ```
 | # | Comic | Grade | Refused Because | Path | Proposed Max Bid | Evidence |
 |---|---|---|---|---|---|---|
-| 4 | Fantastic Four #63 | 6.0 | one_sided | Ceiling Cap | $60 | 0.60 x $110, the median of 2 sales at 7, … |
-| 5 | Batman #227 | CGC 4.5 | ladder_non_monotone | Skip | — | the slab sales around this grade are out of order; exact=$700@2026-09-17; … |
-| 6 | Hulk #181 | 5.0 | too_wide | Ceiling Cap (curated) | $400 | curated cap of $400 saved 2026-12-22 |
+| 4 | Fantastic Four #63 (1967) | 6.0 | one_sided | Ceiling Cap | $60 | 0.60 x $110, the median of 2 sales at 7, … |
+| 5 | Batman #227 (1970) | CGC 4.5 | ladder_non_monotone | Skip | — | the slab sales around this grade are out of order; exact=$700@2026-09-17; … |
+| 6 | Hulk #181 (1974) | 5.0 | too_wide | Ceiling Cap (curated) | $400 | curated cap of $400 saved 3 days ago (2026-12-19) |
+| 7 | X-Men #94 (1975) | 5.0 | one_sided | Ceiling Cap (curated, **old**) | $300 | curated cap of $300 saved 45 days ago (2026-11-07); OLD, over 30 days: … |
 ```
+
+Put the year in every book name, because two volumes can share a title and issue number. If the evidence says to check the volume, ask the user to confirm it. When `proposal.old_cap` is true, write **old** in the Path cell and tell the user they can price the book again with `--force` (Step 3 has the steps) or approve the cap as is.
 
 The user approves the whole table or changes rows. Approving the table approves each cap shown and each Skip shown. A changed row takes the user's number or becomes a skip. Any refused book may take a typed number, including a slab or a `variant_dropped` book.
 
@@ -321,11 +327,15 @@ already at or above the proposed max (the user should raise or skip — see
 Step 5's pre-flight), and pair Bids with the Ends column for urgency context
 (e.g. `12 bids, ends 18h` = contested; `0 bids` = the seller can still end
 the auction early). **An `end_date_iso` already in the past means the
-auction is over — drop that row now, before Step 5.** (`gixen build-batch` /
-`add-batch` also hard-reject a row like that, BUI-567, but catching it here
-saves the user a wasted approval on a dead listing.)
+auction is over: decide that row as a `skip`.** Tell the user, and don't ask
+for a price on it.
 
-**Gate: the user approves or changes both tables.** Then record the answers. Write `decisions.json` with one object for every refused book, plus one for each priced or advisory row the user changed, skipped, or regrouped:
+**Skip rows, never delete them.** From Step 3 on, every row stays in the
+working list, priced or refused. A row you won't bid on, for any reason, gets a
+`skip` in `decisions.json`. `gixen build-batch` leaves out a skipped row, but
+fails on an override whose row is gone from the working list.
+
+**Gate: the user approves or changes both tables.** Then record the answers. Write `decisions.json` with one object for every refused book, plus one for each priced or advisory row that is changed, skipped, or regrouped:
 
 ```json
 [{"item_id": "111", "decision": "approve", "max_bid": 60},
@@ -334,13 +344,17 @@ saves the user a wasted approval on a dead listing.)
  {"item_id": "444", "decision": "skip"}]
 ```
 
-`approve` repeats the number the table showed (omit `max_bid` for a proposed Skip). Write an entry only for an answer the user gave: a table the user has not approved has no approvals in it. A refused book you drop for another reason, such as an ended auction, is a `skip`, and its row stays in the working list.
+`approve` repeats the number the table showed (omit `max_bid` for a proposed Skip). Write an `approve` or `change` only for an answer the user gave: a table the user has not approved has no approvals in it.
 
 ```bash
 comic-fmv --record-decisions decisions.json --results <results.json> --overrides-out overrides.json
 ```
 
-This one command saves each approved or typed price for a refused book as a curated price, logs every proposal for later scoring, and writes the `overrides.json` that Step 5 reads. Never save a price with a hand-written API call, and never write `overrides.json` yourself. It fails without writing `overrides.json` if a refused book has no decision, an approved number differs from the proposal, or the comics server cannot save or log. Fix the cause and re-run it: repeating is safe. Skip the command only when no book was refused and the user changed nothing.
+This one command saves each approved or typed price for a refused book as a curated price, logs every proposal for later scoring, and writes the `overrides.json` that Step 5 reads. Never save a price with a hand-written API call, and never write `overrides.json` yourself. It fails without writing `overrides.json` if a refused book has no decision, an approved number differs from the proposal, or the comics server cannot save or log. Fix the cause and re-run it: repeating is safe. If it says a stored price changed, re-run Step 3 and ask again.
+
+If the user changes their mind, edit `decisions.json` and re-run the command on the same results file. The saved price follows the last answer, and a skip puts back what was stored before. A skip never removes a curated price saved on an earlier run. When two auctions of one book are approved at different numbers, each bids its own number, and the lowest is saved. Tell the user when the output says so.
+
+Skip the command only when there is nothing to record: no refused book, and no priced or advisory row changed, skipped, or regrouped.
 
 ---
 
@@ -350,7 +364,7 @@ This step calls `gixen add-batch` inline (BUI-360) — the BUI-168 mid-batch fai
 
 If `gixen` isn't found, install the monorepo CLIs first: `./scripts/install.sh`.
 
-**1. Bid sanity check:** same rule as `snipe-add.md`'s pre-flight — compare each approved auction's current bid (the Current Price column Step 4 used — freshly re-fetched if Step 4's data-age check found the run stale, BUI-567; otherwise the original Step 1 value) against its proposed max bid. If current bid ≥ max bid, surface it and ask whether to raise the max or skip before proceeding. Any number that changes here goes into `decisions.json` as a `change` or `skip`, and you re-run Step 4's `--record-decisions` command. Also re-check each row's `end_date_iso` against now and drop any row whose auction has already ended — `gixen build-batch`/`add-batch` hard-reject a row like that too (BUI-567), so a stale one that slips past this check still fails there instead of landing, but catching it here avoids spending a batch round-trip on a dead row.
+**1. Bid sanity check:** same rule as `snipe-add.md`'s pre-flight — compare each approved auction's current bid (the Current Price column Step 4 used — freshly re-fetched if Step 4's data-age check found the run stale, BUI-567; otherwise the original Step 1 value) against its proposed max bid. If current bid ≥ max bid, surface it and ask whether to raise the max or skip before proceeding. Any number that changes here goes into `decisions.json` as a `change` or `skip`, and you re-run Step 4's `--record-decisions` command. Also re-check each row's `end_date_iso` against now, and record any auction that has ended as a `skip` the same way. `gixen add-batch` rejects an ended row that slips past this check (BUI-567).
 
 **2. Build the rows JSON with `gixen build-batch`** (BUI-435) — a tested,
 deterministic transform, not a hand-merge:

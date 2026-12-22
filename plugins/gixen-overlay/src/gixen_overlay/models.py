@@ -21,6 +21,7 @@ from gixen_overlay.db import (
     FMV_PRICING_BASES,
     FMV_PROPOSAL_DECISIONS,
     FMV_PROPOSAL_PATHS,
+    FMV_PROPOSAL_SOURCES,
     FMV_PROVENANCES,
 )
 
@@ -1149,6 +1150,7 @@ class FmvProposalItem(BaseModel):
     label: str = FMV_LABEL_UNIVERSAL
     flag_reason: str
     path: str
+    source: str
     proposed_max_bid: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     final_max_bid: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     decision: str
@@ -1169,6 +1171,7 @@ class FmvProposalItem(BaseModel):
         for name, value, allowed in (
             ("flag_reason", self.flag_reason, FMV_FLAG_REASONS),
             ("path", self.path, FMV_PROPOSAL_PATHS),
+            ("source", self.source, FMV_PROPOSAL_SOURCES),
             ("decision", self.decision, FMV_PROPOSAL_DECISIONS),
         ):
             if value not in allowed:
@@ -1185,10 +1188,45 @@ class FmvProposalItem(BaseModel):
         return self
 
 
+class FmvSeenState(BaseModel):
+    """The price state a results file was made from, as the API served it."""
+
+    provenance: str | None
+    ceiling_cap: float | None
+    updated_at: str = Field(min_length=1)
+
+
+class FmvCurationItem(BaseModel):
+    """The cap one refused row should hold now. A null `cap` is a skip: it
+    undoes a cap saved earlier under the same `run_id`, and nothing else."""
+
+    fmv_id: int
+    cap: float | None = Field(gt=0, allow_inf_nan=False)
+    note: str | None = None
+    seen: FmvSeenState | None = None
+
+    @model_validator(mode="after")
+    def _shape(self) -> "FmvCurationItem":
+        if self.cap is not None and (not self.note or self.seen is None):
+            raise ValueError("a cap needs a note and the seen state")
+        return self
+
+
 class FmvProposalsRequest(BaseModel):
-    """POST /api/comics/fmv-proposals."""
+    """POST /api/comics/fmv-proposals. `run_id` names the results file that
+    `saves` came from."""
 
     proposals: list[FmvProposalItem] = Field(min_length=1, max_length=500)
+    run_id: str | None = Field(default=None, min_length=1)
+    saves: list[FmvCurationItem] = Field(default_factory=list, max_length=500)
+
+    @model_validator(mode="after")
+    def _saves(self) -> "FmvProposalsRequest":
+        if self.saves and self.run_id is None:
+            raise ValueError("saves need a run_id")
+        if len({s.fmv_id for s in self.saves}) != len(self.saves):
+            raise ValueError("one save per fmv_id")
+        return self
 
 
 class SlabWatchRequest(BaseModel):

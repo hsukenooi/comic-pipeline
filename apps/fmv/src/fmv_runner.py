@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -647,7 +648,11 @@ def run(*, batch_path: str | None, out_path: str | None,
     final = _stitch(books, cached, fresh_fmvs, skipped_hand,
                     skipped_lookup_error, skipped_rejected,
                     schema_mismatch, listing_title)
+    # BUI-1569: names this run's results file, so `--record-decisions` can tell
+    # a cap it saved from this file from one saved from another.
+    run_id = uuid.uuid4().hex
     for row in final:
+        row["run_id"] = run_id
         _apply_wish_tier_floor(row)
         row["proposal"] = _build_proposal(row)
 
@@ -1189,14 +1194,16 @@ def _split_by_db_cache(books: list[dict], *, server_url: str,
       handed the BASE cover's hand-priced band verbatim as its own answer.
       That is a wrong number, not a missing one, and narrowing the key ends it.
 
-    What is deliberately NOT added to the key is `year`. It is available
-    client-side and this endpoint has always filtered on it, but it is not part
-    of `upsert_comic`'s identity — a yearless write is reconciled ONTO a yeared
-    row. Narrowing by year would make the guard's key strictly narrower than
-    the write's and hide a hand-priced row the write can still hit: the BUI-775
-    failure mode exactly, re-introduced from the other end. The residual
-    duplicate-year pairs (10 groups live, none hand-priced) therefore stay in
-    the fail-closed bucket, which is the correct place for them.
+    BUI-1569 — `year` narrows the key only where it narrows the WRITE. In
+    `upsert_comic`, a write that carries a year lands on the row of that same
+    year, on a yearless row, or on a fresh insert. It never lands on a row of
+    a different known year. So a candidate whose year is known and differs from
+    the book's known year is another volume: `_hand_price_candidates` drops it,
+    and its curated price is neither offered for this book nor at risk from it.
+    When either year is missing the write CAN reconcile onto the row, so it
+    stays a candidate and the rules above apply unchanged. Do not narrow on a
+    missing year: that is the BUI-775 failure mode, re-introduced from the
+    other end.
 
     Fail-closed applies under `--force` too. `--force` is licensed to overwrite
     a hand-priced row, but BUI-533's contract is "overwrite AND echo the old
@@ -1274,7 +1281,10 @@ def _split_by_db_cache(books: list[dict], *, server_url: str,
             row = _db_lookup(server_url, locg_id=locg_id, grade=grade,
                              locg_variant_id=book.get("locg_variant_id"),
                              max_age_days=max_age_days, **identity)
-            if row:
+            # BUI-1569: one `locg_id` stamped on two volumes must not hand
+            # this book the other volume's curated price.
+            if row and not (_years_conflict(book, row)
+                            and _row_is_hand_priced(row)):
                 cached[i] = row
                 continue
 
@@ -1309,9 +1319,9 @@ def _split_by_db_cache(books: list[dict], *, server_url: str,
                 # would land on. Skip without reusing an arbitrary candidate's
                 # price — a guess here is a wrong number, not a missing one.
                 # BUI-777 narrowed the key by `variant`, so reaching this now
-                # means the rows are indistinguishable on the write's FULL
-                # identity — duplicate-year siblings, or a server too old to
-                # report `variant` at all.
+                # means a missing year (BUI-1569: known, differing years are
+                # already narrowed out), or a server too old to report
+                # `variant` at all.
                 skipped_lookup_error[i] = (
                     f"{len(candidates)} stored rows share this book's full "
                     f"write identity (title, issue, variant) and "
@@ -1323,6 +1333,13 @@ def _split_by_db_cache(books: list[dict], *, server_url: str,
         needs.append({"_idx": i, **book})
     return (cached, needs, skipped_hand, force_overwrite_notes,
             skipped_lookup_error)
+
+
+def _years_conflict(book: dict, row: dict) -> bool:
+    """True when both years are known and differ, so `row` is another volume
+    that a write for `book` cannot land on (BUI-1569)."""
+    ours, theirs = _coerce_year(book.get("year")), _coerce_year(row.get("year"))
+    return ours is not None and theirs is not None and ours != theirs
 
 
 def _hand_price_candidates(server_url: str, book: dict, *,
@@ -1347,7 +1364,8 @@ def _hand_price_candidates(server_url: str, book: dict, *,
         row = _db_lookup(server_url, locg_id=book["locg_id"], grade=grade,
                          locg_variant_id=book.get("locg_variant_id"),
                          max_age_days=None, strict=True, **price_identity)
-        if row is not None and _row_is_hand_priced(row):
+        if (row is not None and _row_is_hand_priced(row)
+                and not _years_conflict(book, row)):
             return [row]
 
     identity = _write_identity(book)
@@ -1363,9 +1381,10 @@ def _hand_price_candidates(server_url: str, book: dict, *,
     # (a missing price where one was computable) and — the expensive
     # direction — a hand-priced cgc row would not protect itself from a raw
     # recompute, because the two are now genuinely different rows.
-    return _db_lookup_by_identity(server_url, title=title, issue=issue,
+    rows = _db_lookup_by_identity(server_url, title=title, issue=issue,
                                   grade=grade, variant=variant,
                                   **price_identity)
+    return [r for r in rows if not _years_conflict(book, r)]
 
 
 def _ceiling_cap_enabled() -> bool:
@@ -5684,10 +5703,46 @@ _NO_CAP_WORDS = {
 }
 
 
+# A curated cap older than this is marked old in its proposal. It is still
+# offered and never overwritten: only `--force` prices the book again.
+OLD_CAP_DAYS = 30
+
+
+def _curated_evidence(r: dict) -> tuple[str, bool]:
+    """`(words, old)` for a curated row: what was saved, how long ago, and
+    whether its year could not be checked against this auction's."""
+    fmv, db_row = r["fmv"], r.get("db_row") or {}
+    if fmv.get("pricing_basis") == _CEILING_BASIS:
+        words = f"curated cap of {_money_cell(fmv.get('ceiling_cap'))}"
+    else:
+        words = "curated row with no cap,"
+    try:
+        saved = datetime.fromisoformat(str(db_row.get("fmv_updated_at")))
+        if saved.tzinfo is None:
+            saved = saved.replace(tzinfo=timezone.utc)
+        days = max((datetime.now(timezone.utc) - saved).days, 0)
+        old = days > OLD_CAP_DAYS
+        ago = {0: "today", 1: "1 day ago"}.get(days, f"{days} days ago")
+        words += f" saved {ago} ({saved.date()})"
+    except ValueError:
+        old = True
+        words += " saved on an unknown date"
+    if old:
+        words += (f"; OLD, over {OLD_CAP_DAYS} days: re-price it with --force, "
+                  "or approve it as is")
+    stored = _coerce_year(db_row.get("year"))
+    if stored is None:
+        words += "; saved with no year, so check it is the same volume"
+    elif _coerce_year((r.get("input") or {}).get("year")) is None:
+        words += (f"; saved for the {stored} book, and this auction has no "
+                  "year, so check it is the same volume")
+    return words, old
+
+
 def _build_proposal(r: dict) -> dict | None:
     """BUI-1569: what to do with a REFUSED book, for the /comic:buy table.
 
-    Returns `{path, max_bid, evidence, curated}`, or None when the row is not
+    Returns `{path, max_bid, evidence, curated, old_cap}`, or None when the row is not
     a refusal: a priced row, a `ledger-advisory` band (never given a number),
     or a system failure (`skipped_lookup_error` and friends, `fmv: None`).
 
@@ -5705,14 +5760,11 @@ def _build_proposal(r: dict) -> dict | None:
     capped = fmv.get("pricing_basis") == _CEILING_BASIS
     cap = fmv.get("max_bid") if capped else None
 
-    if curated and capped:
-        saved = str((r.get("db_row") or {}).get("fmv_updated_at") or "")[:10]
-        why = f"curated cap of {_money_cell(fmv.get('ceiling_cap'))} saved"
-        why += f" {saved}" if saved else " earlier"
-        if cap is None:
+    old_cap = False
+    if curated:
+        why, old_cap = _curated_evidence(r)
+        if capped and cap is None:
             why += "; Buy It Now listing, nothing to snipe"
-    elif curated:
-        why = "curated row with no cap saved"
     elif capped:
         sales = "sale" if c["rung_n"] == 1 else "sales"
         why = (f"{c['factor']:.2f} x {_money_cell(c['ceiling'])}, the median "
@@ -5743,6 +5795,7 @@ def _build_proposal(r: dict) -> dict | None:
         "max_bid": cap,
         "evidence": "; ".join(evidence),
         "curated": curated,
+        "old_cap": old_cap,
     }
 
 
@@ -5806,7 +5859,7 @@ def _brief_row(r: dict) -> dict:
         Display only, like `fmv_ungraded_anchor`: never a pool input, never
         a cap.
       - proposal (BUI-1569) → `_build_proposal(r)`, attached by `run()`:
-        `{path, max_bid, evidence, curated}` on a refused row, else null.
+        `{path, max_bid, evidence, curated, old_cap}` on a refused row, else null.
     """
     fmv = r.get("fmv") or {}
     db_row = r.get("db_row") or {}

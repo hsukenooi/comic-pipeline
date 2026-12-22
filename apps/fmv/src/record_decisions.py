@@ -4,14 +4,19 @@
 and a decisions file, then, in this order:
 
   1. checks every decision, before any write;
-  2. checks the comics server can store the log (deploy the server first);
-  3. saves each approved or changed cap on the refused `fmv` row;
-  4. logs every proposal, skips included, for later scoring;
-  5. writes the overrides file `gixen build-batch --overrides` reads.
+  2. in one server transaction, saves each approved or changed cap on the
+     refused `fmv` row and logs every proposal, skips included (deploy the
+     server first);
+  3. writes the overrides file `gixen build-batch --overrides` reads.
 
 The overrides file is what lets a refused book be bid, so it comes last and
 any stale copy is removed first: a failed step leaves nothing to bid from.
 Every step is safe to repeat, so the fix for a failure is to re-run.
+
+Recording the same results file again replaces what it saved before: a new
+number overwrites the old one, and a skip puts back what the row held. A row
+that changed for any other reason refuses the save. The server decides which
+case it is (`_apply_curated_cap` in the overlay's `db.py`).
 
 Decisions file: a JSON list, one object per decided book.
 
@@ -82,13 +87,13 @@ def _number(value: Any, item_id: str) -> float | int:
 
 def _label(row: dict) -> str:
     inp = row.get("input") or {}
-    return f"{inp.get('title', '?')} #{inp.get('issue', '?')}"
+    return (f"{inp.get('title', '?')} #{inp.get('issue', '?')} "
+            f"({inp.get('year') or 'no year'})")
 
 
 def _decide(item_id: str, row: dict, decision: dict) -> dict:
-    """Check one decision against its row. Returns `{decision, final, save}`:
-    `final` is the approved number (None when skipped), `save` whether it must
-    be written to the comics server."""
+    """Check one decision against its row. Returns `{decision, final}`:
+    `final` is the approved number, None when skipped."""
     unknown = set(decision) - _DECISION_KEYS
     if unknown:
         raise DecisionError(f"item_id {item_id}: unknown key(s) {sorted(unknown)}")
@@ -103,7 +108,7 @@ def _decide(item_id: str, row: dict, decision: dict) -> dict:
     if kind == "skip":
         if number is not None:
             raise DecisionError(f"item_id {item_id}: a skip takes no max_bid")
-        return {"decision": "skip", "final": None, "save": False}
+        return {"decision": "skip", "final": None}
 
     fmv = row.get("fmv") or {}
     refused = bool(fmv.get("flag_reason"))
@@ -143,16 +148,12 @@ def _decide(item_id: str, row: dict, decision: dict) -> dict:
         if refused and final == offered:
             kind = "approve"
 
-    save = False
-    if refused and final is not None:
-        # An unchanged curated cap is already stored, with its own note.
-        save = not (kind == "approve" and proposal.get("curated"))
-        if not _row_ids(row)[1]:
-            raise DecisionError(
-                f"item_id {item_id} ({_label(row)}): comic-fmv stored no row "
-                "for this book (a --probe results file?), so its price cannot "
-                "be saved; re-run comic-fmv without --probe, or skip it")
-    return {"decision": kind, "final": final, "save": save}
+    if refused and final is not None and not _row_ids(row)[1]:
+        raise DecisionError(
+            f"item_id {item_id} ({_label(row)}): comic-fmv stored no row "
+            "for this book (a --probe results file?), so its price cannot "
+            "be saved; re-run comic-fmv without --probe, or skip it")
+    return {"decision": kind, "final": final}
 
 
 def _row_ids(row: dict) -> tuple[int | None, int | None]:
@@ -164,19 +165,9 @@ def _row_ids(row: dict) -> tuple[int | None, int | None]:
     return db_row.get("id"), db_row.get("fmv_id")
 
 
-def _identity(row: dict) -> dict:
-    """The book to write as. A curated row was found by the guard, possibly
-    through `locg_id`, so the stored title, issue, year, and variant are the
-    write's key, not the batch's spelling of them."""
-    book = dict(row.get("input") or {})
-    if row.get("source") == fmv_runner.SOURCE_HAND_PRICED:
-        db_row = row.get("db_row") or {}
-        for key in ("title", "issue", "year", "variant"):
-            book[key] = db_row.get(key)
-    return book
-
-
-def _note(row: dict, verdict: dict) -> str:
+def _note(row: dict, verdict: dict, auctions: int) -> str:
+    """The new first part of `fmv.notes`; the server keeps the old notes after
+    it."""
     offered = row["proposal"]["max_bid"]
     final = _money(verdict["final"])
     if verdict["decision"] == "approve":
@@ -185,91 +176,89 @@ def _note(row: dict, verdict: dict) -> str:
         lead = f"bid cap {final} set by the user; the tool proposed Skip"
     else:
         lead = f"bid cap changed by the user from {_money(offered)} to {final}"
-    old = ((row.get("db_row") or {}).get("fmv_notes")
-           if row.get("source") == fmv_runner.SOURCE_HAND_PRICED
-           else fmv_runner._build_notes(row["fmv"]))
-    return f"curated (BUI-1569): {lead}" + (f" | {old}" if old else "")
+    if auctions > 1:
+        lead += f" (lowest of the {auctions} approved for this book)"
+    return f"curated (BUI-1569): {lead}"
 
 
-def _save_body(row: dict, verdict: dict) -> dict:
-    """The `POST /api/comics` body. The book stays REFUSED: low/high are null
-    and the number goes in `fmv_ceiling_cap`, so no report reads a deliberately
-    low cap as a fair value."""
-    book, fmv = _identity(row), row["fmv"]
-    anchor = fmv.get("ungraded_anchor") or {}
-    db_row = row.get("db_row") or {}
-    body = {
-        "title": book["title"],
-        "issue": str(book["issue"]),
-        "year": book.get("year"),
-        "grade": book["grade"],
-        "fmv_low": None,
-        "fmv_high": None,
-        "fmv_comps": fmv.get("n"),
-        "fmv_confidence": fmv_runner._confidence_to_db_label(
-            fmv.get("confidence") or "LOW"),
-        "fmv_notes": _note(row, verdict),
-        "fmv_flag_reason": fmv["flag_reason"],
-        "fmv_ungraded_anchor": anchor.get(
-            "median", db_row.get("fmv_ungraded_anchor")),
-        "fmv_ungraded_anchor_n": anchor.get(
-            "n", db_row.get("fmv_ungraded_anchor_n")),
-        "fmv_provenance": fmv_runner._PROVENANCE_HAND,
-        "pricing_basis": fmv_runner._CEILING_BASIS,
-        "fmv_ceiling_cap": verdict["final"],
-        **fmv_runner._price_identity_kwargs(book),
-    }
-    for key in ("locg_id", "locg_variant_id", "variant"):
-        if book.get(key):
-            body[key] = book[key]
-    return body
+def _saves(refused: dict[str, dict], verdicts: dict[str, dict]
+           ) -> tuple[list[dict], list[str]]:
+    """One save per stored row, plus a line for each book approved at more than
+    one number.
+
+    Two auctions of one book share a row, which holds one cap: the LOWEST
+    approved number, so it can never raise a later bid. A skip beside an
+    approval does not count. When every auction is skipped the cap is null,
+    which undoes a number saved from this same results file.
+    """
+    by_row: dict[int, list[str]] = {}
+    for item_id, row in refused.items():
+        fmv_id = _row_ids(row)[1]
+        if fmv_id is not None:
+            by_row.setdefault(fmv_id, []).append(item_id)
+    saves, lines = [], []
+    for fmv_id, items in by_row.items():
+        approved = sorted((i for i in items if verdicts[i]["final"] is not None),
+                          key=lambda i: verdicts[i]["final"])
+        if not approved:
+            saves.append({"fmv_id": fmv_id, "cap": None})
+            continue
+        # The run may write the row once per auction; the last write is what
+        # it left stored.
+        newest = max((refused[i].get("db_row") or {} for i in items),
+                     key=lambda d: d.get("fmv_updated_at") or "")
+        lowest = approved[0]
+        if not newest.get("fmv_updated_at"):
+            raise DecisionError(
+                f"item_id {lowest} ({_label(refused[lowest])}): the results "
+                "file does not say when its stored row was written. Deploy the "
+                "comics server (./scripts/deploy.sh), then re-run comic-fmv")
+        saves.append({
+            "fmv_id": fmv_id, "cap": verdicts[lowest]["final"],
+            "note": _note(refused[lowest], verdicts[lowest], len(approved)),
+            "seen": {k: newest.get(f"fmv_{k}")
+                     for k in ("provenance", "ceiling_cap", "updated_at")}})
+        numbers = [_money(verdicts[i]["final"]) for i in approved]
+        if len(set(numbers)) > 1:
+            lines.append(
+                f"{_label(refused[lowest])}: approved at {', '.join(numbers)} "
+                f"for {len(approved)} auctions. Each auction bids its own "
+                f"number; the lowest, {numbers[0]}, is the saved cap.")
+    return saves, lines
 
 
-def _check_target(server_url: str, item_id: str, row: dict) -> None:
-    """Refuse a save that would not land on the refused row `comic-fmv` wrote,
-    or that would wipe a price stored since the results file was made."""
-    book = _identity(row)
-    identity = fmv_runner._write_identity(book)
-    if identity is None:
-        raise DecisionError(f"item_id {item_id}: no title/issue to save under")
-    title, issue, variant = identity
-    try:
-        stored = fmv_runner._db_lookup_by_identity(
-            server_url, title=title, issue=issue, grade=book["grade"],
-            variant=variant, **fmv_runner._price_identity_kwargs(book))
-    except fmv_runner._DbLookupFailed as e:
-        raise DecisionError(f"item_id {item_id}: {e}") from e
-    fmv_id = _row_ids(row)[1]
-    match = [r for r in stored if r.get("fmv_id") == fmv_id]
-    if not match:
-        raise DecisionError(
-            f"item_id {item_id} ({_label(row)}): the stored row fmv_id "
-            f"{fmv_id} no longer matches this book; re-run comic-fmv")
-    if match[0].get("fmv_low") is not None or match[0].get("fmv_high") is not None:
-        raise DecisionError(
-            f"item_id {item_id} ({_label(row)}): the comics server now holds a "
-            "price for this book, so the results file is out of date; re-run "
-            "comic-fmv")
-
-
-def _check_server(server_url: str) -> None:
+def _post(server_url: str, body: dict) -> dict:
+    """Save and log in one call. The server does both or neither."""
     url = f"{server_url}{PROPOSALS_PATH}"
+    deploy = ("the comics server predates BUI-1569: deploy it first "
+              "(./scripts/deploy.sh)")
     try:
-        resp = requests.get(url, params={"limit": 1}, timeout=15)
+        resp = requests.post(url, json=body, timeout=30)
+        if resp.status_code in (404, 405):
+            raise DecisionError(deploy)
+        if resp.status_code in (409, 422):
+            raise DecisionError(f"nothing was saved or logged: {_detail(resp)}")
         resp.raise_for_status()
-        body = resp.json()
+        answer = resp.json()
     except (requests.RequestException, ValueError) as e:
-        raise DecisionError(
-            f"the comics server cannot log proposals ({e}). If it is running, "
-            "it predates BUI-1569: deploy it first (./scripts/deploy.sh)") from e
-    if not isinstance(body, dict) or not isinstance(body.get("proposals"), list):
-        raise DecisionError(
-            f"unexpected answer from {url}: the comics server predates "
-            "BUI-1569; deploy it first (./scripts/deploy.sh)")
+        raise DecisionError(f"the comics server did not confirm the save: {e}"
+                            ) from e
+    if (not isinstance(answer, dict) or "saved" not in answer
+            or answer.get("logged", 0) + answer.get("duplicates", 0)
+            != len(body["proposals"])):
+        raise DecisionError(f"unexpected answer from {url}: {deploy}")
+    return answer
+
+
+def _detail(resp: requests.Response) -> Any:
+    try:
+        return resp.json()["detail"]
+    except (ValueError, KeyError, TypeError):
+        return resp.text
 
 
 def _log_row(item_id: str, row: dict, verdict: dict) -> dict:
-    book, proposal = _identity(row), row["proposal"]
+    book, proposal = row.get("input") or {}, row["proposal"]
     comic_id, fmv_id = _row_ids(row)
     return {
         "item_id": item_id, "comic_id": comic_id, "fmv_id": fmv_id,
@@ -278,6 +267,7 @@ def _log_row(item_id: str, row: dict, verdict: dict) -> dict:
         "label": fmv_runner._book_label(book),
         "flag_reason": row["fmv"]["flag_reason"],
         "path": proposal["path"],
+        "source": "curated" if proposal.get("curated") else "tool",
         "proposed_max_bid": proposal["max_bid"],
         "final_max_bid": verdict["final"],
         "decision": verdict["decision"],
@@ -298,13 +288,16 @@ def _override(verdict: dict, decision: dict, refused: bool) -> dict:
 
 def record(*, results_path: str, decisions_path: str, overrides_path: str,
            server_url: str | None, probe: bool = False) -> dict[str, dict]:
-    """Run the five steps above. Returns the overrides. Raises DecisionError,
+    """Run the three steps above. Returns the overrides. Raises DecisionError,
     with no overrides file on disk, when any step fails."""
     if Path(overrides_path).resolve() in (Path(results_path).resolve(),
                                           Path(decisions_path).resolve()):
         raise DecisionError("--overrides-out must not be an input file")
     if not probe:
-        Path(overrides_path).unlink(missing_ok=True)
+        try:
+            Path(overrides_path).unlink(missing_ok=True)
+        except OSError as e:
+            raise DecisionError(f"cannot replace {overrides_path}: {e}") from e
     results = _read_list(results_path, "results")
     decisions = _index(_read_list(decisions_path, "decisions"), "decisions",
                        lambda d: d.get("item_id"))
@@ -338,36 +331,31 @@ def record(*, results_path: str, decisions_path: str, overrides_path: str,
                                 "for this refused book; re-run comic-fmv")
     overrides = {i: o for i, d in decisions.items()
                  if (o := _override(verdicts[i], d, i in refused))}
+    # Rows from two runs cannot share one file: a save is recognized, and
+    # undone, by the run it came from.
+    run_ids = {r.get("run_id") for r in refused.values()}
+    if refused and (len(run_ids) != 1 or None in run_ids):
+        raise DecisionError("the results file is not from one comic-fmv run; "
+                            "re-run comic-fmv and use its --out file as is")
+    saves, lines = _saves(refused, verdicts)
     if probe:
         return overrides
 
-    saves = [i for i in refused if verdicts[i]["save"]]
+    answer: dict = {"saved": [], "restored": []}
     if refused:
-        _check_server(server_url)
-    for i in saves:
-        _check_target(server_url, i, rows[i])
-    for i in saves:
-        stored = fmv_runner._post_json(
-            f"{server_url}/api/comics", _save_body(rows[i], verdicts[i]),
-            what=f"curated price for {_label(rows[i])}", hard_fail=False)
-        if stored is None:
-            raise DecisionError(f"item_id {i}: the curated price was not saved")
-        if fmv_runner._extract_ids(stored) != _row_ids(rows[i]):
-            raise DecisionError(
-                f"item_id {i}: the curated price landed on (comic_id, fmv_id) "
-                f"{fmv_runner._extract_ids(stored)}, not "
-                f"{_row_ids(rows[i])}; check that row by hand")
-    if refused:
-        log = [_log_row(i, r, verdicts[i]) for i, r in refused.items()]
-        answer = fmv_runner._post_json(
-            f"{server_url}{PROPOSALS_PATH}", {"proposals": log},
-            what="proposal log", hard_fail=False)
-        if (answer is None or answer.get("logged", 0)
-                + answer.get("duplicates", 0) != len(log)):
-            raise DecisionError("the proposals were not logged")
-    Path(overrides_path).write_text(json.dumps(overrides, indent=2))
-    click.echo(f"recorded {len(refused)} refused book(s): {len(saves)} curated "
-               f"price(s) saved, {len(refused)} proposal(s) logged; "
+        answer = _post(server_url, {
+            "run_id": run_ids.pop(), "saves": saves,
+            "proposals": [_log_row(i, r, verdicts[i])
+                          for i, r in refused.items()]})
+    try:
+        Path(overrides_path).write_text(json.dumps(overrides, indent=2))
+    except OSError as e:
+        raise DecisionError(f"cannot write {overrides_path}: {e}") from e
+    for line in lines:
+        click.echo(line)
+    click.echo(f"recorded {len(refused)} refused book(s): "
+               f"{len(answer['saved'])} curated price(s) saved, "
+               f"{len(answer['restored'])} put back to what was stored before; "
                f"overrides in {overrides_path}")
     return overrides
 
@@ -376,9 +364,6 @@ def run_record_decisions(*, results_path: str, decisions_path: str,
                          overrides_path: str, server_url: str | None,
                          probe: bool = False) -> int:
     """CLI entry. Returns the exit code."""
-    # `_post_json` honours this flag too, so a probe cannot write even by
-    # mistake.
-    fmv_runner._PROBE_MODE = bool(probe)
     try:
         overrides = record(
             results_path=results_path, decisions_path=decisions_path,
