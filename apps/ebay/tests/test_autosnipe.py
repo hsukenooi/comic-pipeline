@@ -54,7 +54,9 @@ class Fake:
             items = json.loads(Path(argv[3]).read_text())["items"]
             res = [{"series": i["series"], "issue": i["issue"],
                     "match_status": "not_in_cache", "verdict": "❌ Not in collection",
-                    "flags": [], **self.collection.get(i["issue"], {})} for i in items]
+                    "flags": [], **self.collection.get(i["issue"], {}),
+                    **({} if "year" in i else self.collection.get((i["issue"], "undated"), {}))}
+                   for i in items]
             return 0, json.dumps({"results": res}), ""
         if argv[0] == "grade-photos":
             wd = Path(argv[argv.index("--workdir") + 1])
@@ -80,6 +82,7 @@ class Fake:
         if argv[:2] == ["gixen", "build-batch"]:
             Path(argv[argv.index("--out") + 1]).write_text("[]")
             self.working_list = json.loads(Path(argv[3]).read_text())
+            self.brief = autosnipe.json_lines(Path(argv[2]).read_text())
             return 0, "", ""
         if argv[:2] == ["gixen", "add-batch"]:
             rows = [{"item_id": w["item_id"], "status": self.add_status} for w in self.working_list]
@@ -568,3 +571,110 @@ def test_identify_skips_read_plainly(tmp_path, title, words):
     s = make(Fake(watch("1"), {"1": listing("1", title)}), tmp_path)
     s.execute()
     assert words in format_message(s)
+
+
+# ---------- lots (BUI-1559) ----------
+
+LOT_TITLE = "Amazing Spider-Man #1-4 lot VF (1985)"
+
+
+def lot_listing(iid="9", title=LOT_TITLE, *, shipping=6.0, **extra):
+    return listing(iid, title, grade=extra.pop("grade", "VF"), shipping_usd=shipping, **extra)
+
+
+def run_lot(tmp_path, item=None, cfg=None, **fake_kw):
+    fake = Fake(watch("9"), {"9": item or lot_listing()}, **fake_kw)
+    s = make(fake, tmp_path, **(cfg or {}))
+    s.execute()
+    return s, fake, by_id(s)["9"]
+
+
+def test_priced_lot_builds_one_snipe(tmp_path):
+    s, fake, b = run_lot(tmp_path, collection={"2": {"match_status": "in_collection"}})
+    assert not b.skip, b.skip
+    # 0.85 x (3 unowned x $40) = $102, less $6 shipping once.
+    assert b.fmv["max_bid"] == 96 and b.owned == ["2"]
+    assert [w["item_id"] for w in fake.working_list] == ["9"]
+    assert [r for r in fake.brief if r["item_id"] == "9"] == [
+        {"item_id": "9", "comic_id": None, "max_bid": 96, "flag_reason": None}]
+    sent = json.loads((tmp_path / "fmv_in.json").read_text())
+    assert [r["item_id"] for r in sent] == ["lot:9:1", "lot:9:3", "lot:9:4"]
+    assert all(r["year"] == 1985 and r["grade"] == "VF" for r in sent)
+    msg = format_message(s)
+    assert "Lot of 4: Amazing Spider-Man #1, #2, #3, #4 (1985)" in msg and "you own #2" in msg
+    assert not any(c[0] == "grade-seats" for c in fake.calls)
+
+
+@pytest.mark.parametrize("row", [
+    {"flag_reason": "too_wide"}, {"source": "ledger-advisory"}, {"source": "skipped_lookup_error"},
+    {"max_bid": None}, {"comic_id": None},
+])
+def test_lot_with_one_unpriced_book_is_skipped(tmp_path, row):
+    _, fake, b = run_lot(tmp_path, fmv={"lot:9:3": row})
+    assert b.skip_code in ("needs_manual", "no_price") and "#3" in b.skip
+    assert not any(c[:2] == ["gixen", "add-batch"] for c in fake.calls)
+
+
+@pytest.mark.parametrize("owned,code", [(["1"], None), (["1", "2"], "lot_owned")])
+def test_lot_owned_half_boundary(tmp_path, owned, code):
+    _, _, b = run_lot(tmp_path, collection={n: {"match_status": "in_collection"} for n in owned})
+    assert b.skip_code == code
+
+
+@pytest.mark.parametrize("key,verdict,code", [
+    ("2", {"match_status": "ambiguous_cross_volume"}, "maybe_owned"),
+    ("2", {"flags": ["Pattern A"]}, "maybe_owned"),
+    ("2", {"match_status": "in_collection", "flags": ["printing"]}, "maybe_owned"),
+    ("2", {"verdict": "Not in cache (cache 20 days stale)"}, "collection_stale"),
+    (("2", "undated"), {"match_status": "in_collection"}, "maybe_owned"),
+])
+def test_lot_uncertain_collection_verdict_skips(tmp_path, key, verdict, code):
+    _, _, b = run_lot(tmp_path, collection={key: verdict})
+    assert b.skip_code == code
+
+
+@pytest.mark.parametrize("title,extra,code", [
+    ("Amazing Spider-Man #1-13 lot VF (1985)", {}, "lot_size"),
+    ("Lot of 5 Amazing Spider-Man #1-4 VF (1985)", {}, "lot_count"),
+    ("Amazing Spider-Man #1-4 VF (1985) 6 comics", {}, "lot_count"),
+    ("Amazing Spider-Man #1, 2, 2 lot VF (1985)", {}, "lot"),
+    ("Amazing Spider-Man 1-4 lot VF (1985)", {}, "lot"),
+    ("Amazing Spider-Man #1-4 + Venom #1 lot VF (1985)", {}, "lot"),
+    ("Amazing Spider-Man & Venom #1-4 lot VF (1985)", {}, "lot"),
+    ("Amazing Spider-Man #1-4 lot you pick VF (1985)", {}, "lot"),
+    ("Amazing Spider-Man comic lot VF (1985)", {}, "lot"),
+    ("Amazing Spider-Man #1-4 lot VF (1985)", {"grade": None}, "lot_grade"),
+    ("Amazing Spider-Man #1-4 lot VG to FN (1985)", {"grade": "FN"}, "lot_grade"),
+    ("Amazing Spider-Man #1-4 lot VG-FN (1985)", {"grade": "FN"}, "lot_grade"),
+    ("Amazing Spider-Man #1-4 lot mixed grades (1985)", {}, "lot_grade"),
+    ("Amazing Spider-Man #1-4 lot VF", {"cover_year": None}, "lot_year"),
+    ("Amazing Spider-Man #1-4 lot VF 1963 1999", {"cover_year": None}, "lot_year"),
+    (LOT_TITLE, {"shipping": None}, "lot_shipping"),
+    (LOT_TITLE, {"shipping": 500.0}, "no_price"),
+    (LOT_TITLE, {"certifier": "cgc"}, "slab"),
+    (LOT_TITLE, {"condition_defects": [{"code": "rust", "phrase": "rust"}]}, "seller_defect"),
+])
+def test_lot_gates(tmp_path, title, extra, code):
+    _, fake, b = run_lot(tmp_path, lot_listing(title=title, **extra))
+    assert b.skip_code == code, b.skip
+    assert not any(c[:2] == ["gixen", "add-batch"] for c in fake.calls)
+
+
+def test_lot_current_bid_and_spend_cap_apply_to_the_whole_lot(tmp_path):
+    _, _, b = run_lot(tmp_path, lot_listing(price=130.0))  # max bid is $130
+    assert b.skip_code == "over_max"
+    _, _, b = run_lot(tmp_path, cfg={"AUTOSNIPE_SPEND_CAP": 129})
+    assert b.skip_code == "spend_cap"
+
+
+@pytest.mark.parametrize("lot_hours,single_hours,dropped", [(24, 48, "1"), (48, 24, "9")])
+def test_mixed_batch_keeps_one_snipe_per_book(tmp_path, lot_hours, single_hours, dropped):
+    w = watch("9", hours=lot_hours) + watch("1", hours=single_hours) + watch("2")
+    fake = Fake(w, {"9": lot_listing(hours=lot_hours),
+                    "1": listing("1", "The Amazing Spider-Man #3 (1985)", hours=single_hours),
+                    "2": listing("2", "X-Men #141 (1981)")})
+    s = make(fake, tmp_path)
+    s.execute()
+    assert by_id(s)[dropped].skip_code == "duplicate"
+    assert sorted(x["item_id"] for x in fake.working_list) == sorted({"1", "2", "9"} - {dropped})
+    assert sum(c[0] == "comic-fmv" for c in fake.calls) == 1

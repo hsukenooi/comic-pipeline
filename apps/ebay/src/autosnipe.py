@@ -18,6 +18,10 @@ Flow (each step shells out to the same console script /comic:buy uses):
                                             grade or a price above $100
   8. comic-fmv --batch --brief              skip needs-manual, ledger, lookup errors
   9. price and spend-cap gates
+
+A lot (BUI-1559) is priced from its issues and never photo-graded. Its max bid
+is 0.85 x the summed caps of the books you do not own, less its shipping once.
+It is added with no FMV link: one bid covers several comics.
  10. gixen build-batch + add-batch --verify (skipped in a dry run)
  11. ebay-watchlist --record                sniped, owned, and defect rows only
 
@@ -50,6 +54,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import os
 import re
 import statistics
@@ -60,7 +65,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from condition_defects import DEFECT_LABELS, GRADE_FLOOR, GRADE_FLOOR_CODE, below_grade_floor
+from condition_defects import (DEFECT_LABELS, GRADE_FLOOR, GRADE_FLOOR_CODE, below_grade_floor,
+                               grade_value)
 
 CONFIG_DEFAULT = Path.home() / ".config" / "comic-autosnipe" / "env"
 DEFAULTS = {
@@ -87,6 +93,28 @@ NO_VERDICT = "grading did not return a result"
 TOO_FEW_SEATS = "too few grader seats returned a grade"
 GRADE_SKIP_CODES = {SPLIT: "graders_split", NO_VERDICT: "grading_failed",
                     TOO_FEW_SEATS: "grading_failed"}
+
+# Lots (BUI-1559). Anything these cannot read for certain skips the lot.
+LOT_FACTOR = 0.85  # lots sell below the sum of their parts
+LOT_MAX_BOOKS = 12
+# The one "#"-anchored issue range or list in a lot title.
+_NUM = r"\d{1,3}(?!\.?\d)"
+LOT_SPAN = re.compile(rf"#\s*{_NUM}(?:\s*(?:-|,|/|&|through)\s*#?\s*{_NUM})*", re.I)
+LOT_COUNT = re.compile(r"\b(?:lot|set)(?:\s+of)?\s+(\d{1,3})\b"
+                       r"|\b(\d{1,3})[\s-]*(?:comic\s+)?(?:lot|comics?|books?|issues?)\b", re.I)
+LOT_PARTIAL = re.compile(r"\b(?:pick|choose|choice|each|missing|except|incomplete|minus|skips?)\b", re.I)
+# Words left in the series text mean the series was not read cleanly, or there
+# is more than one series.
+LOT_SERIES_NOISE = re.compile(
+    r"[&+/,#\d]|\b(?:and|plus|lot|run|set|complete|full|collection|books|issues|vintage|"
+    r"bronze|silver|copper|key|huge)\b|\bcomics\b(?!\s+presents)", re.I)
+_GRADE_WORD = (r"(?:near\s+mint|very\s+fine|very\s+good|mint|fine|good|fair|poor|"
+               r"nm|vfn|vf|fn|vg|gd|fr|pr|\d\.\d)")
+LOT_GRADE_RANGE = re.compile(
+    rf"(?<![a-z\d.]){_GRADE_WORD}[+-]?\s*(?:to|thru|through|or|-|–|—|~|/)\s*{_GRADE_WORD}(?![a-z\d])"
+    r"|\b(?:mixed|varied|various|varying|average|avg|up\s+to)\b", re.I)
+# Dropped from a series name only to spot two snipes on one book.
+OVERLAP_WORDS = re.compile(r"\b(?:the|uncanny|incredible|mighty|invincible)\b|[^a-z0-9]")
 
 # Telegram wording (BUI-1558). Each skip code maps to (reason, next step). Neither
 # may carry seller text or a code name. A function gets the skip params and the
@@ -133,6 +161,12 @@ SKIP_MESSAGES = {
     "grading_failed": ("Photo grading failed", BUY),
     "no_photos": ("The listing photos did not load", BUY),
     "grade_cap": ("Still waiting for a photo grade", "price it with /comic:buy if it ends soon"),
+    "lot_size": (f"A lot of more than {LOT_MAX_BOOKS} books", BUY),
+    "lot_count": ("The lot's book count does not match its issue numbers", BUY),
+    "lot_year": ("The lot shows no year, so the series run is unclear", BUY),
+    "lot_grade": ("The lot states no single grade", BUY),
+    "lot_shipping": ("The lot's shipping cost is not shown", BUY),
+    "lot_owned": ("You already own half or more of this lot", NOTHING),
     "duplicate": ("A second listing of a book that ends sooner elsewhere", NOTHING),
     "owned": ("You already own it", NOTHING),
     "maybe_owned": ("You may already own it", "check your collection"),
@@ -155,6 +189,59 @@ def plain_skip(book):
         except (KeyError, TypeError, ValueError):
             reason, step = UNKNOWN_SKIP
     return reason, step
+
+
+def issue_list(issues):
+    return ", ".join(f"#{n}" for n in issues)
+
+
+def fmv_problem(r):
+    """(code, text) when one comic-fmv row gives no usable cap, else None."""
+    if not r:
+        return "no_price", "FMV – no result row"
+    if r.get("source") == "ledger-advisory":
+        return "no_price", "FMV – live comps fetch failed (ledger advisory only)"
+    if str(r.get("source") or "").startswith("skipped_"):
+        return "no_price", f"FMV – lookup failed ({r['source']})"
+    if r.get("flag_reason"):
+        return "needs_manual", f"FMV – needs manual pricing ({r['flag_reason']})"
+    if not r.get("max_bid") or not r.get("comic_id"):
+        return "no_price", "FMV – no max bid computed"
+    return None
+
+
+def lot_issues(title, ident):
+    """(issues, None) for a lot whose issue list is certain, else (None, (code, text, params)).
+
+    The list is identify's. It counts only when the title states it as one
+    "#" range or list and every stated count agrees.
+    """
+    from comic_identity import lot_count_mismatch
+    listed = [str(n) for n in ident.constituent_issues]
+    stated = STATED_LOT.search(title)
+    count = int(stated.group(1)) if stated else len(listed)
+    unread = (None, ("lot", "Identify – lot listing, issue list uncertain",
+                     {"count": count if count > 1 else None}))
+    spans = LOT_SPAN.findall(title)
+    if len(spans) != 1 or title.count("#") != len(re.findall("#", spans[0])) or LOT_PARTIAL.search(title):
+        return unread
+    numbers = [int(n) for n in re.findall(r"\d+", spans[0])]
+    seps = re.findall(r"-|,|/|&|through", spans[0], re.I)
+    if len(numbers) == 2 and seps[0].lower() in ("-", "through"):
+        numbers = list(range(numbers[0], numbers[1] + 1))
+    elif len(set(seps)) != 1 or seps[0].lower() == "through":
+        return unread  # a range mixed into a list
+    if len(numbers) < 2 or len(numbers) != len(set(numbers)):
+        return unread
+    if len(numbers) > LOT_MAX_BOOKS or count > LOT_MAX_BOOKS:
+        return None, ("lot_size", f"Identify – lot listing of over {LOT_MAX_BOOKS} books", {})
+    rest = title.replace(spans[0], " ")
+    counts = [int(a or b) for a, b in LOT_COUNT.findall(rest)]
+    if lot_count_mismatch(title) or any(c != len(numbers) for c in counts):
+        return None, ("lot_count", "Identify – lot count does not match its issues", {})
+    if [int(n) for n in listed] != numbers:
+        return unread
+    return [str(n) for n in numbers], None
 
 
 def reject_code(reason):
@@ -193,12 +280,17 @@ class Book:
     skip_params: dict = field(default_factory=dict)
     record: str | None = None     # watchlist outcome to record (live runs only)
     status: str | None = None     # add-batch row status
+    lot: list = field(default_factory=list)    # a lot's issue numbers
+    owned: list = field(default_factory=list)  # the lot issues already owned
 
     def drop(self, code, text, **params):
         self.skip_code, self.skip, self.skip_params = code, text, params
 
     @property
     def name(self):
+        if self.lot:
+            year = f" ({self.year})" if self.year else ""
+            return f"Lot of {len(self.lot)}: {self.series} {issue_list(self.lot)}{year}"
         if self.series and self.issue:
             return f"{self.series} #{self.issue}" + (f" ({self.year})" if self.year else "")
         return self.title
@@ -350,10 +442,8 @@ class Autosnipe:
                        if not (item.get("certifier") and SLAB_REASON.search(r))]
             not_comic = any(reject_code(r) == "not_comic" for r in reasons)
             if ident.is_lot:
-                stated = STATED_LOT.search(b.title)
-                count = (int(stated.group(1)) if stated
-                         else len(getattr(ident, "constituent_issues", None) or []))
-                b.drop("lot", "Identify – lot listing", count=count if count > 1 else None)
+                self.identify_lot(b, item, ident, reasons, not_comic)
+                continue
             elif not ident.series or not ident.issue or (ident.confidence or 0) < 0.8:
                 b.drop("not_comic" if not_comic else "unclear_book",
                        "Identify – series or issue uncertain")
@@ -369,22 +459,70 @@ class Autosnipe:
             b.year = item.get("cover_year")
             b.grade = item.get("grade") or item.get("grade_from_description")
             b.seller_grade = b.grade
-            defects = item.get("condition_defects") or []
-            if defects:
-                d = defects[0]
-                if d.get("code") == GRADE_FLOOR_CODE:
-                    # BUI-1496: the seller grade is at or below the floor.
-                    b.drop("low_grade",
-                           f"Grade – seller grade \"{d.get('phrase', '')}\" is {GRADE_FLOOR:g} or lower")
-                else:
-                    b.drop("seller_defect",
-                           f"Grade – seller notes {d.get('code', 'a defect')}: \"{d.get('phrase', '')}\"",
-                           defects=[d.get("code")])
-                b.record = "skipped"
+            self.drop_defects(b, item)
+
+    def drop_defects(self, b, item):
+        defects = item.get("condition_defects") or []
+        if not defects:
+            return
+        d = defects[0]
+        if d.get("code") == GRADE_FLOOR_CODE:
+            # BUI-1496: the seller grade is at or below the floor.
+            b.drop("low_grade",
+                   f"Grade – seller grade \"{d.get('phrase', '')}\" is {GRADE_FLOOR:g} or lower")
+        else:
+            b.drop("seller_defect",
+                   f"Grade – seller notes {d.get('code', 'a defect')}: \"{d.get('phrase', '')}\"",
+                   defects=[d.get("code")])
+        b.record = "skipped"
+
+    def identify_lot(self, b, item, ident, reasons, not_comic):
+        """Set the lot's books and grade, or drop it (BUI-1559)."""
+        issues, problem = lot_issues(b.title, ident)
+        other = [r for r in reasons if not r.lower().startswith("lot ")]
+        if not_comic:
+            b.drop("not_comic", "Identify – lot listing, not comics")
+            b.record = "non_comic"
+        elif ident.edition != "single-issue":
+            b.drop("edition", f"Identify – lot of {ident.edition} books", edition=ident.edition)
+        elif item.get("certifier"):
+            b.drop("slab", "Identify – lot of slabs")
+        elif other:
+            b.drop(reject_code(other[0]), f"Identify – lot listing, {other[0]}")
+        elif problem:
+            code, text, params = problem
+            b.drop(code, text, **params)
+        elif (not ident.series or LOT_SERIES_NOISE.search(ident.series)
+              or (ident.confidence or 0) < 0.5 or item.get("variant")):
+            b.drop("lot", "Identify – lot listing, series uncertain", count=len(issues))
+        if b.skip:
+            return
+        b.series, b.lot = ident.series, issues
+        years = set(re.findall(r"(?<![#\d])(?:19[3-9]\d|20\d\d)(?!\d)", b.title))
+        b.year = item.get("cover_year") or (ident.year if len(years) == 1 else None)
+        b.grade = b.seller_grade = item.get("grade")
+        self.drop_defects(b, item)
+        if b.skip:
+            return
+        value = grade_value(b.grade)
+        in_title = re.findall(rf"(?<![a-z\d.]){_GRADE_WORD}(?![a-z\d])", b.title, re.I)
+        if (value is None or LOT_GRADE_RANGE.search(f"{b.title} | {b.grade}")
+                or any((grade_value(g) or value) < value for g in in_title)):
+            b.drop("lot_grade", "Grade – the lot states no single grade")
+        elif below_grade_floor(b.grade):
+            b.drop("low_grade", f"Grade – seller grade is {GRADE_FLOOR:g} or lower")
+            b.record = "skipped"
+        elif not b.year:
+            b.drop("lot_year", "Identify – lot shows no year")
+        elif item.get("shipping_usd") is None:
+            b.drop("lot_shipping", "Price – lot shipping cost unknown")
 
     def drop_duplicates(self):
         seen = {}
+        # Lots are compared book by book, after pricing (apply_spend_cap).
         for b in sorted(self.live(), key=lambda x: x.end or self.now):
+            if b.lot:
+                continue
             key = (b.series.lower(), b.issue, b.year)
             if key in seen:
                 b.drop("duplicate",
@@ -396,31 +534,62 @@ class Autosnipe:
         todo = self.live()
         if not todo:
             return
-        items = [{"series": b.series, "issue": b.issue,
-                  **({"year": b.year} if b.year else {}),
-                  **({"variant": b.listing["variant"]} if b.listing.get("variant") else {})}
-                 for b in todo]
+        items, asked = [], []
+        for b in todo:
+            if not b.lot:
+                items.append({"series": b.series, "issue": b.issue,
+                              **({"year": b.year} if b.year else {}),
+                              **({"variant": b.listing["variant"]} if b.listing.get("variant") else {})})
+                asked.append((b, None, True))
+                continue
+            # A lot has one year for several books, and the year gate hides an
+            # owned book released further off. So each book is asked both ways.
+            for issue in b.lot:
+                for dated in (True, False):
+                    items.append({"series": b.series, "issue": issue,
+                                  **({"year": b.year} if dated else {})})
+                    asked.append((b, issue, dated))
         path = self.write("items.json", {"items": items})
         out = self.call(["locg", "collection", "check-batch", path],
                         "Collection check (comics server unreachable?)")
         payload = json.loads(out)
         results = payload.get("results") or []
-        if len(results) != len(todo):
+        if len(results) != len(asked):
             raise RunError("Collection check returned a different row count; no verdicts trusted")
-        for b, r in zip(todo, results):
+        owned = set()
+        for (b, issue, dated), r in zip(asked, results):
+            if b.skip:
+                continue
             status = r.get("match_status")
-            if status == "in_collection":
+            stale = "stale" in str(r.get("verdict", ""))
+            if b.lot:
+                if status not in ("in_collection", "not_in_cache"):
+                    b.drop("maybe_owned", f"Collection – #{issue}: {r.get('verdict') or status}")
+                elif r.get("flags"):
+                    b.drop("maybe_owned", f"Collection – #{issue}: check flagged a possible false match")
+                elif stale:
+                    b.drop("collection_stale", "Collection – collection cache is stale")
+                elif dated and status == "in_collection":
+                    owned.add((b.item_id, issue))
+                    b.owned.append(issue)
+                elif not dated and status == "in_collection" and (b.item_id, issue) not in owned:
+                    b.drop("maybe_owned", f"Collection – #{issue} may be owned under another year")
+            elif status == "in_collection":
                 b.drop("owned", "Collection – already owned")
                 b.record = "skipped"
             elif status != "not_in_cache":
                 b.drop("maybe_owned", f"Collection – {r.get('verdict') or status}")
             elif r.get("flags"):
                 b.drop("maybe_owned", "Collection – check flagged a possible false match")
-            elif "stale" in str(r.get("verdict", "")):
+            elif stale:
                 b.drop("collection_stale", "Collection – collection cache is stale")
+        for b in todo:
+            if b.lot and not b.skip and 2 * len(b.owned) >= len(b.lot):
+                b.drop("lot_owned", f"Collection – owns {len(b.owned)} of {len(b.lot)} lot books")
+                b.record = "skipped"
 
     def needs_grade(self, b):
-        if b.listing.get("certifier"):
+        if b.lot or b.listing.get("certifier"):
             return False
         price = b.price or 0
         return not b.grade or price > float(self.cfg["AUTOSNIPE_GRADE_OVER"])
@@ -543,62 +712,100 @@ class Autosnipe:
                                     "graded_at": self.now.isoformat()}
             self.apply_grade(b, entry)
 
+    def fmv_row(self, b, key, issue):
+        it = b.listing
+        row = {"item_id": key, "title": b.series, "issue": issue, "grade": b.grade}
+        if b.year:
+            row["year"] = b.year
+        pub = (it.get("item_specifics") or {}).get("Publisher")
+        if pub:
+            row["publisher"] = pub
+        if it.get("variant"):
+            row["variant"] = it["variant"]
+        if b.grade_confidence:
+            row["grade_confidence"] = b.grade_confidence
+        for k in ("certifier", "label", "page_quality", "cert_number"):
+            if it.get(k):
+                row[k] = it[k]
+        if it.get("certifier"):
+            row["listing_type"] = it.get("listing_type")
+        return row
+
     def price(self):
         todo = self.live()
         if not todo:
             return
         rows = []
         for b in todo:
-            it = b.listing
-            row = {"item_id": b.item_id, "title": b.series, "issue": b.issue, "grade": b.grade}
-            if b.year:
-                row["year"] = b.year
-            pub = (it.get("item_specifics") or {}).get("Publisher")
-            if pub:
-                row["publisher"] = pub
-            if it.get("variant"):
-                row["variant"] = it["variant"]
-            if b.grade_confidence:
-                row["grade_confidence"] = b.grade_confidence
-            for k in ("certifier", "label", "page_quality", "cert_number"):
-                if it.get(k):
-                    row[k] = it[k]
-            if it.get("certifier"):
-                row["listing_type"] = it.get("listing_type")
-            rows.append(row)
+            if b.lot:
+                # Only the unowned books. comic-fmv echoes item_id and stores
+                # nothing under it, so this key cannot touch a real item.
+                rows += [self.fmv_row(b, f"lot:{b.item_id}:{n}", n)
+                         for n in b.lot if n not in b.owned]
+            else:
+                rows.append(self.fmv_row(b, b.item_id, b.issue))
         path = self.write("fmv_in.json", rows)
         out = self.call(["comic-fmv", "--batch", path, "--out", str(self.workdir / "fmv_out.json"),
                          "--brief", "--quiet"], "comic-fmv", timeout=3600)
-        (self.workdir / "fmv_brief.json").write_text(out)
         brief = {str(r.get("item_id")): r for r in json_lines(out)}
+        lot_rows = []
         for b in todo:
-            r = brief.get(b.item_id)
-            b.fmv = r or {}
-            if not r:
-                b.drop("no_price", "FMV – no result row")
-            elif r.get("source") == "ledger-advisory":
-                b.drop("no_price", "FMV – live comps fetch failed (ledger advisory only)")
-            elif str(r.get("source") or "").startswith("skipped_"):
-                b.drop("no_price", f"FMV – lookup failed ({r['source']})")
-            elif r.get("flag_reason"):
-                b.drop("needs_manual", f"FMV – needs manual pricing ({r['flag_reason']})")
-            elif not r.get("max_bid") or not r.get("comic_id"):
-                b.drop("no_price", "FMV – no max bid computed")
-            elif b.price is not None and b.price >= float(r["max_bid"]):
+            if b.lot:
+                self.price_lot(b, brief)
+            else:
+                b.fmv = brief.get(b.item_id) or {}
+                problem = fmv_problem(b.fmv)
+                if problem:
+                    b.drop(*problem)
+            if b.skip:
+                continue
+            if b.price is not None and b.price >= float(b.fmv["max_bid"]):
                 b.drop("over_max",
-                       f"Price – current bid ${b.price:g} is at or above max bid ${r['max_bid']:g}",
-                       max_bid=float(r["max_bid"]))
+                       f"Price – current bid ${b.price:g} is at or above max bid ${b.fmv['max_bid']:g}",
+                       max_bid=float(b.fmv["max_bid"]))
                 b.record = "over_cap"
+            elif b.lot:
+                # build-batch needs one row per item. No comic_id: no FMV link.
+                lot_rows.append({"item_id": b.item_id, "comic_id": None,
+                                 "max_bid": b.fmv["max_bid"], "flag_reason": None})
+        (self.workdir / "fmv_brief.json").write_text(
+            "\n".join([out.rstrip("\n"), *[json.dumps(r) for r in lot_rows]]) + "\n")
+
+    def price_lot(self, b, brief):
+        books = {n: brief.get(f"lot:{b.item_id}:{n}") or {} for n in b.lot if n not in b.owned}
+        b.fmv = {"books": books}
+        for issue, r in books.items():
+            problem = fmv_problem(r)
+            if problem:
+                b.drop(problem[0], f"{problem[1]} for #{issue}")
+                return
+        total = sum(float(r["max_bid"]) for r in books.values())
+        # comic-fmv caps come from item prices, so shipping comes off once here.
+        shipping = float(b.listing["shipping_usd"])
+        bid = math.floor(round(LOT_FACTOR * total - shipping, 6))
+        if bid <= 0:
+            b.drop("no_price", "FMV – shipping is more than the lot is worth")
+            return
+        b.fmv.update(max_bid=bid, cap_total=total, shipping=shipping)
 
     def apply_spend_cap(self):
+        """The nightly cap, and one snipe per book across lots and singles."""
         cap = float(self.cfg["AUTOSNIPE_SPEND_CAP"])
         total = 0.0
+        claimed = {}  # book -> (item_id, from a lot)
         for b in sorted(self.live(), key=lambda x: x.end or self.now):
+            series = OVERLAP_WORDS.sub("", b.series.lower())
+            keys = [(series, n.lstrip("0")) for n in (b.lot or [b.issue]) if n not in b.owned]
+            hit = next((claimed[k][0] for k in keys
+                        if k in claimed and (b.lot or claimed[k][1])), None)
             bid = float(b.fmv["max_bid"])
-            if total + bid > cap:
+            if hit:
+                b.drop("duplicate", f"Duplicate – shares a book with a snipe that ends first ({hit})")
+            elif total + bid > cap:
                 b.drop("spend_cap", f"Spend cap – ${bid:g} would pass the ${cap:g} run cap", cap=cap)
             else:
                 total += bid
+                claimed.update({k: (b.item_id, bool(b.lot)) for k in keys})
 
     def add_snipes(self):
         todo = self.live()
@@ -606,9 +813,10 @@ class Autosnipe:
             return
         brief = str(self.workdir / "fmv_brief.json")
         wl = self.write("working_list.json", [{
-            "item_id": b.item_id, "title": b.name, "grade": b.grade,
+            "item_id": b.item_id, "title": b.name, "grade": None if b.lot else b.grade,
             "listing_type": "Auction", "seller": b.listing.get("seller"),
-            **({"seller_grade": b.seller_grade} if b.seller_grade and not b.listing.get("certifier") else {}),
+            **({"seller_grade": b.seller_grade}
+               if b.seller_grade and not b.lot and not b.listing.get("certifier") else {}),
             **({"photo_grade": b.photo_grade} if b.photo_grade is not None else {}),
             **({"grade_confidence": b.grade_confidence} if b.grade_confidence else {}),
             **{k: b.listing[k] for k in ("certifier", "cert_number", "label") if b.listing.get(k)},
@@ -717,7 +925,9 @@ class Autosnipe:
                            "grade_cached": b.grade_cached, "fmv": b.fmv,
                            "skip": b.skip, "skip_code": b.skip_code,
                            "skip_params": b.skip_params,
-                           "status": b.status} for b in self.books]}
+                           "status": b.status,
+                           **({"lot": b.lot, "owned": b.owned} if b.lot else {})}
+                          for b in self.books]}
 
 
 def skip_key(b):
@@ -775,7 +985,8 @@ def fetch_listings(item_ids):
     for iid in item_ids:
         data = ebay_fetch.fetch_item(iid, token, base_url)
         if data:
-            out[iid] = ebay_fetch.parse_item(data)
+            out[iid] = dict(ebay_fetch.parse_item(data),
+                            shipping_usd=ebay_fetch.summary_shipping_usd(data))
     return out
 
 
@@ -808,7 +1019,8 @@ def format_message(snipe, error=None, *, news=None, quiet_ok=False):
         lines.append(f"\n<b>{verb} ({len(sniped)})</b>")
         for b in sniped:
             ends = b.end.strftime("%a %d %b %H:%M UTC") if b.end else "?"
-            lines.append(f"• {link(b)} – max bid {money(b.fmv.get('max_bid'))}, ends {e(ends)}")
+            own = f", you own {issue_list(b.owned)}" if b.owned else ""
+            lines.append(f"• {link(b)} – max bid {money(b.fmv.get('max_bid'))}, ends {e(ends)}{e(own)}")
     if news:
         lines.append(f"\n<b>Needs You ({len(news)})</b>")
         for b in news:
