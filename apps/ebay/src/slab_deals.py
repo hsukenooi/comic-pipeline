@@ -258,15 +258,16 @@ def screen_listings(items: list[dict], *, title: str, issue: str,
     return kept, dropped
 
 
-def search_listings(keyword: str, *, max_results: int) -> list[dict]:
-    """Browse API search over auctions and BIN. Hard-fails on a Browse error:
+def search_listings(keyword: str, *, max_results: int,
+                    buying_options: str = "AUCTION|FIXED_PRICE") -> list[dict]:
+    """Browse API search over auctions and BIN by default. Hard-fails on a Browse error:
     a failed search must not read as 'no listings'."""
     client_id, client_secret, base_url = load_config()
     token = get_token(client_id, client_secret, base_url)
     errors: list[str] = []
     items = search_by_keyword(keyword, token, base_url,
                               max_results=max_results,
-                              buying_options="AUCTION|FIXED_PRICE",
+                              buying_options=buying_options,
                               on_error=errors.append)
     if errors:
         raise SlabDealsError(f"eBay Browse search failed: {errors[0]}")
