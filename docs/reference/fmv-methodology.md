@@ -240,7 +240,7 @@ When a grade confidence is supplied, the more conservative of the two sets the f
 | MEDIUM-LOW | 0.70 |
 | LOW | 0.60 |
 
-With no grade confidence (a seller-stated grade), the factor stays at 0.80. Interpolated prices and ceiling caps are always capped at 0.60. When the factor drops below 0.80, the median rule steps aside, so a photo haircut can only lower the bid.
+With no grade confidence (a seller-stated grade), the factor stays at 0.80. Interpolated prices are always capped at 0.60. Ceiling caps always use 0.70. When the factor drops below 0.80, the median rule steps aside, so a photo haircut can only lower the bid.
 
 ### Worked example
 
@@ -277,7 +277,7 @@ flowchart TD
     I -- no --> P{Pre-2000 book with a CGC ladder:<br/>≥ 3 slab comps, monotone,<br/>slab ≥ $400 at target?}
     P -- yes --> PX["CGC proxy: 0.50–0.55 × slab price<br/>MEDIUM-LOW, bid factor 0.70"]
     P -- no --> C{FMV_CEILING_CAP on,<br/>≥ 2 comps at or above target?}
-    C -- yes --> CC["Ceiling cap: 0.60 × lowest<br/>at-or-above grade's median<br/>(still flagged, a cap not an FMV)"]
+    C -- yes --> CC["Ceiling cap: 0.70 × lowest<br/>at-or-above grade's median<br/>(still flagged, a cap not an FMV)"]
     C -- no --> M[needs_manual: propose Skip,<br/>or the user types a curated price]
 ```
 

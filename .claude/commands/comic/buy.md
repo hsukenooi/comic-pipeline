@@ -220,7 +220,7 @@ Each brief line includes the internal `comic_id` (and `fmv_id`) returned by `POS
 
 **Refused rows (BUI-86/BUI-1569):** a row whose `flag_reason` is set has no honest price: `fmv_low`/`fmv_high` are `null`. It still has a real `comic_id`, so gate on `flag_reason`, not on `comic_id: null`. Every refused row carries a `proposal`, and Step 4 puts them all in one table:
 
-- **Ceiling Cap** (`path: "ceiling_cap"`) – `proposal.max_bid` is a bid cap built from the sales above the target grade (0.60 x the median of the lowest grade at or above it, rounded down), not a fair value. A cap this low usually loses the auction. Never raise it, apply a bid rung to it, or show it as an FMV.
+- **Ceiling Cap** (`path: "ceiling_cap"`) – `proposal.max_bid` is a bid cap built from the sales above the target grade (0.70 x the median of the lowest grade at or above it, rounded down), not a fair value. A cap this low usually loses the auction. Never raise it, apply a bid rung to it, or show it as an FMV.
 - **Skip** (`path: "skip"`) – there is no number to propose, and `proposal.evidence` says why. Never derive one from the evidence, a Buy It Now ask, or the comp pool.
 
 "Curated" means a price the user set or approved outside the pricing math. `proposal.curated: true` means the cap was saved on an earlier run (`source: "skipped_hand_priced"`): the CLI reuses it and does not recompute it. It still needs approval for this auction. A saved cap is offered only when it was saved for the same year as this auction. Otherwise the path is `skip`, and the evidence shows the cap with "NOT OFFERED, its volume was never confirmed". `proposal.old_cap: true` means it was saved more than 30 days ago. A normal run never replaces a curated cap, however old. To price such a book again:
@@ -287,7 +287,7 @@ Clean-number rounding: $5 step below $50, $10 step from $50–$200, $25 step abo
 ```
 | # | Comic | Grade | Refused Because | Path | Proposed Max Bid | Evidence |
 |---|---|---|---|---|---|---|
-| 4 | Fantastic Four #63 (1967) | 6.0 | one_sided | Ceiling Cap | $60 | 0.60 x $110, the median of 2 sales at 7, … |
+| 4 | Fantastic Four #63 (1967) | 6.0 | one_sided | Ceiling Cap | $70 | 0.70 x $110, the median of 2 sales at 7, … |
 | 5 | Batman #227 (1970) | CGC 4.5 | ladder_non_monotone | Skip | — | the slab sales around this grade are out of order; exact=$700@2026-09-17; … |
 | 6 | Hulk #181 (1974) | 5.0 | too_wide | Ceiling Cap (curated) | $400 | curated cap of $400 saved 3 days ago (2026-12-19) |
 | 7 | X-Men #94 (1975) | 5.0 | one_sided | Ceiling Cap (curated, **old**) | $300 | curated cap of $300 saved 45 days ago (2026-11-07); OLD, over 30 days: … |
@@ -339,7 +339,7 @@ fails on an override whose row is gone from the working list.
 **Gate: the user approves or changes both tables.** Then record the answers. Write `decisions.json` with one object for every refused book, plus one for each priced or advisory row that is changed, skipped, or regrouped:
 
 ```json
-[{"item_id": "111", "decision": "approve", "max_bid": 60},
+[{"item_id": "111", "decision": "approve", "max_bid": 70},
  {"item_id": "222", "decision": "approve"},
  {"item_id": "333", "decision": "change", "max_bid": 75, "group": 2},
  {"item_id": "444", "decision": "skip"}]
