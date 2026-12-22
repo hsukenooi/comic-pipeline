@@ -107,13 +107,13 @@ Don't fan out 3 graders for every comic — plenty of listings in a seller scan 
 
 ```bash
 cat > /tmp/probe.json <<'JSON'
-[{"item_id": "<id>-lo", "title": "<series>", "issue": "<n>", "year": <year>, "publisher": "<publisher>", "grade": <lo>, "grade_confidence": "<conf>"},
- {"item_id": "<id>-hi", "title": "<series>", "issue": "<n>", "year": <year>, "publisher": "<publisher>", "grade": <hi>, "grade_confidence": "<conf>"}]
+[{"item_id": "<id>-lo", "title": "<series>", "issue": "<n>", "year": <year>, "publisher": "<publisher>", "grade": <lo>, "grade_confidence": "<conf>", "wish_tier": "<tier>"},
+ {"item_id": "<id>-hi", "title": "<series>", "issue": "<n>", "year": <year>, "publisher": "<publisher>", "grade": <hi>, "grade_confidence": "<conf>", "wish_tier": "<tier>"}]
 JSON
 comic-fmv --probe --batch /tmp/probe.json --brief --quiet
 ```
 
-Pass `variant` too when the listing has one, and run the server resolve and health gate from fmv.md § How to run first. Read `max_bid` off the two `--brief` lines (stdout is JSON Lines; the `PROBE` notice is on stderr). Never read `comic_id`/`fmv_id`: a probe leaves them `null` by design.
+Pass `variant` too when the listing has one. Pass the `wish_tier` the caller gave you, and drop the key when it gave none: a wanted book bids higher (BUI-1497), so a probe without the tier can call a real buy a no-buy. Then run the server resolve and health gate from fmv.md § How to run first. Read `max_bid` off the two `--brief` lines (stdout is JSON Lines; the `PROBE` notice is on stderr). Never read `comic_id`/`fmv_id`: a probe leaves them `null` by design.
 
 **Decide.** Let `cap_lo` and `cap_hi` be the two `max_bid` values and `est_close` the printed field (never `current_price`: that is the not-yet-final number BUI-917 stopped the *tier* from trusting). If **both** caps give the **same buy/no-buy call** against `est_close` (buy means `est_close` below the cap) **and** `cap_lo` and `cap_hi` are within `CAP_DECISION_TOLERANCE` of each other, the extra precision cannot move the outcome: do **not** escalate, and report e.g. `1 grader (decision-insensitive: bid cap $34-$37 across 6.0-7.5 vs est_close $22, same buy call; probe)`. Otherwise escalate to the panel.
 

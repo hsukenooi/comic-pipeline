@@ -634,11 +634,16 @@ def _build_banners(
 # --- Table rendering ---------------------------------------------------------
 
 
+_TIER_LABELS: dict[Any, str] = {
+    "must_have": "Must-Have", "want": "Want", "fill_in": "Fill-In",
+}
+
+
 def render_table(payload: dict) -> str:
     """Render the Step 3 markdown table + status banners (human presentation)."""
     lines = [
-        "| # | Comic | In Cache? | Full Title Matched | Matched Volume | Cache Age | Notes |",
-        "|---|---|---|---|---|---|---|",
+        "| # | Comic | In Cache? | Tier | Full Title Matched | Matched Volume | Cache Age | Notes |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     cache_age_days = payload.get("cache_age_days")
     cache_age_cell = f"{cache_age_days} days" if cache_age_days is not None else "—"
@@ -647,11 +652,13 @@ def render_table(payload: dict) -> str:
         issue = row.get("issue") or ""
         variant = row.get("variant")
         comic = f"{series} #{issue}" + (f" ({variant})" if variant else "")
+        # BUI-1497: "—" when the book isn't wished (or the server predates tiers).
+        tier = _TIER_LABELS.get(row.get("wish_tier"), "—")
         full_title = row.get("full_title_matched") or "—"
         matched_volume = row.get("matched_series_name") or "—"
         notes = "; ".join(f.get("message", "") for f in row.get("flags", []))
         lines.append(
-            f"| {i} | {comic} | {row.get('verdict', '')} | {full_title} | "
+            f"| {i} | {comic} | {row.get('verdict', '')} | {tier} | {full_title} | "
             f"{matched_volume} | {cache_age_cell} | {notes} |"
         )
     out = "\n".join(lines)

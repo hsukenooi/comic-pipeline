@@ -253,8 +253,18 @@ def prepare_wish_items(wish_list):
             "_tokens": tokens,
             "_series_name": item.get("series_name"),
             "_release_year": release_date[:4] or None,
+            "tier": item.get("tier") or "fill_in",
         })
     return out
+
+
+_TIER_ORDER = {"must_have": 0, "want": 1}
+TIER_LABELS = {"must_have": "Must-Have", "want": "Want"}
+
+
+def tier_rank(match):
+    """Sort key putting Must-Have matches first, then Want (BUI-1497)."""
+    return _TIER_ORDER.get(match.get("wish_tier"), 2)
 
 
 def rank_wish_matches(title, wish_items, include_graded=False):
@@ -1265,6 +1275,7 @@ def print_matches(matches, seller_label=None):
     cols = [
         ("Listing Title", "title", 40),
         ("Wish List Item", "wish_name", 28),
+        ("Tier", "_tier_label", 9),
         ("Price", "current_price", 9),
         ("Ends", "end_date", 12),
         ("URL", "listing_url", 45),
@@ -1275,6 +1286,7 @@ def print_matches(matches, seller_label=None):
     print("-" * len(header))
 
     for m in matches:
+        m = {**m, "_tier_label": TIER_LABELS.get(m.get("wish_tier"))}
         row = "  ".join(
             _trunc(str(m.get(k) or ""), w).ljust(w)
             for _, k, w in cols
@@ -1457,6 +1469,7 @@ def _scan_one_seller_impl(seller_arg, username, token, base_url, wish_items,
             **listing,
             "wish_id": wish["id"],
             "wish_name": wish["name"],
+            "wish_tier": wish.get("tier"),
             "match_score": round(score, 2),
             # BUI-932: certifier/grade/label_hint/grade_source, parsed from
             # the title alone — all None for a raw (non-certified) listing.
@@ -1542,7 +1555,7 @@ def _scan_one_seller_impl(seller_arg, username, token, base_url, wish_items,
     # write, so a poisoned-seen-but-dropped-matches window can't exist.
     result = _seller_result(
         seller_arg, username,
-        matches=_strip_private(matches),
+        matches=_strip_private(sorted(matches, key=tier_rank)),
         dropped=_strip_private(dropped),
         filtered=filtered,
         defect_dropped=defect_dropped,

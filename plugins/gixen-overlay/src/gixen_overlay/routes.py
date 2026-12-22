@@ -84,6 +84,7 @@ from gixen_overlay.models import (
     LinkFmvRequest,
     VerifyRequest,
     WishListAddRequest,
+    WishTierRequest,
     WishListAddBatchRequest,
     RecordWinCommitRequest,
     EraEvidenceRequest,
@@ -147,6 +148,8 @@ from locg.commands import (
     cmd_wish_list_from_cache,
     cmd_wish_list_remove,
     cmd_wish_list_remove_conflicts,
+    cmd_wish_list_set_tiers,
+    wish_tier_for,
 )
 from openpyxl.utils.exceptions import InvalidFileException
 
@@ -2588,6 +2591,16 @@ async def api_backfill_year(
 # ---------------------------------------------------------------------------
 
 
+def _wish_items_or_empty() -> list[dict[str, Any]]:
+    """Wish-list entries for the advisory ``wish_tier`` (BUI-1497). A missing or
+    corrupt wish-list means no tier, never a failed ownership check."""
+    try:
+        items = cmd_wish_list_from_cache()
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+    return [i for i in items or [] if isinstance(i, dict) and isinstance(i.get("name"), str)]
+
+
 @router.get("/api/comics/collection/check")
 async def api_collection_check(
     series: str,
@@ -2634,6 +2647,9 @@ async def api_collection_check(
             detail="collection store has no import yet — cannot determine ownership "
             "(refusing to report 'not owned', R11)",
         )
+    result["wish_tier"] = wish_tier_for(
+        series, issue, _wish_items_or_empty(), year=year, variant=variant
+    )
     return result
 
 
@@ -2678,6 +2694,7 @@ async def api_collection_check_batch(req: CollectionCheckBatchRequest):
     # is the status read used by the other guards in this module.
     _require_imported_collection()
 
+    wish_items = _wish_items_or_empty()
     results: list[dict[str, Any]] = []
     for item in req.items:
         try:
@@ -2693,6 +2710,9 @@ async def api_collection_check_batch(req: CollectionCheckBatchRequest):
             raise HTTPException(
                 status_code=500, detail=f"collection store unavailable: {exc}"
             ) from exc
+        result["wish_tier"] = wish_tier_for(
+            item.series, item.issue, wish_items, year=item.year, variant=item.variant
+        )
         results.append({"series": item.series, "issue": item.issue, **result})
 
     return {"count": len(results), "results": results}
@@ -4137,7 +4157,7 @@ async def api_wish_list_add(req: WishListAddRequest):
     # year-scope this wish so a vintage want no longer re-flags against an owned
     # modern volume every audit. req.year is None for an issue with no cover date
     # → an unstamped, year-blind entry (today's behavior, unchanged).
-    result = cmd_wish_list_add(req.title, force=req.force, year=req.year)
+    result = cmd_wish_list_add(req.title, force=req.force, year=req.year, tier=req.tier)
     # BUI-489 backstop: _ensure_collection_store() above sets LOCG_DATA_DIR
     # before this call, making the guard unreachable from here — but a
     # refusal served as a 200 (or folded into the generic 422 below) would
@@ -4221,7 +4241,9 @@ async def api_wish_list_add_batch(req: WishListAddBatchRequest):
                     })
                     continue
 
-        result = cmd_wish_list_add(item.title, force=item.force, year=item.year)
+        result = cmd_wish_list_add(
+            item.title, force=item.force, year=item.year, tier=item.tier
+        )
         # BUI-489 backstop. Found in code review: unlike every other guarded
         # call site, the plain `"error" in result` branch below would have
         # folded a refusal into an ordinary per-item `{"status": "error",
@@ -4250,6 +4272,21 @@ async def api_wish_list_add_batch(req: WishListAddBatchRequest):
             })
 
     return {"count": len(results), "results": results}
+
+
+@router.post("/api/comics/wish-list/tier")
+async def api_wish_list_set_tiers(req: WishTierRequest):
+    """Set want tiers on wish-list entries in bulk (BUI-1497).
+
+    Names that match no entry, or more than one, are reported in ``not_found``
+    and ``ambiguous`` and left unchanged. The rest are still written.
+    """
+    _ensure_collection_store()
+    result = cmd_wish_list_set_tiers([item.model_dump() for item in req.items])
+    _raise_if_explicit_store_required(result, "set tiers")
+    if "error" in result:
+        raise HTTPException(status_code=422, detail=result["error"])
+    return result
 
 
 @router.delete("/api/comics/wish-list")

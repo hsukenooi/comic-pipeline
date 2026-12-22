@@ -1,7 +1,7 @@
 """Pydantic models for comic overlay API endpoints."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -408,6 +408,32 @@ class VerifyRequest(BaseModel):
     items: list[VerifyItem]
 
 
+# BUI-1497: == locg.commands.WISH_TIERS (pinned by test_wish_tiers.py).
+WishTier = Literal["fill_in", "want", "must_have"]
+
+
+class WishTierUpdate(BaseModel):
+    """One wish-list entry's new tier. ``series_name`` is needed only when two
+    entries share a name."""
+
+    name: str
+    tier: WishTier
+    series_name: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _non_empty(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("name must be non-empty")
+        return v
+
+
+class WishTierRequest(BaseModel):
+    """POST /api/comics/wish-list/tier (BUI-1497)."""
+
+    items: list[WishTierUpdate] = Field(min_length=1)
+
+
 class WishListAddRequest(BaseModel):
     """POST /api/comics/wish-list — append one issue to the wish-list (BUI-92).
 
@@ -435,6 +461,7 @@ class WishListAddRequest(BaseModel):
     title: str
     force: bool = False
     year: str | None = None
+    tier: WishTier | None = None  # BUI-1497: absent reads as fill_in
 
     @field_validator("title")
     @classmethod

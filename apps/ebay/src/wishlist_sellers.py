@@ -60,6 +60,7 @@ from ebay_fetch import (
     search_by_keyword,
 )
 from seller_scan import (
+    TIER_LABELS,
     _EXIT_INCOMPLETE,  # BUI-309: reuse seller_scan's "partial run" exit code
     _normalize,
     _server_base,
@@ -76,6 +77,7 @@ from seller_scan import (
     prepare_wish_items,
     publication_year_mismatch,
     record_items_seen,
+    tier_rank,
     should_reject,  # BUI-245: shared deterministic reject chain
     title_certification_fields,  # BUI-932: certifier/grade/label_hint parsing
     verify_with_claude,
@@ -413,6 +415,7 @@ def match_results_for_wish(
                 "item_id": item.get("item_id"),
                 "title": title,
                 "wish_name": wish_name,
+                "wish_tier": wish_item.get("tier"),
                 "price": item.get("current_price"),
                 "end_date": item.get("end_date"),
                 "end_date_iso": item.get("end_date_iso"),
@@ -484,6 +487,18 @@ def group_and_gate(matches: list, *, min_matches: int = 2) -> dict:
         seller = m.get("seller") or "_unknown_"
         groups.setdefault(seller, []).append(m)
     return {s: ms for s, ms in groups.items() if len(ms) >= min_matches}
+
+
+def sorted_sellers(grouped: dict) -> list[tuple[str, list]]:
+    """Sellers holding a Must-Have first, then by match count, each with its own
+    matches in tier order (BUI-1497)."""
+    return [
+        (seller, sorted(matches, key=tier_rank))
+        for seller, matches in sorted(
+            grouped.items(),
+            key=lambda kv: (min(map(tier_rank, kv[1])) > 0, -len(kv[1])),
+        )
+    ]
 
 
 def batch_check_owned(wish_pairs: list[tuple[str, str]], base: str) -> set:
@@ -561,22 +576,22 @@ def apply_verdict_cache(matches: list, db_path: Path) -> tuple[list, list, list]
 def format_table(grouped: dict) -> str:
     """Format grouped seller results as a compact human-readable table."""
     lines: list[str] = []
-    # Sort sellers by match count descending so the most promising come first
-    for seller, matches in sorted(grouped.items(), key=lambda kv: -len(kv[1])):
+    for seller, matches in sorted_sellers(grouped):
         count = len(matches)
         lines.append(f"Seller: {seller}  ({count} match{'es' if count != 1 else ''})")
         header = (
-            f"  {'Wish Item':<30}  {'Title':<45}  {'Price':<10}  {'Ends':<12}  URL"
+            f"  {'Wish Item':<30}  {'Tier':<9}  {'Title':<45}  {'Price':<10}  {'Ends':<12}  URL"
         )
         lines.append(header)
         lines.append("  " + "-" * (len(header) - 2))
         for m in matches:
             wish = _trunc(m.get("wish_name") or "", 30)
+            tier = TIER_LABELS.get(m.get("wish_tier"), "")
             title = _trunc(m.get("title") or "", 45)
             price = _trunc(m.get("price") or "", 10)
             end = _trunc(m.get("end_date") or "", 12)
             url = m.get("listing_url") or ""
-            lines.append(f"  {wish:<30}  {title:<45}  {price:<10}  {end:<12}  {url}")
+            lines.append(f"  {wish:<30}  {tier:<9}  {title:<45}  {price:<10}  {end:<12}  {url}")
         lines.append("")
     return "\n".join(lines)
 
@@ -628,7 +643,7 @@ def _emit(*, grouped: dict, dropped_candidates: list, defect_dropped: list,
         # matches}` only.
         stripped_sellers = [
             {"seller": seller, "matches": _strip_private(matches)}
-            for seller, matches in sorted(grouped.items(), key=lambda kv: -len(kv[1]))
+            for seller, matches in sorted_sellers(grouped)
         ]
         print(json.dumps({
             "incomplete": bool(dropped_candidates),

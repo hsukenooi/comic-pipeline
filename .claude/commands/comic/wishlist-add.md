@@ -298,6 +298,8 @@ Omit `year` only for an issue Metron had no `cover_date` for (it is then added
 unstamped — safe, year-blind). It must be THIS issue's cover year, never
 `year_began` (Step 3 owns the BUI-129 rule).
 
+**`tier` is optional (BUI-1497).** Pass `"tier": "must_have"` or `"want"` only when the user names one. A book added without it is Fill-In. To change the tier of a book already wished, use `POST /api/comics/wish-list/tier` with `{"items": [{"name", "tier", "series_name"?}]}`.
+
 **`force: true` is per item, never batch-wide.** Set it ONLY on an issue the
 user explicitly confirmed adding despite a Step 4 printing-conflict decision —
 it will otherwise 409 again against the same reprint row (BUI-372), since the

@@ -696,9 +696,15 @@ def _normalize_wish_year(year: Optional[str]) -> Optional[str]:
     return year
 
 
+# BUI-1497: how much Hsu Ken wants a wished book, lowest first. An entry with no
+# `tier` key reads as WISH_TIER_DEFAULT.
+WISH_TIERS = ("fill_in", "want", "must_have")
+WISH_TIER_DEFAULT = "fill_in"
+
+
 def _wish_list_add_to_items(
     title: str, items: list[dict[str, Any]], force: bool = False,
-    year: Optional[str] = None,
+    year: Optional[str] = None, tier: Optional[str] = None,
 ) -> dict[str, Any]:
     """In-memory core of a single wish-list add: dedup-check + append, no I/O.
 
@@ -732,6 +738,9 @@ def _wish_list_add_to_items(
     except ValueError as exc:
         return {"error": f"wish-list add: {exc}"}
 
+    if tier is not None and tier not in WISH_TIERS:
+        return {"error": f"wish-list add: tier must be one of {', '.join(WISH_TIERS)}"}
+
     if not force:
         duplicate = _find_duplicate_wish_entry(title, items)
         if duplicate is not None:
@@ -743,6 +752,8 @@ def _wish_list_add_to_items(
     # never-year-stamped wish stays year-blind in the conflicts audit.
     if year:
         entry["year"] = year
+    if tier:  # BUI-1497: absent means WISH_TIER_DEFAULT
+        entry["tier"] = tier
     items.append(entry)
     return {"status": "ok", "added": entry, "items": len(items)}
 
@@ -828,7 +839,7 @@ def _resolve_wish_list_path(cache: Optional[CollectionCache]) -> Path:
 
 def cmd_wish_list_add(
     title: str, force: bool = False, year: Optional[str] = None,
-    cache: Optional[CollectionCache] = None,
+    cache: Optional[CollectionCache] = None, tier: Optional[str] = None,
 ) -> dict[str, Any]:
     """Append a manual entry to the local wish-list cache.
 
@@ -877,7 +888,7 @@ def cmd_wish_list_add(
     path = _resolve_wish_list_path(cache)
     items = _read_wish_list_cache_items(path)
 
-    result = _wish_list_add_to_items(title, items, force=force, year=year)
+    result = _wish_list_add_to_items(title, items, force=force, year=year, tier=tier)
     if "error" in result or result.get("status") == "exists":
         return result
 
@@ -1930,6 +1941,107 @@ def cmd_wish_list_set_year(
         "matched": matched,
         "path": str(written_path),
     }
+
+
+def cmd_wish_list_set_tiers(
+    updates: list[dict[str, Any]], cache: Optional[CollectionCache] = None
+) -> dict[str, Any]:
+    """Set the want tier on existing wish-list entries, in one write (BUI-1497).
+
+    Each update is ``{name, tier, series_name?}``. ``name`` matches exactly.
+    ``series_name`` narrows it further when given, because two volumes can share
+    a name ("The Avengers #1" is wished in both the 1963 and 2018 series).
+
+    Without it, a name shared by several entries is reported in ``ambiguous``
+    and left alone. Names with no entry come back in ``not_found``. An invalid
+    tier rejects the whole call before anything is written.
+    """
+    for update in updates:
+        if not (update.get("name") or "").strip():
+            return {"error": "wish-list set-tiers: name must be non-empty"}
+        if update.get("tier") not in WISH_TIERS:
+            return {
+                "error": (
+                    f"wish-list set-tiers: tier for '{update['name']}' must be one of "
+                    f"{', '.join(WISH_TIERS)}"
+                )
+            }
+
+    if _needs_explicit_store(cache):
+        return _explicit_store_required_error("locg wish-list set-tiers")
+
+    path = _resolve_wish_list_path(cache)
+    items = _read_wish_list_cache_items(path)
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        by_name.setdefault(item.get("name") or "", []).append(item)
+
+    updated = 0
+    not_found: list[str] = []
+    ambiguous: list[str] = []
+    for update in updates:
+        name = update["name"].strip()
+        matches = by_name.get(name, [])
+        if update.get("series_name"):
+            matches = [m for m in matches if m.get("series_name") == update["series_name"]]
+        if not matches:
+            not_found.append(name)
+        elif len(matches) > 1:
+            ambiguous.append(name)
+        else:
+            matches[0]["tier"] = update["tier"]
+            updated += 1
+
+    if updated:
+        _write_wish_list_cache(items, path)
+    return {
+        "status": "ok",
+        "updated": updated,
+        "not_found": not_found,
+        "ambiguous": ambiguous,
+        "items": len(items),
+    }
+
+
+def wish_tier_for(
+    series: str,
+    issue: str,
+    items: list[dict[str, Any]],
+    year: Optional[str] = None,
+    variant: Optional[str] = None,
+) -> Optional[str]:
+    """The want tier of the wish-list entry matching this comic, or None when it
+    isn't wished (BUI-1497).
+
+    Uses the matcher's own series keys (masthead aliases included), printing
+    ordinal, and ±1-year gate. An export entry's ``release_date`` outranks its
+    ``year`` stamp, which is keyed by name and so can carry a same-named
+    volume's year. An entry with neither matches any year: about 100 hand-added
+    vintage keys are undated, and dropping their tier would be worse than a
+    rare same-named modern issue picking one up. A dated match beats an undated one, and when matches still
+    disagree the lowest tier wins, because a tier can only raise a bid.
+    """
+    issue_key = normalize_issue_key(str(issue))
+    keys = {_normalize_series_key(series), *owned_match_keys(series, issue)}
+    ordinal = _printing_ordinal(f"{series} {variant or ''}")
+    dated: list[str] = []
+    undated: list[str] = []
+    for item in items:
+        name = item.get("name") or ""
+        parsed = _split_wish_list_name(name)
+        if parsed is None or normalize_issue_key(parsed[1]) != issue_key:
+            continue
+        if _normalize_series_key(parsed[0]) not in keys or _printing_ordinal(name) != ordinal:
+            continue
+        era = str(item.get("release_date") or item.get("year") or "")
+        if not _year_gate_accepts(year, era):
+            continue
+        tier = item.get("tier")
+        (dated if year and era else undated).append(
+            tier if tier in WISH_TIERS else WISH_TIER_DEFAULT
+        )
+    matches = dated or undated
+    return min(matches, key=WISH_TIERS.index) if matches else None
 
 
 def cmd_read_list(client: LOCGClient, title: Optional[str] = None) -> list[dict[str, Any]]:

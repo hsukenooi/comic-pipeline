@@ -5463,3 +5463,21 @@ class TestNextBestWishAfterReject:
         wish, score = seller_scan.match_listing(
             "X-Men Annual #3 (Marvel Comics August 1979)", self._wishes())
         assert wish is not None and score >= 0.65
+
+
+class TestWishTier:
+    """BUI-1497: matches carry the wish-list tier and list Must-Have first."""
+
+    def test_prepare_defaults_to_fill_in(self):
+        items = seller_scan.prepare_wish_items(
+            [{"name": "Batman #227", "tier": "must_have"}, {"name": "Batman #228"}])
+        assert [i["tier"] for i in items] == ["must_have", "fill_in"]
+
+    def test_rank_order(self):
+        matches = [{"wish_tier": t} for t in (None, "fill_in", "want", "must_have")]
+        assert [m["wish_tier"] for m in sorted(matches, key=seller_scan.tier_rank)] == [
+            "must_have", "want", None, "fill_in"]
+
+    def test_table_names_the_tier(self, capsys):
+        seller_scan.print_matches([{"title": "Batman 227", "wish_tier": "must_have"}])
+        assert "Must-Have" in capsys.readouterr().out

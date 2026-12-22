@@ -3107,3 +3107,24 @@ class TestKeywordDedup:
         mock_search.assert_called_once()
         # But BOTH wish items run through match (the keyword covers both volumes)
         assert mock_match.call_count == 2
+
+
+# ─── Want tiers (BUI-1497) ────────────────────────────────────────────────────
+
+class TestTierOrder:
+    def _grouped(self):
+        return {
+            "bulk": [{**make_match("bulk", str(i)), "wish_tier": "fill_in"} for i in range(4)],
+            "key": [
+                {**make_match("key", "8"), "wish_tier": None},
+                {**make_match("key", "9"), "wish_tier": "must_have"},
+            ],
+        }
+
+    def test_must_have_seller_and_match_come_first(self):
+        result = ws.sorted_sellers(self._grouped())
+        assert [seller for seller, _ in result] == ["key", "bulk"]
+        assert [m["item_id"] for m in result[0][1]] == ["9", "8"]
+
+    def test_table_names_the_tier(self):
+        assert "Must-Have" in ws.format_table(self._grouped())
