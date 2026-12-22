@@ -1,6 +1,6 @@
 # BUI-1497: Wish-List Tiers Design
 
-Status: draft for Hsu Ken's approval. Evidence: `docs/audit/2026-12-20-wish-list-tier-replay.md` and the tier sheet (https://claude.ai/artifact/UV4LGxDLCktHrbTg84xL2Q, revision 16).
+Status: approved by Hsu Ken on 2026-12-22, with one 80% minimum for Must-Have and Want. Evidence: `docs/audit/2026-12-20-wish-list-tier-replay.md` and the tier sheet (https://claude.ai/artifact/UV4LGxDLCktHrbTg84xL2Q, revision 16).
 
 ## Problem
 
@@ -12,7 +12,7 @@ Every wish-list book has one of three tiers. You reviewed them in the sheet on 2
 
 | Tier | Books | What It Means | Bid Rule |
 |---|---|---|---|
-| **Must-Have** | 50 | Big, costly keys you would regret losing | 1.00 x FMV high |
+| **Must-Have** | 50 | Big, costly keys you would regret losing | Same as Want, shown first |
 | **Want** | 182 | Mid-price keys, early Silver Age runs, artist runs | The higher of 0.80 x FMV high and today's bid |
 | **Fill-In** | 718 | Run filler | Today's bid (0.60 to 0.80 x FMV high, or the median sale) |
 
@@ -30,32 +30,33 @@ The server holds 1,014 entries. The other 64 are drops, duplicates, and owned bo
 
 Each rule sets the maximum bid. FMV high is the top of the fair-value range.
 
-| Case | Fill-In (Today) | Want | Must-Have |
-|---|---|---|---|
-| Good price data (MEDIUM tier or better) | Median sale, up to FMV high | Median sale or 0.80 x high, whichever is higher | 1.00 x high |
-| Thin price data, no photo grade | 0.80 x high | 0.80 x high | 1.00 x high |
-| Thin price data, solid photo grade | 0.60 or 0.70 x high | 0.80 x high | 1.00 x high |
-| Interpolated price (no direct sales) | 0.60 x high | 0.80 x high | 1.00 x high |
-| Shaky photo grade (medium-low or low) | 0.60 or 0.70 x high | Same as Fill-In | Same as Fill-In |
+| Case | Fill-In (Today) | Must-Have and Want |
+|---|---|---|
+| Good price data (MEDIUM tier or better) | Median sale, up to FMV high | Median sale or 0.80 x high, whichever is higher |
+| Thin price data, no photo grade | 0.80 x high | 0.80 x high |
+| Thin price data, solid photo grade | 0.60 or 0.70 x high | 0.80 x high |
+| Interpolated price (no direct sales) | 0.60 x high | 0.80 x high |
+| Shaky photo grade (medium-low or low) | 0.60 or 0.70 x high | Same as Fill-In |
 
+- **Must-Have Is About Attention, Not Price** – Hsu Ken is patient and waits for deals. Must-Have books sort first in the scans and `/comic:buy`.
 - **Shaky Photo Grade Wins Over Tier** – The tier lifts a bid cut for thin price data. It never lifts a bid cut because the photos don't support the grade. The replay does not model this cut, so its results are optimistic.
 - **Hunt-List Ceiling** – It still caps every tier.
 - **No FMV** – Refused, ceiling-capped, and ledger-advisory rows get no tier effect.
-- **Advice, Not a Rule** – `/comic:buy` shows the tier bid at the existing bid gate, such as `Must-Have: $X (default $Y)`. You approve or override, as today.
+- **Advice, Not a Rule** – `/comic:buy` shows the tier bid at the existing bid gate, such as `Must-Have: $X (default $Y)` when the two differ. You approve or override, as today.
 
 ## Evidence
 
 The replay matched past losses to today's tiers by title, over 8 months. It excludes one modern Daredevil #1 loss that shares a name with the 1964 key. A loss "flips" when the tier bid beats the close plus one increment. That is an upper bound.
 
-| Tier | Losses | Rule | Books Won | Spend | Price vs. FMV Mid |
-|---|---|---|---|---|---|
-| Must-Have | 11 | 1.00 x high | 7 of 7 | $5,159 | 94% |
-| Must-Have | 11 | 0.90 x high | 5 of 7 | $4,234 | 91% |
-| Want | 107 | 0.80 x high | 25 | $1,905 | 84% |
-| Want | 107 | 0.90 x high | 45 | $3,349 | 93% |
+| Tier | Losses | Rule | Auctions Won | Won Above FMV Mid |
+|---|---|---|---|---|
+| Must-Have | 11 | 0.80 x high | 3 | 0 |
+| Must-Have | 11 | 1.00 x high | 10 | 5 |
+| Want | 107 | 0.80 x high | 26 | 3 |
+| Want | 107 | 1.00 x high | 69 | 38 |
 
-- **Why FMV High for Must-Have** – It wins every Must-Have book you lost, at 94% of fair value. A won book leaves the list, so this spend happens once.
-- **Why 0.80 for Want** – It wins 25 books for about $240 a month at 84% of fair value. At 0.90 the price drifts to 93%.
+- **Why Not 1.00 for Must-Have** – Half of the extra wins cost more than fair value. Three of the 7 lost books came up again, and each later closed cheaper against fair value.
+- **Why Keep a Minimum** – Batman #227 closed at 74% and 69% of fair value on thin price data. A deal like that should not be lost to the thin-data cut.
 
 ## Build
 
