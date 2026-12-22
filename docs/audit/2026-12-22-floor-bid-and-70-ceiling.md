@@ -90,7 +90,7 @@ On the same 1,059 OOS refused sales, 0.70 wins 83 more auctions (288 against 205
 
 ### Why the floor bid fails
 
-- **A few sales dominate the mean:** the three worst OOS sales are $2,127 of F@0.80/1's $3,718 total overpay. Without them its mean falls from $12.11 to $5.23. That is a post-hoc reading and changes no verdict.
+- **A few sales dominate the mean:** the three worst OOS sales are $2,127 of F@0.80/1's $3,718 total overpay. Without them its mean falls from $12.11 to $5.23. That is a post-hoc reading and changes no verdict. An independent review removed the books behind each half's three worst floor sales: both 80% arms then pass E1, E2, and T5 on both halves, and only T1 blocks them. Read the cancel as "not shown safe on this ledger", not as proof that floor bids lose money.
 - **Some of those are mixed-up books:** modern variants filed under a vintage book. A $2.69 sale of a 2025 *Giant-Size X-Men* #1 variant was capped from a $1,899 sale of the original. It would get a $1,500 cap (F@0.80) or $1,875 (F@1.00). Modern *Amazing Spider-Man* #25 variants sit under the 1965 issue the same way. A floor bid turns one wrong comp into a large bid.
 - **T1 cannot pass out of sample:** the below-target group is only 19.8% of OOS shape refusals (23.8% in-sample), under the 20% floor. The one-sale arms cap all of that group and the two-sale arms 42% to 47% of it. E1 fails on its own, so dropping T1 changes no verdict.
 
@@ -120,7 +120,7 @@ B@0.60 pinned to `2026-09-30T17:04` against BUI-1028's published numbers, using 
 | In-sample accepted: sales, mean, P90, rate | 2,398, 15.30, 26.00, 56.9% | 2,383, 15.19, 25.50, 56.9% |
 | E1 gap, OOS and in-sample | −4.55, −9.84 | −4.55, −9.72 |
 
-The in-sample half differs slightly, by 15 accepted sales and one capped sale. A likely cause is ledger rows excluded or removed since 2026-10-01, which this run did not verify.
+The in-sample half differs slightly, by 15 accepted sales and one capped sale. The cause is 14 pre-cutoff rows excluded from the ledger on 2026-10-11 (13 `manual`, 1 `multibook_lot`). Restoring them gives exactly 752 capped sales, 2,398 accepted sales, and means of $5.46 and $15.30.
 
 ## Review Notes
 
