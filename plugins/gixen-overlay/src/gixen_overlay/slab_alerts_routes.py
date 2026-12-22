@@ -63,6 +63,7 @@ class SlabAlertIn(BaseModel):
     dropped_reason: str | None = Field(default=None, max_length=40)
     dropped_at: str | None = Field(default=None, max_length=40)
     dropped_price: float | None = Field(default=None, ge=0)
+    alerted_max_bid: int | None = Field(default=None, ge=1)
 
     _item = field_validator("item_id")(_check_item_id)
     _ts = field_validator(
