@@ -1,8 +1,8 @@
 """BUI-1028: the sold-comp ceiling cap for raw one_sided/too_wide refusals.
 
-The rule (measured in docs/audit/2026-10-01-sold-comp-ceiling-oos.md): on a
+The rule (measured in docs/audit/2026-12-22-floor-bid-and-70-ceiling.md): on a
 refusal with at least two comps at or above the target grade, cap the bid at
-0.60 x the median price of the lowest grade rung of that at-or-above pool,
+0.70 x the median price of the lowest grade rung of that at-or-above pool,
 rounded DOWN to the clean step. On by default; FMV_CEILING_CAP=0 turns it off.
 """
 
@@ -30,8 +30,8 @@ def _isolate(monkeypatch):
 
 
 # Target 6.0; every comp sits above it => one_sided. Lowest rung is 7.0,
-# prices 100 and 120 => ceiling $110 => 0.60 x 110 = 66 => floors to $60.
-# `clean_round` would give $70, ABOVE the 66 the arithmetic produced.
+# prices 100 and 120 => ceiling $110 => 0.70 x 110 = 77 => floors to $70.
+# `clean_round` would give $80, ABOVE the 77 the arithmetic produced.
 ONE_SIDED_POOL = [_c(100, 7.0, "a"), _c(120, 7.0, "b"), _c(200, 8.0, "c")]
 TARGET = 6.0
 
@@ -72,7 +72,7 @@ def test_known_one_sided_pool_caps_at_the_exact_floored_value():
     assert out["reason"] == "capped"
     assert out["ceiling"] == 110
     assert out["rung_grade"] == 7.0 and out["rung_n"] == 2 and out["n_above"] == 3
-    assert out["cap"] == 60
+    assert out["cap"] == 70
     assert out["cap"] <= fmv_math.CEILING_BID_FACTOR * out["ceiling"]
 
 
@@ -84,7 +84,7 @@ def test_too_wide_pool_uses_the_lowest_rung_at_or_above_the_target():
     out = fmv_math.ceiling_cap(comps, TARGET, fmv["flag_reason"])
     # The 4.0 comp is below the target and never sets the ceiling.
     assert (out["reason"], out["rung_grade"], out["ceiling"], out["cap"]) == (
-        "capped", 6.0, 110, 60)
+        "capped", 6.0, 110, 70)
 
 
 def test_one_comp_at_or_above_gets_no_cap():
@@ -106,7 +106,7 @@ def test_a_cap_that_floors_to_zero_is_no_cap():
     comps = [_c(5, 7.0, "a"), _c(5, 7.0, "b"), _c(6, 7.5, "c")]
     out = fmv_math.ceiling_cap(comps, TARGET, "one_sided")
     assert out["cap"] is None and out["reason"] == "zero_cap"
-    assert out["ceiling"] == 5  # 0.60 x 5 = 3 -> floors to 0
+    assert out["ceiling"] == 5  # 0.70 x 5 = 3.5 -> floors to 0
 
 
 @pytest.mark.parametrize("flag", [None, "too_sparse", "variant_dropped"])
@@ -274,7 +274,7 @@ def test_flag_on_caps_a_refused_row_and_keeps_it_refused(monkeypatch):
 
     fmv = out["fmv"]
     assert fmv["pricing_basis"] == "ceiling"
-    assert fmv["max_bid"] == 60 and fmv["ceiling_cap"] == 60
+    assert fmv["max_bid"] == 70 and fmv["ceiling_cap"] == 70
     # STILL refused, and no price: nothing that reads low/high as a fair value
     # can mistake the cap for one.
     assert fmv["flag_reason"] == "one_sided"
@@ -282,7 +282,7 @@ def test_flag_on_caps_a_refused_row_and_keeps_it_refused(monkeypatch):
     assert out["fmv_id"] == 71
     notes = fmv_runner._build_notes(fmv)
     assert "manual_review=one_sided" in notes
-    assert "ceiling_cap=$60" in notes and "a cap, not an FMV" in notes
+    assert "ceiling_cap=$70" in notes and "a cap, not an FMV" in notes
     assert "interpolated=" not in notes and "CGC proxy" not in notes
 
 
@@ -301,7 +301,7 @@ def test_the_posted_body_is_flagged_with_the_cap_in_its_own_field(monkeypatch):
     assert body["fmv_low"] is None and body["fmv_high"] is None
     assert body["fmv_flag_reason"] == "one_sided"
     assert body["pricing_basis"] == "ceiling"
-    assert body["fmv_ceiling_cap"] == 60
+    assert body["fmv_ceiling_cap"] == 70
     assert "certifier" not in body  # still the raw row
 
 
@@ -394,9 +394,9 @@ def test_print_table_renders_a_ceiling_row_as_a_refusal_with_a_cap(monkeypatch, 
     line = next(ln for ln in capsys.readouterr().out.splitlines()
                 if "X #1" in ln)
     assert "manual:one_sided" in line
-    assert "one_sided, ceiling cap $60" in line   # provenance cell
-    assert "$60 cap" in line                      # max-bid cell
-    assert "$60–$60" not in line                  # never rendered as a range
+    assert "one_sided, ceiling cap $70" in line   # provenance cell
+    assert "$70 cap" in line                      # max-bid cell
+    assert "$70–$70" not in line                  # never rendered as a range
 
 
 def test_print_table_renders_an_ordinary_refusal_unchanged(monkeypatch, capsys):
@@ -411,12 +411,12 @@ def test_print_table_renders_an_ordinary_refusal_unchanged(monkeypatch, capsys):
 def test_brief_line_carries_the_cap_the_basis_and_the_refusal(monkeypatch):
     row = _capped_row(monkeypatch)
     brief = json.loads(json.dumps(fmv_runner._brief_row(row)))
-    assert brief["max_bid"] == 60
+    assert brief["max_bid"] == 70
     assert brief["pricing_basis"] == "ceiling"
     assert brief["flag_reason"] == "one_sided"
     assert brief["fmv_low"] is None and brief["fmv_high"] is None
-    assert brief["provenance"] == "one_sided, ceiling cap $60"
-    assert "ceiling_cap=$60" in brief["fmv_notes"]
+    assert brief["provenance"] == "one_sided, ceiling cap $70"
+    assert "ceiling_cap=$70" in brief["fmv_notes"]
 
 
 def test_a_refused_row_with_a_stored_cap_is_not_a_price_to_protect():
@@ -429,3 +429,10 @@ def test_a_refused_row_with_a_stored_cap_is_not_a_price_to_protect():
         fmv_runner._demote_empty_pool_flag_on_priced_row(
             "http://s", {"grade": 6.0}, fmv)
     assert fmv["flag_reason"] == "too_sparse"
+
+
+def test_the_ceiling_factor_is_its_own_number():
+    """BUI-1571: 0.70, measured in BUI-1568. The interpolated haircut it used
+    to alias stays 0.60, so raising one must not move the other."""
+    assert fmv_math.CEILING_BID_FACTOR == 0.70
+    assert fmv_math.INTERPOLATED_BID_FACTOR == 0.60

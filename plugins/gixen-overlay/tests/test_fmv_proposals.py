@@ -180,7 +180,7 @@ def fmv(client, monkeypatch):
         sys.modules.pop(name, None)
 
 
-ABOVE = [(100, 7.0), (120, 7.0), (200, 8.0)]   # one_sided at 6.0: cap $60
+ABOVE = [(100, 7.0), (120, 7.0), (200, 8.0)]   # one_sided at 6.0: cap $70
 
 
 def _price(fmv_runner, monkeypatch, tmp_path, books, comps=None,
@@ -233,23 +233,23 @@ def test_an_approved_cap_is_saved_logged_and_survives_a_rerun(
     base = {**BOOK, "item_id": "222", "variant": None}
     rows = _price(runner, monkeypatch, tmp_path, [BOOK, base])
     assert rows[0]["proposal"]["path"] == "ceiling_cap"
-    assert rows[0]["proposal"]["max_bid"] == 60
+    assert rows[0]["proposal"]["max_bid"] == 70
     before = _fmv_rows(client)
 
     code, overrides = _record(rec, tmp_path, [
-        {"item_id": "111", "decision": "approve", "max_bid": 60},
+        {"item_id": "111", "decision": "approve", "max_bid": 70},
         {"item_id": "222", "decision": "skip"}])
     assert code == 0
-    assert overrides == {"111": {"max_bid": 60}, "222": {"skip": True}}
+    assert overrides == {"111": {"max_bid": 70}, "222": {"skip": True}}
 
     after = _fmv_rows(client)
     assert [r["id"] for r in after] == [r["id"] for r in before]
     saved = next(r for r in after if r["id"] == rows[0]["fmv_id"])
     assert (saved["provenance"], saved["ceiling_cap"], saved["pricing_basis"],
-            saved["flag_reason"]) == ("hand", 60, "ceiling", "one_sided")
+            saved["flag_reason"]) == ("hand", 70, "ceiling", "one_sided")
     assert saved["low"] is None and saved["high"] is None
     assert saved["notes"].startswith(
-        "curated (BUI-1569): ceiling cap $60 accepted as proposed | ")
+        "curated (BUI-1569): ceiling cap $70 accepted as proposed | ")
     other = next(r for r in after if r["id"] == rows[1]["fmv_id"])
     assert other["provenance"] == "machine"
     assert {r["item_id"]: r["decision"] for r in _get(client)} == {
@@ -261,23 +261,23 @@ def test_an_approved_cap_is_saved_logged_and_survives_a_rerun(
                       [{**BOOK, "item_id": "333"}], [(900, 7.0), (900, 7.0)])
     brief = runner._brief_row(again)
     assert again["source"] == "skipped_hand_priced"
-    assert brief["max_bid"] == 60 and brief["flag_reason"] == "one_sided"
+    assert brief["max_bid"] == 70 and brief["flag_reason"] == "one_sided"
     assert brief["fmv_low"] is None and brief["fmv_high"] is None
     assert brief["fmv_id"] == saved["id"]
     assert brief["proposal"]["curated"] is True
-    assert brief["proposal"]["max_bid"] == 60
+    assert brief["proposal"]["max_bid"] == 70
     line = next(ln for ln in capsys.readouterr().out.splitlines()
                 if "Fantastic Four #63" in ln)
-    assert "curated ceiling cap $60" in line and "$60 cap" in line
+    assert "curated ceiling cap $70" in line and "$70 cap" in line
 
     # Approving it again logs the new auction and leaves the saved row alone.
     code, overrides = _record(rec, tmp_path, [
-        {"item_id": "333", "decision": "approve", "max_bid": 60}])
-    assert code == 0 and overrides == {"333": {"max_bid": 60}}
+        {"item_id": "333", "decision": "approve", "max_bid": 70}])
+    assert code == 0 and overrides == {"333": {"max_bid": 70}}
     # build-batch bids it with that approval and refuses it without one.
     working = [{"item_id": "333", "grade": 6.0}]
     (built,) = build_batch_rows([brief], working, overrides).rows
-    assert (built["max_bid"], built["comic_id"]) == (60, brief["comic_id"])
+    assert (built["max_bid"], built["comic_id"]) == (70, brief["comic_id"])
     with pytest.raises(AddBatchError):
         build_batch_rows([brief], working)
     assert next(r for r in _fmv_rows(client)
@@ -288,7 +288,7 @@ def test_an_approved_cap_is_saved_logged_and_survives_a_rerun(
     assert code == 0 and overrides == {"333": {"max_bid": 85}}
     changed = next(r for r in _fmv_rows(client) if r["id"] == saved["id"])
     assert changed["ceiling_cap"] == 85
-    assert "changed by the user from $60 to $85" in changed["notes"]
+    assert "changed by the user from $70 to $85" in changed["notes"]
     assert len(_fmv_rows(client)) == len(after)
 
 
@@ -304,16 +304,16 @@ def test_a_typed_number_on_a_slab_refusal_lands_on_the_slab_row(
     assert rows[0]["proposal"]["path"] == "skip"
     code, overrides = _record(rec, tmp_path, [
         {"item_id": "111", "decision": "change", "max_bid": 400},
-        {"item_id": "222", "decision": "approve", "max_bid": 60}])
+        {"item_id": "222", "decision": "approve", "max_bid": 70}])
     assert code == 0
-    assert overrides == {"111": {"max_bid": 400}, "222": {"max_bid": 60}}
+    assert overrides == {"111": {"max_bid": 400}, "222": {"max_bid": 70}}
     saved = {r["id"]: r for r in _fmv_rows(client)}
     assert len(saved) == 2
     got = saved[rows[0]["fmv_id"]]
     assert (got["certifier"], got["label"], got["ceiling_cap"]) == (
         "cgc", "signature_series", 400)
     assert "set by the user; the tool proposed Skip" in got["notes"]
-    assert saved[rows[1]["fmv_id"]]["ceiling_cap"] == 60
+    assert saved[rows[1]["fmv_id"]]["ceiling_cap"] == 70
 
     (again,) = _price(runner, monkeypatch, tmp_path, [slab])
     assert again["fmv"]["max_bid"] == 400
@@ -336,7 +336,7 @@ def test_a_stale_results_file_cannot_wipe_a_newer_price(
         **{k: BOOK[k] for k in ("title", "issue", "year", "variant", "grade")},
         "fmv_low": 90, "fmv_high": 110, "fmv_comps": 6}).raise_for_status()
     code, overrides = _record(rec, tmp_path, [
-        {"item_id": "111", "decision": "approve", "max_bid": 60}])
+        {"item_id": "111", "decision": "approve", "max_bid": 70}])
     assert code == 1 and overrides is None
     assert "out of date" in capsys.readouterr().err
     assert _fmv_rows(client)[0]["high"] == 110
@@ -352,7 +352,7 @@ def _change(item_id, number):
     return {"item_id": item_id, "decision": "change", "max_bid": number}
 
 
-def _approve(item_id, number=60):
+def _approve(item_id, number=70):
     return {"item_id": item_id, "decision": "approve", "max_bid": number}
 
 
@@ -376,7 +376,7 @@ def test_a_curated_cap_never_reaches_another_volume(
     (new,) = _price(runner, monkeypatch, tmp_path, [{**FF61, "year": year}])
     assert new["source"] == "fresh"
     assert new["proposal"]["curated"] is False
-    assert new["proposal"]["max_bid"] == 60
+    assert new["proposal"]["max_bid"] == 70
     assert new["fmv_id"] != old["fmv_id"]
     assert _record(rec, tmp_path, [_change("61", 9000)])[0] == 0
     assert _cap(client, new["fmv_id"]) == ("hand", 9000)
@@ -440,7 +440,7 @@ def test_a_missing_year_keeps_the_curated_row_and_says_so(
 
 
 @pytest.mark.parametrize("comps,cap", [
-    (None, 60),                       # the machine cap comes back
+    (None, 70),                       # the machine cap comes back
     ([(100, 4.0), (120, 4.0)], None),  # a plain refusal comes back
 ])
 def test_the_stored_row_follows_the_last_decision(
@@ -458,8 +458,8 @@ def test_the_stored_row_follows_the_last_decision(
     assert before[0]["provenance"] == "machine"
     # Skipping twice, then changing back, both still work.
     assert _record(rec, tmp_path, [_skip("111")])[0] == 0
-    assert _record(rec, tmp_path, [_change("111", 70)])[0] == 0
-    assert _cap(client, row["fmv_id"]) == ("hand", 70)
+    assert _record(rec, tmp_path, [_change("111", 65)])[0] == 0
+    assert _cap(client, row["fmv_id"]) == ("hand", 65)
     assert [r["decision"] for r in _get(client)] == [
         "change", "skip", "change", "change"]
 
@@ -488,7 +488,7 @@ def test_a_skip_or_approve_goes_back_to_the_earlier_curated_cap(
 
 
 @pytest.mark.parametrize("decision", [
-    _change("111", 60), _change("111", 6000), _approve("111")])
+    _change("111", 70), _change("111", 6000), _approve("111")])
 def test_an_older_results_file_cannot_replace_a_newer_curated_cap(
         client, fmv, monkeypatch, tmp_path, capsys, decision):
     runner, rec = fmv
@@ -515,7 +515,7 @@ def test_one_refused_save_saves_and_logs_nothing(
         rec, tmp_path, [_change("111", 70), _change("222", 90)],
         results="old.json")
     assert code == 1 and overrides is None
-    assert _cap(client, rows[0]["fmv_id"]) == ("machine", 60)
+    assert _cap(client, rows[0]["fmv_id"]) == ("machine", 70)
     assert _cap(client, rows[1]["fmv_id"]) == ("hand", 45)
     assert len(_get(client)) == logged
 
@@ -528,15 +528,15 @@ def test_two_auctions_of_one_book_store_the_lowest_approved_number(
     fmv_id = rows[0]["fmv_id"]
     assert rows[1]["fmv_id"] == fmv_id
     before = _fmv_rows(client)
-    for pair in ((85, 60), (60, 85)):
+    for pair in ((85, 70), (70, 85)):
         code, overrides = _record(rec, tmp_path, [
             _change("111", pair[0]), _change("222", pair[1])])
         assert code == 0
         assert overrides == {"111": {"max_bid": pair[0]},
                              "222": {"max_bid": pair[1]}}
-        assert _cap(client, fmv_id) == ("hand", 60)
+        assert _cap(client, fmv_id) == ("hand", 70)
         out = capsys.readouterr().out
-        assert "lowest" in out and "$60" in out and "$85" in out
+        assert "lowest" in out and "$70" in out and "$85" in out
     for pair in ([_change("111", 85), _skip("222")],
                  [_skip("111"), _change("222", 85)]):
         assert _record(rec, tmp_path, pair)[0] == 0
@@ -569,11 +569,11 @@ def test_an_old_cap_is_marked_and_force_prices_it_again(
                        [(200, 7.0), (200, 7.0), (300, 8.0)], force=True)
     assert forced["source"] == "fresh"
     assert (forced["proposal"]["max_bid"], forced["proposal"]["curated"],
-            forced["proposal"]["old_cap"]) == (120, False, False)
-    assert _cap(client, first["fmv_id"]) == ("machine", 120)
+            forced["proposal"]["old_cap"]) == (140, False, False)
+    assert _cap(client, first["fmv_id"]) == ("machine", 140)
     # The next normal run prices it like any other book.
     (again,) = _price(runner, monkeypatch, tmp_path, [BOOK])
-    assert again["proposal"]["max_bid"] == 60
+    assert again["proposal"]["max_bid"] == 70
     # Also when the fresh fetch finds no sales at all.
     assert _record(rec, tmp_path, [_change("111", 500)])[0] == 0
     (forced,) = _price(runner, monkeypatch, tmp_path, [BOOK], [], force=True)
@@ -661,7 +661,7 @@ def test_an_identical_reprice_does_not_make_a_results_file_stale(
     _price(runner, monkeypatch, tmp_path, [BOOK], out="b.json")
     before = _fmv_rows(client)
     assert _record(rec, tmp_path, [_approve("111")], results="a.json")[0] == 0
-    assert _cap(client, row["fmv_id"]) == ("hand", 60)
+    assert _cap(client, row["fmv_id"]) == ("hand", 70)
     # The row is curated now, so the other file is stale after all.
     assert _record(rec, tmp_path, [_approve("111")], results="b.json")[0] == 1
     assert _record(rec, tmp_path, [_skip("111")], results="a.json")[0] == 0
@@ -690,7 +690,7 @@ def test_probe_writes_nothing(client, fmv, monkeypatch, tmp_path):
     _price(runner, monkeypatch, tmp_path, [BOOK])
     before = _fmv_rows(client)
     code, overrides = _record(rec, tmp_path, [
-        {"item_id": "111", "decision": "approve", "max_bid": 60}], probe=True)
+        {"item_id": "111", "decision": "approve", "max_bid": 70}], probe=True)
     assert code == 0 and overrides is None
     assert _fmv_rows(client) == before and _get(client) == []
 
@@ -700,7 +700,7 @@ def test_a_probe_results_file_cannot_be_recorded(
     runner, rec = fmv
     _price(runner, monkeypatch, tmp_path, [BOOK], probe=True)
     code, overrides = _record(rec, tmp_path, [
-        {"item_id": "111", "decision": "change", "max_bid": 60}])
+        {"item_id": "111", "decision": "change", "max_bid": 70}])
     assert code == 1 and overrides is None
     assert "stored no row" in capsys.readouterr().err
     assert _fmv_rows(client) == [] and _get(client) == []

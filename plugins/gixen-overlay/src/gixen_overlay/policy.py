@@ -413,7 +413,7 @@ def _bid_basis_high(r: dict) -> float | None:
 
 def _factor(r: dict) -> float:
     """The rung applied to `_bid_basis_high`. A ceiling cap already carries
-    its 0.60 haircut (it is the FINAL cap), so no confidence rung applies on
+    its 0.70 haircut (it is the FINAL cap), so no confidence rung applies on
     top: the stored-'low' rung (0.70) would advise on a bid exactly at the
     cap, every time.
 

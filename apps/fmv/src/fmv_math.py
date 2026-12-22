@@ -806,10 +806,12 @@ def wish_tier_floor(wish_tier: object, fmv_high: float | None,
 # comps AT OR ABOVE the target grade gets a conservative bid cap instead of a
 # punt: CEILING_BID_FACTOR x the median sale price of the LOWEST grade rung in
 # that at-or-above pool (variant B of BUI-1025), rounded DOWN to the clean step.
-# Measured out of sample in docs/audit/2026-10-01-sold-comp-ceiling-oos.md: the
-# 0.60 arm is the only one that beats the accepted path's own caps on mean and
-# P90 dollar overpay on both halves. It is a CAP, not a fair value.
-CEILING_BID_FACTOR = INTERPOLATED_BID_FACTOR  # 0.60
+# Measured out of sample in docs/audit/2026-12-22-floor-bid-and-70-ceiling.md
+# (BUI-1568): the 0.70 arm beats the accepted path's own caps on mean and P90
+# dollar overpay on both halves. BUI-1571 raised it from BUI-1028's 0.60. It is
+# its own number, NOT tied to INTERPOLATED_BID_FACTOR, which stays 0.60. It is
+# a CAP, not a fair value.
+CEILING_BID_FACTOR = 0.70
 CEILING_MIN_POOL = MIN_PRICEABLE_POOL         # 2: a lone comp above gets no cap
 
 
