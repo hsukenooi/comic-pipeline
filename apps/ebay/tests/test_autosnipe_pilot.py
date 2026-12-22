@@ -42,6 +42,7 @@ class World(Fake):
                          {x["item_id"]: x for x in [*copies, *watched]}, **kw)
         self.found, self.bids, self.added = list(copies), [], []
         self.land_group = None   # force a wrong group on the next add
+        self.tamper = None       # a change to every built row
         self.on_list = None      # called at each gixen list
 
     def get(self, path):
@@ -62,11 +63,9 @@ class World(Fake):
             self.calls.append(argv)
             return 0, "", ""
         rc, out, err = super().__call__(argv, cwd=cwd, env=env, timeout=timeout)
-        if rc == 0 and argv[:2] == ["gixen", "build-batch"]:
-            price = {b["item_id"]: b["max_bid"] for b in self.brief if "item_id" in b}
-            Path(argv[argv.index("--out") + 1]).write_text(json.dumps(
-                [{"item_id": w["item_id"], "max_bid": price[w["item_id"]],
-                  **({"group": w["group"]} if "group" in w else {})} for w in self.working_list]))
+        if rc == 0 and argv[:2] == ["gixen", "build-batch"] and self.tamper:
+            rows = [{**r, **self.tamper} for r in self.built]
+            Path(argv[argv.index("--out") + 1]).write_text(json.dumps(rows))
         if argv[:2] == ["gixen", "add-batch"]:
             for r in json.loads(Path(argv[2]).read_text()):
                 self.added.append(r)
@@ -194,10 +193,13 @@ def test_photo_grade_gates(tmp_path, verdict):
     assert world.added == [] and drops(s)["1"]
 
 
-def test_a_stated_grade_does_not_skip_the_photo_grade(tmp_path):
-    world = World([{**copy("1"), "grade": "VF 8.0"}])
+@pytest.mark.parametrize("stated,sent", [("8.0", 8.0), ("VF 8.0", 8.0), ("Fine+", 6.5),
+                                         ("nice copy", None)])
+def test_a_stated_grade_does_not_skip_the_photo_grade(tmp_path, stated, sent):
+    world = World([{**copy("1"), "grade": stated}])
     s, _ = pilot_run(world, tmp_path)
-    assert s.pilot.books[0].photo_grade == 6.5 and len(world.added) == 1
+    assert s.pilot.books[0].photo_grade == 6.5
+    assert (world.added[0].get("seller_grade"), world.added[0]["grade"]) == (sent, 6.5)
 
 
 @pytest.mark.parametrize("answer", [
@@ -394,16 +396,19 @@ def test_a_snipe_outside_its_group_is_removed(tmp_path):
     assert "Sniping" not in message
 
 
-def test_a_changed_bid_is_never_sent(tmp_path, monkeypatch):
+@pytest.mark.parametrize("change", [{"max_bid": 99}, {"group": 1}])
+def test_a_changed_bid_or_group_is_never_sent(tmp_path, change):
     world = World([copy("1")])
-    monkeypatch.setattr(autosnipe.Autosnipe, "working_row",
-                        lambda self, b: {"item_id": b.item_id, "group": 1})
-    real = json.loads
-    monkeypatch.setattr(autosnipe_pilot.json, "loads", lambda t, **k: (
-        [{**r, "max_bid": 99} for r in real(t)] if t.startswith("[") and '"group"' in t
-        and "max_bid" in t and "snipe_group" not in t else real(t, **k)))
+    world.tamper = change
     pilot_run(world, tmp_path)
     assert world.added == []
+
+
+def test_a_reversed_win_in_a_live_group_holds_the_pilot(tmp_path):
+    world = World([copy("1", hours=20), copy("3", hours=70)])
+    world, s, message = night_two(tmp_path, world, status="LOST", ebay_bid_status="OUTBID")
+    assert [r["item_id"] for r in world.added] == ["1", "3"]
+    assert "paused" in s.pilot.outcome and "or a win" in message
 
 
 # ---------- isolation, overlap, dry run ----------
@@ -474,3 +479,49 @@ def test_main_says_a_paused_pilot_once(tmp_path, monkeypatch):
                              "--json-out", str(tmp_path / "out.json")])
         assert rc == 0 and ("You already own ASM #149" in out.read_text()) is said
         assert json.loads((tmp_path / "out.json").read_text())["pilot"]["outcome"].startswith("paused")
+
+
+@pytest.mark.parametrize("stop", ["price_books", "grade"])
+def test_a_dry_run_that_stops_midway_still_reports_the_watched_books(tmp_path, monkeypatch, stop):
+    def out_of_time(self):
+        raise autosnipe_pilot.Pause("out of time")
+    monkeypatch.setattr(Pilot, stop, out_of_time)
+    world = World([copy("1")], [listing("w", "Iron Man #128 (1979)")])
+    s, message = pilot_run(world, tmp_path, AUTOSNIPE_DRY_RUN=1)
+    assert "Iron Man #128" in message and "ASM" not in message
+    assert "ended before" in drops(s)["1"]
+
+
+@pytest.mark.parametrize("part", ["lines", "_summary", "save_state"])
+def test_a_reporting_error_never_loses_the_watched_message(tmp_path, monkeypatch, part):
+    def boom(self):
+        raise KeyError("max_bid")
+    world = World([], [listing("w", "Iron Man #128 (1979)")])
+    s = make(world, tmp_path, AUTOSNIPE_PILOT=SETTING)
+    s.pilot = Pilot(s, search=lambda k: [], fetch=world.fetch, get=world.get, clock=lambda: 0.0)
+    monkeypatch.setattr(Pilot, part, boom)
+    monkeypatch.setattr(autosnipe, "Autosnipe", lambda cfg: s)
+    out = tmp_path / "msg.txt"
+    rc = autosnipe.main(["--config", str(tmp_path / "none"), "--message-out", str(out),
+                         "--json-out", str(tmp_path / "out.json")])
+    assert rc == 0 and "Iron Man #128" in out.read_text()
+    assert json.loads((tmp_path / "out.json").read_text())["books"][0]["status"] == "added"
+
+
+def test_a_pilot_that_cannot_start_leaves_the_watched_run_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(autosnipe_pilot, "parse_setting", lambda raw: 1 / 0)
+    s = make(World([], [listing("w", "Iron Man #128 (1979)")]), tmp_path, AUTOSNIPE_PILOT=SETTING)
+    s.execute()
+    assert s.pilot is None and by_id(s)["w"].status == "added"
+    assert "pilot could not start" in autosnipe.format_message(s)
+
+
+@pytest.mark.parametrize("used,searched", [(320.0, True), (340.0, False), (500.0, False)])
+def test_no_search_without_time_for_its_network_calls(tmp_path, used, searched):
+    ticks, calls = iter([0.0]), []
+    world = World()
+    s = make(world, tmp_path, AUTOSNIPE_PILOT=SETTING)
+    s.pilot = Pilot(s, search=lambda k: calls.append(k) or [], fetch=world.fetch, get=world.get,
+                    clock=lambda: next(ticks, used))
+    s.execute()
+    assert bool(calls) is searched

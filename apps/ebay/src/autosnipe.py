@@ -566,8 +566,12 @@ class Autosnipe:
         self.graded_new = 0  # new photo grades this run, counted against the cap
         self.pilot = None
         if cfg["AUTOSNIPE_PILOT"].strip():
-            from autosnipe_pilot import Pilot
-            self.pilot = Pilot(self)
+            try:
+                from autosnipe_pilot import Pilot
+                self.pilot = Pilot(self)
+            except Exception as e:  # noqa: BLE001 -- the watched run goes on without it
+                self.notes.append(f"pilot not started: {type(e).__name__}: {e}")
+                self.alerts.append("The one-book pilot could not start. Check the log.")
 
     # helpers
     def live(self):
@@ -963,8 +967,8 @@ class Autosnipe:
                 # build-batch needs one row per item. No comic_id: no FMV link.
                 lot_rows.append({"item_id": b.item_id, "comic_id": None,
                                  "max_bid": b.fmv["max_bid"], "flag_reason": None})
-        (self.workdir / "fmv_brief.json").write_text(
-            "\n".join([out.rstrip("\n"), *[json.dumps(r) for r in lot_rows]]) + "\n")
+        # A "rows" object: build-batch rejects a lone JSON line, a night with one book.
+        self.write("fmv_brief.json", {"rows": [*brief.values(), *lot_rows]})
 
     def price_lot(self, b, brief):
         books = {n: brief.get(f"lot:{b.item_id}:{n}") or {} for n in b.lot if n not in b.owned}
@@ -1025,12 +1029,14 @@ class Autosnipe:
                 claimed += [(book, b.item_id, bool(b.lot)) for book in books]
 
     def working_row(self, b):
-        """One gixen build-batch working-list row."""
+        """One gixen build-batch working-list row. The seller grade goes as a number:
+        build-batch stops the whole batch on text such as "Very Good+". b.grade is
+        already text or a number that comic-fmv, with the same grade map, accepted."""
+        seller_grade = None if b.lot or b.listing.get("certifier") else grade_value(b.seller_grade)
         return {
             "item_id": b.item_id, "title": b.name, "grade": None if b.lot else b.grade,
             "listing_type": "Auction", "seller": b.listing.get("seller"),
-            **({"seller_grade": b.seller_grade}
-               if b.seller_grade and not b.lot and not b.listing.get("certifier") else {}),
+            **({"seller_grade": seller_grade} if seller_grade is not None else {}),
             **({"photo_grade": b.photo_grade} if b.photo_grade is not None else {}),
             **({"grade_confidence": b.grade_confidence} if b.grade_confidence else {}),
             **{k: b.listing[k] for k in ("certifier", "cert_number", "label") if b.listing.get(k)},
@@ -1235,7 +1241,13 @@ def format_message(snipe, error=None, *, news=None, quiet_ok=False):
     if error:
         news = []
     head = "Watchlist Sniper (dry run, nothing added)" if snipe.dry_run else "Watchlist Sniper"
-    pilot = snipe.pilot.lines() if snipe.pilot else []
+    pilot = []
+    if snipe.pilot:
+        try:
+            pilot = snipe.pilot.lines()
+        except Exception as err:  # noqa: BLE001 -- never lose the watched message
+            snipe.notes.append(f"pilot message failed: {type(err).__name__}: {err}")
+            pilot = ["The one-book pilot could not report tonight. Check the log."]
     if not (error or sniped or news or snipe.alerts or pilot):
         return "" if quiet_ok else f"{e(head)}: nothing new tonight."
 

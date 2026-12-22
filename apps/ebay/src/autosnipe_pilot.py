@@ -37,6 +37,7 @@ import html
 import json
 import math
 import re
+import sys
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -56,6 +57,8 @@ RUN_BUDGET = 540
 FINISH_TIME = 90                    # kept back from grading for pricing and adding
 GRADE_TIME = 360
 ADD_TIME = 60
+# A token and one eBay call, each with 3 tries of 15 s and backoff.
+NETWORK_TIME = 120
 
 SETTING = re.compile(r"^(?P<series>.+?)\s+#(?P<issue>\d+)\s+\((?P<year>\d{4})\)$")
 FILLER = {"the", "marvel", "dc", "comics", "comic", "book", "group", "magazine"}
@@ -140,6 +143,7 @@ class Pilot:
         except ValueError as e:
             self.problem = str(e)
         self.books: list[Book] = []
+        self.chosen: list[Book] = []    # passed every check
         self.claimed: list[Book] = []   # watched listings of this book
         self.state: dict = {}
         self.entry: dict = {}
@@ -239,8 +243,8 @@ class Pilot:
         self.state["told"] = sorted(told)
         try:
             self.save_state()
-        except OSError as e:
-            self.notes.append(f"could not save the pilot state: {e}")
+        except Exception as e:  # noqa: BLE001 -- the watched run is already done
+            print(f"could not save the pilot state: {e}", file=sys.stderr)
 
     # ---------- the run ----------
 
@@ -272,6 +276,9 @@ class Pilot:
             self.outcome = f"failed: {type(e).__name__}: {e}"
             self.tell("failed", "The one-book pilot failed tonight. Watched books were not "
                                 "affected. Check the log.")
+        for b in self.books:
+            if not b.skip and b not in self.chosen:
+                b.drop("pilot", "Pilot – the run ended before every check")
 
     def _run(self):
         self.load_state()
@@ -279,16 +286,21 @@ class Pilot:
             self.tell(f"setting:{self.raw}", "The one-book pilot is off: its setting is not valid. "
                                              "Check AUTOSNIPE_PILOT.")
             return f"off: {self.problem}"
+        if self.left() < ADD_TIME:
+            raise Pause("the watched books used the run's time")
         live, won = self.standing()
         if won:
             return self.stop(won)
         self.check_owned()
+        if self.left() < NETWORK_TIME + FINISH_TIME:
+            raise Pause("not enough time left to search eBay")
         books = self.candidates(live)
         if books:
             self.screen(books, live)
             self.grade()
             self.price_books()
-            self.place(self.choose(live))
+            self.chosen = self.choose(live)
+            self.place(self.chosen)
         return None
 
     # ---------- is a copy already won, or may one still be? ----------
@@ -591,10 +603,10 @@ class Pilot:
             elif status not in ("WON", "LOST", "FAILED", "REMOVED"):
                 busy.add(n)
         if live:
-            if group in busy:
+            if group in busy | spent:
                 raise Pause(f"bid group {group} holds another snipe", f"shared:{group}",
                             f"The {self.short} pilot is on hold: its bid group {group} also holds "
-                            "another snipe.")
+                            "another snipe or a win.")
             return group
         # /comic:snipe-add counts up from 1, so count down from 10.
         for n in [group, *range(10, 0, -1)]:
@@ -632,8 +644,9 @@ class Pilot:
             return
         group, bid = self.pick_group(live), b.fmv["max_bid"]
         brief = run.workdir / "one_brief.json"
-        brief.write_text(json.dumps({"item_id": b.item_id, "comic_id": b.fmv["comic_id"],
-                                     "max_bid": bid, "flag_reason": None}) + "\n")
+        brief.write_text(json.dumps({"rows": [{
+            "item_id": b.item_id, "comic_id": b.fmv["comic_id"], "max_bid": bid,
+            "flag_reason": None}]}))
         working = run.write("one_working.json", [{**run.working_row(b), "group": group}])
         rows, results = run.workdir / "one_rows.json", run.workdir / "one_results.json"
         results.unlink(missing_ok=True)
@@ -679,7 +692,7 @@ class Pilot:
     # ---------- output ----------
 
     def sniped(self):
-        return [b for b in self.books if not b.skip and (b.status in LANDED or self.snipe.dry_run)]
+        return [b for b in self.chosen if not b.skip and (b.status in LANDED or self.snipe.dry_run)]
 
     def lines(self):
         """New snipes, and what has not been said before. Copies that failed a check
@@ -695,6 +708,13 @@ class Pilot:
         return out + [e(text) for key, text in self.raised.items() if key not in told]
 
     def summary(self):
+        """JSON-ready. Never raises: the watched books share the file."""
+        try:
+            return json.loads(json.dumps(self._summary()))
+        except Exception as e:  # noqa: BLE001
+            return {"outcome": self.outcome, "error": f"{type(e).__name__}: {e}"}
+
+    def _summary(self):
         return {"setting": self.raw, "outcome": self.outcome, "group": self.entry.get("group"),
                 "attempts": self.entry.get("attempts", {}), "dropped_from_search": self.counts,
                 "notes": self.notes,
