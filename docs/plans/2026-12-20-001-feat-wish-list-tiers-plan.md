@@ -1,6 +1,6 @@
 # BUI-1497: Wish-List Tiers Design
 
-Status: draft for Hsu Ken's approval. Evidence: `docs/audit/2026-12-20-wish-list-tier-replay.md` and the tier sheet (https://claude.ai/artifact/UV4LGxDLCktHrbTg84xL2Q, revision 13).
+Status: draft for Hsu Ken's approval. Evidence: `docs/audit/2026-12-20-wish-list-tier-replay.md` and the tier sheet (https://claude.ai/artifact/UV4LGxDLCktHrbTg84xL2Q, revision 15).
 
 ## Problem
 
@@ -8,15 +8,15 @@ Every wish-list book gets the same bid rules. Your 2026-12-10 regret review foun
 
 ## Tiers
 
-Every wish-list book has one of three tiers. You reviewed all 993 in the sheet.
+Every wish-list book has one of three tiers. You reviewed them in the sheet on 2026-12-22.
 
 | Tier | Books | What It Means | Bid Rule |
 |---|---|---|---|
-| **Must-Have** | 47 | Big, costly keys you would regret losing | Bid FMV high |
-| **Want** | 147 | Keys around $50 to $80 raw, early Silver Age runs, artist runs | Bid at least 0.80 x FMV high |
-| **Fill-In** | 792 | Run filler | Today's rules, unchanged |
+| **Must-Have** | 50 | Big, costly keys you would regret losing | Bid FMV high |
+| **Want** | 183 | Mid-price keys, early Silver Age runs, artist runs | Bid at least 0.80 x FMV high |
+| **Fill-In** | 721 | Run filler | Today's rules, unchanged |
 
-Seven Uncanny X-Men rows duplicate The X-Men entries and leave in BUI-1539.
+The server holds 1,014 entries. The other 60 are drops and duplicates, which leave in `BUI-1539: Remove Seven Duplicate Uncanny X-Men Entries from the Wish List`.
 
 ## Tier Rules From Your Review
 
@@ -36,22 +36,22 @@ Seven Uncanny X-Men rows duplicate The X-Men entries and leave in BUI-1539.
 
 ## Evidence
 
-The replay matched 382 of 539 past losses to today's tiers, over 8 months. A loss "flips" when the tier bid beats the close plus one increment. That is an upper bound.
+The replay matched past losses to today's tiers by title, over 8 months. It excludes one modern Daredevil #1 loss that shares a name with the 1964 key. A loss "flips" when the tier bid beats the close plus one increment. That is an upper bound.
 
 | Tier | Losses | Rule | Books Won | Spend | Price vs. FMV Mid |
 |---|---|---|---|---|---|
 | Must-Have | 11 | 1.00 x high | 7 of 7 | $5,159 | 94% |
 | Must-Have | 11 | 0.90 x high | 5 of 7 | $4,234 | 91% |
-| Want | 101 | 0.80 x high | 24 | $1,861 | 84% |
-| Want | 101 | 0.90 x high | 42 | $2,973 | 91% |
+| Want | 107 | 0.80 x high | 25 | $1,905 | 84% |
+| Want | 107 | 0.90 x high | 45 | $3,349 | 93% |
 
 - **Why FMV High for Must-Have** – It wins every Must-Have book you lost, at 94% of fair value. A won book leaves the list, so this spend happens once.
-- **Why 0.80 for Want** – It wins 24 books for about $230 a month at 84% of fair value. At 0.90 the price drifts to 91%.
+- **Why 0.80 for Want** – It wins 25 books for about $240 a month at 84% of fair value. At 0.90 the price drifts to 93%.
 
 ## Build
 
 1. **Store** – Add an optional `tier` field (`must_have`, `want`, or `fill_in`) to `wish-list.json` items. The LOCG import no longer writes that file (BUI-208), so the field survives the sync, like the BUI-387 `year` stamp.
-2. **Server** – Add `POST /api/comics/wish-list/tier` to set tiers in bulk by name. Return `tier` from the wish-list and collection-check reads.
+2. **Server** – Add `POST /api/comics/wish-list/tier` to set tiers in bulk, keyed by name plus year or series. Names alone collide: the list holds two entries named The Avengers #1 (1963 and 2018). Return `tier` from the wish-list and collection-check reads.
 3. **Load** – Load the reviewed sheet's tiers once through the new endpoint.
 4. **Pricing** – Add a `--tier` input to `comic-fmv`. Apply the tier floor after `bid_factor`, stamp `tier_floor=<tier>` in the notes, and carry `tier` in `--brief`.
 5. **Skills** – `/comic:buy` reads the tier from collection-check, passes it to `comic-fmv`, and shows it at the bid gate. `/comic:wishlist-add` takes an optional tier. The scan tools sort Must-Have first.
