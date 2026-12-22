@@ -1,6 +1,7 @@
 """Comic-specific database functions for the gixen-overlay plugin."""
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
@@ -508,6 +509,57 @@ def create_tables(conn: sqlite3.Connection) -> None:
         "ON comps(provider, product_id, COALESCE(comic_id, -1), pool)"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_comps_comic ON comps(comic_id)")
+    # BUI-1569: the proposal log, one row per decision on a refused book, so
+    # the proposals can later be scored against what the auctions sold for.
+    # Append-only: nothing in this module updates or deletes a row. The ids are
+    # deliberately not foreign keys, so deleting a book keeps its log. The
+    # vocabularies are checked in `models.FmvProposalItem` only, because a
+    # CHECK here would need a table rebuild to widen.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS fmv_proposals (
+            id               INTEGER PRIMARY KEY,
+            item_id          TEXT NOT NULL,
+            comic_id         INTEGER,
+            fmv_id           INTEGER,
+            grade            REAL,
+            certifier        TEXT NOT NULL,
+            label            TEXT NOT NULL,
+            flag_reason      TEXT NOT NULL,
+            path             TEXT NOT NULL,
+            -- 'curated' when the number was a saved curated cap, else 'tool',
+            -- so scoring can tell the user's numbers from the tool's.
+            source           TEXT NOT NULL,
+            proposed_max_bid REAL,
+            final_max_bid    REAL,
+            decision         TEXT NOT NULL,
+            evidence         TEXT,
+            created_at       TEXT NOT NULL
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_fmv_proposals_item "
+        "ON fmv_proposals(item_id)"
+    )
+    # BUI-1569: each curated cap saved from a pricing run, with the price
+    # state it replaced, so a retracted number can be undone. `run_id` names
+    # the results file; `before` is JSON of `_FMV_PRICE_STATE`. `year` is the
+    # auction's year when the cap was saved, NULL when it had none. It is kept
+    # here because `comics.year` can be stamped on a yearless row later.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS fmv_curations (
+            id       INTEGER PRIMARY KEY,
+            fmv_id   INTEGER NOT NULL,
+            run_id   TEXT NOT NULL,
+            cap      REAL NOT NULL,
+            year     INTEGER,
+            saved_at TEXT NOT NULL,
+            before   TEXT NOT NULL
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_fmv_curations_fmv "
+        "ON fmv_curations(fmv_id, run_id)"
+    )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_comps_observed ON comps(observed_at)"
     )
@@ -3204,6 +3256,204 @@ def upsert_fmv(
 # ---------------------------------------------------------------------------
 
 
+FMV_PROPOSAL_PATHS = ("ceiling_cap", "skip")
+FMV_PROPOSAL_SOURCES = ("tool", "curated")
+FMV_PROPOSAL_DECISIONS = ("approve", "change", "skip")
+_FMV_PROPOSAL_FIELDS = (
+    "item_id", "comic_id", "fmv_id", "grade", "certifier", "label",
+    "flag_reason", "path", "source", "proposed_max_bid", "final_max_bid", "decision",
+    "evidence",
+)
+
+
+# What a curated cap replaces on an `fmv` row, and what undoing one puts back.
+_FMV_PRICE_STATE = ("provenance", "ceiling_cap", "pricing_basis", "notes",
+                    "updated_at")
+
+
+# What the user was shown, besides the price (checked apart) and `updated_at`.
+_FMV_SEEN_STATE = ("provenance", "ceiling_cap", "flag_reason", "notes", "comps")
+
+# The year the row's CURRENT curated cap was saved for. NULL when the auction
+# had no year, and when no save is on record; both mean "volume not confirmed".
+_CURATED_YEAR_SQL = """(
+    SELECT k.year FROM fmv_curations k
+    WHERE k.fmv_id = f.id AND f.provenance = 'hand'
+      AND k.saved_at = f.updated_at AND k.cap = f.ceiling_cap
+    ORDER BY k.id DESC LIMIT 1)"""
+
+
+class FmvCurationConflict(Exception):
+    """The stored row is not the one the results file was made from."""
+
+
+def _apply_curated_cap(conn: sqlite3.Connection, run_id: str,
+                       save: dict) -> tuple[str, int] | None:
+    """Make one refused row match the user's last decision (BUI-1569).
+
+    `save` is `{fmv_id, cap, year, note, seen}`. Writes by `fmv_id`, never by title
+    and year, so it cannot land on another volume. Does not commit. Returns
+    `("saved" | "restored", fmv_id)`, or None when nothing had to change.
+
+    The stored cap is OURS when the newest save from this `run_id` is still
+    exactly what the row holds. Then a new number replaces it, and a skip
+    (`cap` null) puts back the state it replaced. When it is not ours, a skip
+    changes nothing, and a number is accepted only if the row still holds what
+    the results file saw (`seen`). `updated_at` is part of both comparisons,
+    except that a machine row priced again with an identical result still
+    counts as what the results file saw.
+
+    Repeating a stored curated cap changes nothing, unless this auction's year
+    is known and is not the one the cap was saved for: then the user has just
+    confirmed the number for that volume, and it is saved with that year.
+    """
+    fmv_id, cap = save["fmv_id"], save["cap"]
+    row = conn.execute(
+        f"SELECT f.*, c.title, c.issue, c.year, {_CURATED_YEAR_SQL} "
+        "AS curated_year FROM fmv f "
+        "LEFT JOIN comics c ON c.id = f.comic_id WHERE f.id = ?",
+        (fmv_id,)).fetchone()
+    last = conn.execute(
+        "SELECT cap, year, saved_at, before FROM fmv_curations "
+        "WHERE fmv_id = ? AND run_id = ? ORDER BY id DESC LIMIT 1",
+        (fmv_id, run_id)).fetchone()
+    ours = (row is not None and last is not None
+            and (row["provenance"], row["ceiling_cap"], row["updated_at"])
+            == ("hand", last["cap"], last["saved_at"]))
+    if not ours:
+        if cap is None:
+            return None
+        if row is None:
+            raise FmvCurationConflict(
+                f"the stored row fmv_id {fmv_id} is gone; re-run comic-fmv")
+        name = f"{row['title']} #{row['issue']} ({row['year'] or 'no year'})"
+        if (row["flag_reason"] is None or row["low"] is not None
+                or row["high"] is not None):
+            raise FmvCurationConflict(
+                f"{name}: the comics server now holds a price for this book, "
+                "so the results file is out of date; re-run comic-fmv")
+        seen = save["seen"]
+        if (any(row[k] != seen[k] for k in _FMV_SEEN_STATE)
+                or (row["updated_at"] != seen["updated_at"]
+                    and row["provenance"] != "machine")):
+            raise FmvCurationConflict(
+                f"{name}: the stored price changed since this results file "
+                "was made; re-run comic-fmv")
+    before = (json.loads(last["before"]) if ours
+              else {**{k: row[k] for k in _FMV_PRICE_STATE},
+                    "curated_year": row["curated_year"]})
+    marks = ", ".join(f"{k} = ?" for k in _FMV_PRICE_STATE)
+    repeats = ((before["provenance"], before["ceiling_cap"]) == ("hand", cap)
+               and save["year"] in (None, before["curated_year"]))
+    if cap is None or repeats:
+        if not ours:
+            return None
+        conn.execute(f"UPDATE fmv SET {marks} WHERE id = ?",
+                     (*(before[k] for k in _FMV_PRICE_STATE), fmv_id))
+        return "restored", fmv_id
+    if ours and (last["cap"], last["year"]) == (cap, save["year"]):
+        return None
+    now = datetime.now(timezone.utc).isoformat()
+    note = save["note"] + (f" | {before['notes']}" if before["notes"] else "")
+    # The book stays REFUSED: low/high stay null and the number goes in
+    # `ceiling_cap`, so no report reads a deliberately low cap as fair value.
+    conn.execute(f"UPDATE fmv SET {marks} WHERE id = ?",
+                 ("hand", cap, "ceiling", note, now, fmv_id))
+    conn.execute(
+        "INSERT INTO fmv_curations (fmv_id, run_id, cap, year, saved_at, "
+        "before) VALUES (?, ?, ?, ?, ?, ?)",
+        (fmv_id, run_id, cap, save["year"], now, json.dumps(before)))
+    return "saved", fmv_id
+
+
+def record_fmv_decisions(conn: sqlite3.Connection, *, proposals: list[dict],
+                         run_id: str | None = None,
+                         saves: list[dict] | None = None) -> dict:
+    """Save curated caps (`_apply_curated_cap`) and append the decisions to
+    `fmv_proposals`, in ONE transaction: a conflict on any book saves and logs
+    nothing (BUI-1569).
+
+    A log row identical to the LATEST one for its item is a retry
+    and is counted, not appended. Comparing with the latest only means a
+    decision changed and then changed back is still recorded.
+    Returns `{logged, duplicates, saved, restored}`; the last two are lists of
+    fmv ids.
+    """
+    done: dict[str, list[int]] = {"saved": [], "restored": []}
+    now = datetime.now(timezone.utc).isoformat()
+    columns = ", ".join(_FMV_PROPOSAL_FIELDS)
+    marks = ", ".join("?" for _ in _FMV_PROPOSAL_FIELDS)
+    logged = duplicates = 0
+    try:
+        for save in saves or []:
+            assert run_id is not None  # the model requires it with `saves`
+            change = _apply_curated_cap(conn, run_id, save)
+            if change is not None:
+                done[change[0]].append(change[1])
+        for p in proposals:
+            values = tuple(p[f] for f in _FMV_PROPOSAL_FIELDS)
+            latest = conn.execute(
+                f"SELECT {columns} FROM fmv_proposals WHERE item_id = ? "
+                "ORDER BY id DESC LIMIT 1", (p["item_id"],)).fetchone()
+            if latest is not None and tuple(latest) == values:
+                duplicates += 1
+                continue
+            conn.execute(
+                f"INSERT INTO fmv_proposals ({columns}, created_at) "
+                f"VALUES ({marks}, ?)", (*values, now))
+            logged += 1
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {"logged": logged, "duplicates": duplicates, **done}
+
+
+def list_fmv_proposals(conn: sqlite3.Connection, *, item_id: str | None = None,
+                       limit: int = 500) -> list[dict]:
+    """Newest-first proposals, each beside its auction's final price.
+
+    The price comes from our own bid when it resolved WON or LOST, including
+    one later swept to the tombstone (`_RESOLVED_STATUS_CLAUSE`), else from the comps
+    ledger, whose `product_id` is the eBay item id; that is what covers a
+    book we skipped. A best-offer comp is not used: its price is the list
+    price. `final_price_source` is 'bids', 'comps', or null, and
+    `final_price_tried` names the sources looked at.
+    """
+    where, params = ("WHERE item_id = ?", [item_id]) if item_id else ("", [])
+    rows = [dict(r) for r in conn.execute(
+        f"SELECT * FROM fmv_proposals {where} ORDER BY id DESC LIMIT ?",
+        (*params, limit)).fetchall()]
+    ids = sorted({r["item_id"] for r in rows})
+    from_bids: dict[str, float] = {}
+    from_comps: dict[str, float] = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        marks = ", ".join("?" for _ in chunk)
+        # Ascending id, so the newest bid row for an item wins the dict slot.
+        for b in conn.execute(
+            "SELECT b.item_id, b.winning_bid FROM bids b "
+            f"WHERE b.item_id IN ({marks}) AND {_RESOLVED_STATUS_CLAUSE} "
+            f"AND {_WINNING_BID_NOT_NULL_CLAUSE} ORDER BY b.id", chunk):
+            from_bids[b["item_id"]] = b["winning_bid"]
+        for c in conn.execute(
+            f"SELECT product_id, price FROM comps WHERE product_id IN ({marks}) "
+            "AND price IS NOT NULL AND COALESCE(best_offer, 0) = 0 "
+            "ORDER BY id DESC", chunk):
+            from_comps[c["product_id"]] = c["price"]
+    for r in rows:
+        iid = r["item_id"]
+        if iid in from_bids:
+            r["final_price"] = from_bids[iid]
+            r["final_price_source"] = "bids"
+            r["final_price_tried"] = ["bids"]
+        else:
+            r["final_price"] = from_comps.get(iid)
+            r["final_price_source"] = "comps" if iid in from_comps else None
+            r["final_price_tried"] = ["bids", "comps"]
+    return rows
+
+
 def append_fmv_history(
     conn: sqlite3.Connection, fmv_id: int, source: str = "upsert"
 ) -> None:
@@ -4065,7 +4315,10 @@ def list_comics(
                -- the dashboard renders — the guard's whole failure mode is a
                -- check that is correct but never reaches the data (BUI-775).
                f.provenance AS fmv_provenance,
-               f.updated_at AS fmv_updated_at
+               f.updated_at AS fmv_updated_at,
+               -- BUI-1569: `comic-fmv` offers a curated cap only when this is
+               -- the auction's own year. `c.year` cannot say that.
+               {_CURATED_YEAR_SQL} AS fmv_curated_year
         FROM comics c
         LEFT JOIN fmv f ON f.comic_id = c.id AND f.certifier = ?
         {where}

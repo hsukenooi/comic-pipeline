@@ -278,7 +278,7 @@ flowchart TD
     P -- yes --> PX["CGC proxy: 0.50–0.55 × slab price<br/>MEDIUM-LOW, bid factor 0.70"]
     P -- no --> C{FMV_CEILING_CAP on,<br/>≥ 2 comps at or above target?}
     C -- yes --> CC["Ceiling cap: 0.60 × lowest<br/>at-or-above grade's median<br/>(still flagged, a cap not an FMV)"]
-    C -- no --> M[needs_manual: hand-price or skip]
+    C -- no --> M[needs_manual: propose Skip,<br/>or the user types a curated price]
 ```
 
 ### Grade-curve interpolation
@@ -307,7 +307,7 @@ On by default. Set `FMV_CEILING_CAP=0` to turn it off. It gives a refused book a
 
 ### Ledger advisory
 
-When the live fetch fails, `comic-fmv` prices the book from stored ledger comps if at least 3 survive. The row shows a `LEDGER` band with no max bid, and nothing is written to the database. Use it as a starting point for a hand price, never as a cap.
+When the live fetch fails, `comic-fmv` prices the book from stored ledger comps if at least 3 survive. The row shows a `LEDGER` band with no max bid, and nothing is written to the database. Use it as a starting point for your own max bid, never as a cap.
 
 ## Slab (CGC/CBCS) pricing
 
@@ -354,9 +354,9 @@ These tokens appear in `fmv_notes`. None of them changes the price. Surface them
 
 `comic-fmv --inversion-sweep` reports a second class of problem. It finds books where a higher grade is priced below a lower grade of the same book. It reads stored rows only and costs no provider requests.
 
-## Hand-priced rows
+## Curated rows
 
-A row with `fmv_provenance = 'hand'` is an operator's override. A default run skips it and reports `skipped_hand_priced`. Only `--force` overwrites one, and it prints the old notes first.
+A curated price is one set or approved outside the tool. The stored values keep their older names: `fmv_provenance = 'hand'` and `skipped_hand_priced`. On a refused book, `comic-fmv --record-decisions` saves the approved number as a bid cap in `ceiling_cap`, not as `fmv_low`/`fmv_high`, and the book stays refused. A default run skips it and reports `skipped_hand_priced`. Only `--force` overwrites one, and it prints the old notes first.
 
 ## How we check the method
 

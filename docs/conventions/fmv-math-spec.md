@@ -181,11 +181,11 @@ Start at ±0.5 grades from target and widen in 0.5 steps (±0.5 → ±1.0 → ±
 After widening, a pool is **not** auto-priced — it is flagged `needs_manual` — when any of these hold (precedence: sparse → one-sided → too-wide):
 
 - **`too_sparse`** — fewer than 2 comps survive IQR trim. A lone comp is not a price.
-- **`one_sided`** — every comp sits strictly above OR strictly below the target grade (no bracket). Widening only reaches one direction, so the estimate would be biased (e.g. a NM+ 9.6 target whose comps top out at 9.0 — widening only drags it *down*). This is the case for hand-pricing via §7/§7a, not an automated number.
+- **`one_sided`** — every comp sits strictly above OR strictly below the target grade (no bracket). Widening only reaches one direction, so the estimate would be biased (e.g. a NM+ 9.6 target whose comps top out at 9.0 — widening only drags it *down*). This is the case for a curated price or a skip, not an automated fair value.
 - **`too_wide`** — the pool brackets the target but spans more than 2.0 grade points (e.g. comps at 5.0 and 9.0 for a 7.0 target). The median of a grade-smeared pool is meaningless because price is monotonic in grade.
 - **`variant_dropped`** — **(BUI-588)** not a pool *shape* problem: `ebay-sold-comps` found no comps at all until it dropped the book's variant term, so this pool prices the **base cover**, not the variant that was asked for. (A collector/catalog descriptor like `White Logo 1st Print` appears in no listing title and zeroes every query tier; `Newsstand` is real eBay vocabulary and narrows correctly.) The base-cover price is a defensible floor for most variants and a wrong anchor for a scarce few, so the call is left to a human. The dropped term is named in the notes as `variant_dropped=<text>`. Lowest precedence — a real shape reason above wins the `flag_reason`, and the notes token is written either way. `--force` will not clear this one; removing or correcting the `variant` on the input will.
 
-A flagged book emits no bid-able number; `comic-fmv` still writes the linked comic stub (so it's traceable) with `manual_review=<reason>` in the notes. **When you see `needs_manual`, either hand-price it via grade-curve interpolation (§7) or the CGC proxy (§7a), or leave it for manual review — do not invent a number from the smeared/one-sided pool.** Only a bracketed, bounded, ≥2-comp pool auto-prices.
+A flagged book emits no bid-able number; `comic-fmv` still writes the linked comic stub (so it's traceable) with `manual_review=<reason>` in the notes. **A `needs_manual` book gets a proposal, its ceiling cap or Skip (BUI-1569). A number the user approves or types is a curated price, saved as a bid cap and not as fair value. Do not invent a number from the smeared/one-sided pool.** The CLI has already tried interpolation (§7) and the CGC proxy (§7a) by the time it refuses. Only a bracketed, bounded, ≥2-comp pool auto-prices.
 
 ### 4. IQR outlier removal
 
@@ -421,7 +421,7 @@ Manual fallback: skip these unless you're explicitly recomputing — re-running 
 | 1 | X-Men #31 (1967) | VF+ 8.5 | $100-175 | $135 | 9 | ±0.5 | 22% | HIGH | — |
 | 2 | ASM #5 (1963) | VG+ 4.5 | $1100-1300 | $1240 | 1 + curve | ±0.5 | n/a | LOW | Single direct 4.0 OW comp; interpolated |
 | 3 | MS #5 (1972) | VG 4.0 | $575-650 | $610 | CGC proxy | n/a | n/a | MEDIUM-LOW | CGC proxy: Heritage 4.0 avg $658; 10% raw discount |
-| 4 | FF #63 (1967) | NM+ 9.6 | needs_manual | — | 5 | ±1.0 | n/a | — | manual_review=one_sided — comps top out at 9.0; hand-price or skip |
+| 4 | FF #63 (1967) | NM+ 9.6 | needs_manual | — | 5 | ±1.0 | n/a | — | manual_review=one_sided — comps top out at 9.0; approve a curated price or skip |
 ```
 
 Always include:
@@ -472,7 +472,7 @@ Confirm the `id` returned — that's the `comic_id` that will be linked to the b
 | Mixing quartile methods between IQR and FMV range | Use `statistics.quantiles(method='inclusive')` for both. The default `'exclusive'` over-dilates IQR on small samples and lets outliers survive |
 | Numeric grade regex `\b([0-9]\.[058])\b` (old) | Use `\b([0-9]\.[02-9])\b` — the old form silently dropped 9.2/9.4/9.6/9.9 comps |
 | Stating "Medium" confidence by feel | Use the rubric: n + CV decide it |
-| Forcing a number out of a one-sided or grade-smeared pool | If the pool doesn't bracket the target or spans >2.0 grades, it's flagged `needs_manual` — hand-price via §7/§7a or skip, don't report the smeared median |
+| Forcing a number out of a one-sided or grade-smeared pool | If the pool doesn't bracket the target or spans >2.0 grades, it's flagged `needs_manual` — approve a curated price or skip, don't report the smeared median |
 | Treating a `needs_manual` row like a no-comps row | A flagged book still has a linked comic stub (`manual_review=<reason>` in notes) and a real `comic_id` — it shows as `manual:<reason>` in the table, not `n/a` |
 | Issue number collides with a show/game/anniversary reuse (e.g. X-Men '97) | The year-less base query gets swamped by the modern-media merch and the hard-exclude regex empties the pool — add a manual disambiguator (`marvel`/`dc comics`, the year, or a distinguishing character name) to scope back to the comic (BUI-304) |
 | Vintage key on a rebootable masthead (ASM, FF, X-Men, Batman, …) buried under its own modern relaunch (e.g. ASM #50 1967 vs. the 2018+ relaunch's #50/LGY #944) | `build_query` auto-hardens when `year` is pre-2000 AND the title matches a known rebootable masthead: it appends `-variant -foil -virgin -reprint -facsimile -homage -timeless` (BUI-347). Modern books (recent/absent year) are completely unaffected — no action needed there. If a genuine vintage listing is STILL swamped, the title likely isn't on the rebootable-masthead list (`apps/ebay/src/sold_comps.py::_REBOOTABLE_MASTHEADS`) — add a manual "1st `<character>`" or issue-specific tagline disambiguator by hand |

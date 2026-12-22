@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Body, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Body, File, HTTPException, Query, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse
 
@@ -32,6 +32,9 @@ from gixen_overlay.db import (
     upsert_fmv,
     upsert_comps,
     append_fmv_history,
+    FmvCurationConflict,
+    record_fmv_decisions,
+    list_fmv_proposals,
     link_fmv_to_bid,
     get_primary_fmv_for_bid,
     list_comics,
@@ -73,6 +76,7 @@ from gixen_overlay import locg_lookup
 from gixen_overlay.locg_lookup import resolve_year_and_locg
 from gixen_overlay.models import (
     UpsertComicRequest,
+    FmvProposalsRequest,
     CompsIngestRequest,
     CompsExcludeRequest,
     CompsExcludeByIdRequest,
@@ -593,13 +597,59 @@ async def api_upsert_comic(req: UpsertComicRequest, request: Request):
     # talking to a certifier-aware server, never its gate: an old server drops
     # the unknown key and 200s, so the gate has to be the read-side probe
     # (`GET /api/comics` returning a `certifier` key) BEFORE any write.
+    # BUI-1569: the stored price state, under the names `GET /api/comics` uses.
+    # `comic-fmv --record-decisions` sends it back, so a later save can tell
+    # whether the row changed since this write.
+    state = db.execute(
+        "SELECT provenance AS fmv_provenance, ceiling_cap AS fmv_ceiling_cap, "
+        "flag_reason AS fmv_flag_reason, notes AS fmv_notes, "
+        "comps AS fmv_comps, updated_at AS fmv_updated_at "
+        "FROM fmv WHERE id=?", (fmv_id,)
+    ).fetchone()
     return {
         **dict(row),
         "comic_id": comic_id,
         "fmv_id": fmv_id,
         "certifier": req.certifier,
         "label": req.label,
+        **(dict(state) if state is not None else {}),
     }
+
+
+@router.post("/api/comics/fmv-proposals")
+async def api_log_fmv_proposals(req: FmvProposalsRequest, request: Request):
+    """Save the user's curated caps on refused books and log every decision
+    (BUI-1569), all or nothing. One bad row 422s the whole call, and a stored
+    row that changed since the results file was made 409s it. Repeating a call
+    is safe: a log row identical to the item's latest is counted under
+    `duplicates`. Returns `{logged, duplicates, saved, restored}`."""
+    db = request.app.state.db
+    try:
+        answer = record_fmv_decisions(
+            db, proposals=[p.model_dump() for p in req.proposals],
+            run_id=req.run_id, saves=[s.model_dump() for s in req.saves])
+    except FmvCurationConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    for fmv_id in answer["saved"]:
+        try:
+            append_fmv_history(db, fmv_id)
+        except Exception:  # noqa: BLE001  # archive append must never fail the write
+            logger.exception(
+                "append_fmv_history failed for curated fmv_id=%s", fmv_id)
+    return answer
+
+
+@router.get("/api/comics/fmv-proposals")
+async def api_list_fmv_proposals(
+    request: Request, item_id: str | None = None,
+    limit: int = Query(default=500, ge=1, le=5000),
+):
+    """Logged proposals, newest first, each beside its auction's final price
+    (BUI-1569): `{count, proposals: [...]}`. An unknown price is null, with
+    `final_price_tried` naming the sources looked at. See
+    `list_fmv_proposals`."""
+    rows = list_fmv_proposals(request.app.state.db, item_id=item_id, limit=limit)
+    return {"count": len(rows), "proposals": rows}
 
 
 @router.post("/api/comics/comps")

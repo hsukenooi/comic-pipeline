@@ -19,6 +19,9 @@ from gixen_overlay.db import (
     FMV_LABEL_UNIVERSAL,
     FMV_LABELS,
     FMV_PRICING_BASES,
+    FMV_PROPOSAL_DECISIONS,
+    FMV_PROPOSAL_PATHS,
+    FMV_PROPOSAL_SOURCES,
     FMV_PROVENANCES,
 )
 
@@ -1132,6 +1135,103 @@ class CompsRestampRequest(BaseModel):
         if not v:
             raise ValueError("items must be a non-empty list")
         return v
+
+
+class FmvProposalItem(BaseModel):
+    """One decision on a refused book (BUI-1569). `apps/fmv`'s
+    `record_decisions` is the only producer. `max_bid` fields are null for a
+    Skip; the shape checks keep a log row from contradicting itself."""
+
+    item_id: str = Field(min_length=1)
+    comic_id: int | None = None
+    fmv_id: int | None = None
+    grade: float | None = None
+    certifier: str = FMV_CERTIFIER_NONE
+    label: str = FMV_LABEL_UNIVERSAL
+    flag_reason: str
+    path: str
+    source: str
+    proposed_max_bid: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    final_max_bid: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    decision: str
+    evidence: str | None = None
+
+    @field_validator("certifier", mode="before")
+    @classmethod
+    def _certifier(cls, v: Any) -> str:
+        return _coerce_certifier(v)
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _label(cls, v: Any) -> str:
+        return _coerce_label(v)
+
+    @model_validator(mode="after")
+    def _shape(self) -> "FmvProposalItem":
+        for name, value, allowed in (
+            ("flag_reason", self.flag_reason, FMV_FLAG_REASONS),
+            ("path", self.path, FMV_PROPOSAL_PATHS),
+            ("source", self.source, FMV_PROPOSAL_SOURCES),
+            ("decision", self.decision, FMV_PROPOSAL_DECISIONS),
+        ):
+            if value not in allowed:
+                raise ValueError(f"{name} must be one of: {', '.join(allowed)}")
+        if (self.path == "skip") != (self.proposed_max_bid is None):
+            raise ValueError("proposed_max_bid is null exactly when path is skip")
+        if self.decision == "skip" and self.final_max_bid is not None:
+            raise ValueError("a skip has no final_max_bid")
+        if self.decision == "change" and self.final_max_bid is None:
+            raise ValueError("a change needs a final_max_bid")
+        if (self.decision == "approve"
+                and self.final_max_bid != self.proposed_max_bid):
+            raise ValueError("an approve keeps the proposed number")
+        return self
+
+
+class FmvSeenState(BaseModel):
+    """The price state a results file was made from, as the API served it."""
+
+    provenance: str | None
+    ceiling_cap: float | None
+    flag_reason: str | None
+    notes: str | None
+    comps: int | None
+    updated_at: str = Field(min_length=1)
+
+
+class FmvCurationItem(BaseModel):
+    """The cap one refused row should hold now. A null `cap` is a skip: it
+    undoes a cap saved earlier under the same `run_id`, and nothing else.
+    `year` is the auction's year, null when it is unknown."""
+
+    fmv_id: int
+    cap: float | None = Field(gt=0, allow_inf_nan=False)
+    year: int | None = None
+    note: str | None = None
+    seen: FmvSeenState | None = None
+
+    @model_validator(mode="after")
+    def _shape(self) -> "FmvCurationItem":
+        if self.cap is not None and (not self.note or self.seen is None):
+            raise ValueError("a cap needs a note and the seen state")
+        return self
+
+
+class FmvProposalsRequest(BaseModel):
+    """POST /api/comics/fmv-proposals. `run_id` names the results file that
+    `saves` came from."""
+
+    proposals: list[FmvProposalItem] = Field(min_length=1, max_length=500)
+    run_id: str | None = Field(default=None, min_length=1)
+    saves: list[FmvCurationItem] = Field(default_factory=list, max_length=500)
+
+    @model_validator(mode="after")
+    def _saves(self) -> "FmvProposalsRequest":
+        if self.saves and self.run_id is None:
+            raise ValueError("saves need a run_id")
+        if len({s.fmv_id for s in self.saves}) != len(self.saves):
+            raise ValueError("one save per fmv_id")
+        return self
 
 
 class SlabWatchRequest(BaseModel):
