@@ -5028,10 +5028,11 @@ def _stitch(books: list[dict], cached: dict[int, dict],
             })
         elif i in skipped_hand:
             row = skipped_hand[i]
+            fmv = _fmv_from_db_row(row, book.get("grade_confidence"))
+            _apply_bin_rule(book, fmv)
             out.append({
                 "input": _input_summary(book),
-                "fmv": _apply_bin_rule(
-                    book, _fmv_from_db_row(row, book.get("grade_confidence"))),
+                "fmv": _withhold_unconfirmed_cap(book, row, fmv),
                 "comp_count_total": row.get("fmv_comps") or 0,
                 "queries_used": [],
                 "db_row": row,
@@ -5708,9 +5709,28 @@ _NO_CAP_WORDS = {
 OLD_CAP_DAYS = 30
 
 
+def _withhold_unconfirmed_cap(book: dict, row: dict, fmv: dict) -> dict:
+    """BUI-1569: offer a curated cap only for the volume it was saved for.
+
+    The proof is `fmv_curated_year`, the auction's year at save time. The
+    row's own `year` is no proof: the server stamps it on a yearless row when
+    any volume is priced at any grade. A missing year on either side, or a
+    server or row with none on record, withholds `max_bid`, so approving the
+    table cannot bid the cap; the user can still type a number. Curated PRICES
+    (low/high, the rows that predate `fmv_curations`) are untouched.
+    """
+    if fmv.get("pricing_basis") != _CEILING_BASIS or not fmv.get("flag_reason"):
+        return fmv
+    year = _coerce_year(book.get("year"))
+    if year is None or year != _coerce_year(row.get("fmv_curated_year")):
+        fmv["max_bid"] = None
+        fmv["cap_unconfirmed"] = True
+    return fmv
+
+
 def _curated_evidence(r: dict) -> tuple[str, bool]:
-    """`(words, old)` for a curated row: what was saved, how long ago, and
-    whether its year could not be checked against this auction's."""
+    """`(words, old)` for a curated row: what was saved, how long ago, and why
+    a cap is withheld (`_withhold_unconfirmed_cap`)."""
     fmv, db_row = r["fmv"], r.get("db_row") or {}
     if fmv.get("pricing_basis") == _CEILING_BASIS:
         words = f"curated cap of {_money_cell(fmv.get('ceiling_cap'))}"
@@ -5728,14 +5748,17 @@ def _curated_evidence(r: dict) -> tuple[str, bool]:
         old = True
         words += " saved on an unknown date"
     if old:
-        words += (f"; OLD, over {OLD_CAP_DAYS} days: re-price it with --force, "
-                  "or approve it as is")
-    stored = _coerce_year(db_row.get("year"))
-    if stored is None:
-        words += "; saved with no year, so check it is the same volume"
-    elif _coerce_year((r.get("input") or {}).get("year")) is None:
-        words += (f"; saved for the {stored} book, and this auction has no "
-                  "year, so check it is the same volume")
+        words += f"; OLD, over {OLD_CAP_DAYS} days: re-price it with --force"
+        if not fmv.get("cap_unconfirmed"):
+            words += ", or approve it as is"
+    if fmv.get("cap_unconfirmed"):
+        saved_for = _coerce_year(db_row.get("fmv_curated_year"))
+        words += ("; NOT OFFERED, its volume was never confirmed for this "
+                  "auction (saved " + (f"for the {saved_for} book"
+                                       if saved_for else "with no year"))
+        if _coerce_year((r.get("input") or {}).get("year")) is None:
+            words += ", and this auction has no year"
+        words += "): type a number to bid it"
     return words, old
 
 
@@ -5763,7 +5786,7 @@ def _build_proposal(r: dict) -> dict | None:
     old_cap = False
     if curated:
         why, old_cap = _curated_evidence(r)
-        if capped and cap is None:
+        if fmv.get("bin_listing"):
             why += "; Buy It Now listing, nothing to snipe"
     elif capped:
         sales = "sale" if c["rung_n"] == 1 else "sales"
@@ -5996,6 +6019,7 @@ def _print_table(rows: list[dict]) -> None:
                 # number on a refused row a snipe may use. Worded "cap" so it
                 # is never read as an FMV.
                 mb_str = ("BIN" if fmv.get("bin_listing")
+                          else "confirm" if fmv.get("cap_unconfirmed")
                           else f"{_money_cell(fmv.get('max_bid'))} cap")
             else:
                 mb_str = "manual"

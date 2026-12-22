@@ -215,9 +215,14 @@ def _saves(refused: dict[str, dict], verdicts: dict[str, dict]
                 "comics server (./scripts/deploy.sh), then re-run comic-fmv")
         saves.append({
             "fmv_id": fmv_id, "cap": verdicts[lowest]["final"],
+            # The auction's year, not the stored row's: it says which volume
+            # the user was looking at.
+            "year": fmv_runner._coerce_year(
+                (refused[lowest].get("input") or {}).get("year")),
             "note": _note(refused[lowest], verdicts[lowest], len(approved)),
             "seen": {k: newest.get(f"fmv_{k}")
-                     for k in ("provenance", "ceiling_cap", "updated_at")}})
+                     for k in ("provenance", "ceiling_cap", "flag_reason",
+                               "notes", "comps", "updated_at")}})
         numbers = [_money(verdicts[i]["final"]) for i in approved]
         if len(set(numbers)) > 1:
             lines.append(

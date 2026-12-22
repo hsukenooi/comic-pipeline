@@ -602,7 +602,9 @@ async def api_upsert_comic(req: UpsertComicRequest, request: Request):
     # whether the row changed since this write.
     state = db.execute(
         "SELECT provenance AS fmv_provenance, ceiling_cap AS fmv_ceiling_cap, "
-        "updated_at AS fmv_updated_at FROM fmv WHERE id=?", (fmv_id,)
+        "flag_reason AS fmv_flag_reason, notes AS fmv_notes, "
+        "comps AS fmv_comps, updated_at AS fmv_updated_at "
+        "FROM fmv WHERE id=?", (fmv_id,)
     ).fetchone()
     return {
         **dict(row),

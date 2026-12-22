@@ -223,7 +223,7 @@ Each brief line includes the internal `comic_id` (and `fmv_id`) returned by `POS
 - **Ceiling Cap** (`path: "ceiling_cap"`) – `proposal.max_bid` is a bid cap built from the sales above the target grade (0.60 x the median of the lowest grade at or above it, rounded down), not a fair value. A cap this low usually loses the auction. Never raise it, apply a bid rung to it, or show it as an FMV.
 - **Skip** (`path: "skip"`) – there is no number to propose, and `proposal.evidence` says why. Never derive one from the evidence, a Buy It Now ask, or the comp pool.
 
-"Curated" means a price the user set or approved outside the pricing math. `proposal.curated: true` means the cap was saved on an earlier run (`source: "skipped_hand_priced"`): the CLI reuses it and does not recompute it. It still needs approval for this auction. `proposal.old_cap: true` means it was saved more than 30 days ago. A normal run never replaces a curated cap, however old. To price such a book again:
+"Curated" means a price the user set or approved outside the pricing math. `proposal.curated: true` means the cap was saved on an earlier run (`source: "skipped_hand_priced"`): the CLI reuses it and does not recompute it. It still needs approval for this auction. A saved cap is offered only when it was saved for the same year as this auction. Otherwise the path is `skip`, and the evidence shows the cap with "NOT OFFERED, its volume was never confirmed". `proposal.old_cap: true` means it was saved more than 30 days ago. A normal run never replaces a curated cap, however old. To price such a book again:
 
 1. Run `comic-fmv --force` on a batch file that holds only that book. `--force` replaces every curated cap in its batch, so never use it on the full list.
 2. Re-run the full Step 3 command without `--force`, and use its new results and brief files from here on.
@@ -291,9 +291,10 @@ Clean-number rounding: $5 step below $50, $10 step from $50–$200, $25 step abo
 | 5 | Batman #227 (1970) | CGC 4.5 | ladder_non_monotone | Skip | — | the slab sales around this grade are out of order; exact=$700@2026-09-17; … |
 | 6 | Hulk #181 (1974) | 5.0 | too_wide | Ceiling Cap (curated) | $400 | curated cap of $400 saved 3 days ago (2026-12-19) |
 | 7 | X-Men #94 (1975) | 5.0 | one_sided | Ceiling Cap (curated, **old**) | $300 | curated cap of $300 saved 45 days ago (2026-11-07); OLD, over 30 days: … |
+| 8 | Fantastic Four #1 (1998) | 6.0 | one_sided | Skip (curated) | — | curated cap of $9000 saved 3 days ago (2026-12-19); NOT OFFERED, its volume was never confirmed for this auction (saved with no year): … |
 ```
 
-Put the year in every book name, because two volumes can share a title and issue number. If the evidence says to check the volume, ask the user to confirm it. When `proposal.old_cap` is true, write **old** in the Path cell and tell the user they can price the book again with `--force` (Step 3 has the steps) or approve the cap as is.
+Put the year in every book name, because two volumes can share a title and issue number. When the evidence says a saved cap is NOT OFFERED, show the row as `Skip (curated)` with `—` for the bid, and point it out. Approving the table skips it. Bidding it takes a typed number, recorded as a `change`, which also confirms the cap for this volume. When `proposal.old_cap` is true, write **old** in the Path cell and tell the user they can price the book again with `--force` (Step 3 has the steps) or approve the cap as is.
 
 The user approves the whole table or changes rows. Approving the table approves each cap shown and each Skip shown. A changed row takes the user's number or becomes a skip. Any refused book may take a typed number, including a slab or a `variant_dropped` book.
 

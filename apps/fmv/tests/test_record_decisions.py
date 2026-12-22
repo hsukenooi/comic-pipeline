@@ -36,7 +36,9 @@ def _row(item_id="1", fmv=None, source="fresh", **kw):
                      "year": 1970, "grade": 6.0},
            "fmv": copy.deepcopy(CAPPED if fmv is None else fmv),
            "db_row": {"id": 7, "fmv_provenance": "machine",
-                      "fmv_ceiling_cap": 60.0, "fmv_updated_at": WRITTEN},
+                      "fmv_ceiling_cap": 60.0, "fmv_updated_at": WRITTEN,
+                      "fmv_flag_reason": "one_sided", "fmv_notes": "n",
+                      "fmv_comps": 3},
            # One stored row per auction, unless a test says otherwise.
            "comic_id": 7, "fmv_id": 70 + int(item_id or 0), "run_id": "run",
            "source": source, **kw}
@@ -185,7 +187,9 @@ def test_every_kind_of_decision(record, server):
     (call,) = server.calls
     assert call["run_id"] == "run"
     seen = {"provenance": "machine", "ceiling_cap": 60.0,
+            "flag_reason": "one_sided", "notes": "n", "comps": 3,
             "updated_at": WRITTEN}
+    assert {x["year"] for x in call["saves"] if x["cap"]} == {1970}
     assert [(x["fmv_id"], x["cap"], x.get("seen")) for x in call["saves"]] == [
         (71, 60, seen), (72, 75, seen), (73, None, None), (74, None, None),
         (75, 20.5, seen)]

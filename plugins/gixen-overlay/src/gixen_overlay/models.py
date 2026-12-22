@@ -1193,15 +1193,20 @@ class FmvSeenState(BaseModel):
 
     provenance: str | None
     ceiling_cap: float | None
+    flag_reason: str | None
+    notes: str | None
+    comps: int | None
     updated_at: str = Field(min_length=1)
 
 
 class FmvCurationItem(BaseModel):
     """The cap one refused row should hold now. A null `cap` is a skip: it
-    undoes a cap saved earlier under the same `run_id`, and nothing else."""
+    undoes a cap saved earlier under the same `run_id`, and nothing else.
+    `year` is the auction's year, null when it is unknown."""
 
     fmv_id: int
     cap: float | None = Field(gt=0, allow_inf_nan=False)
+    year: int | None = None
     note: str | None = None
     seen: FmvSeenState | None = None
 
