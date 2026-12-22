@@ -393,12 +393,14 @@ def run(*, batch_path: str | None, out_path: str | None,
         grade_window: float | None = None,
         brief: bool = False,
         probe: bool = False,
-        books: list[dict] | None = None) -> list[dict]:
+        books: list[dict] | None = None,
+        announce_cap: bool = True) -> list[dict]:
     """Driver for `comic-fmv`. Exits with sys.exit on hard failures.
 
     Returns the stitched per-book result rows (the same list `--out` writes);
     the CLI ignores it. `books` (BUI-1080) supplies the batch in memory instead
-    of `batch_path`, for `run_unpriced_rerun`.
+    of `batch_path`, for `run_unpriced_rerun`, which also passes
+    `announce_cap=False` because it prints the ceiling-cap line itself.
 
     `probe` (BUI-1085) is the no-write mode: the same fetch and the same math
     as a normal run, but every comics-server write (fmv upsert, comic stub,
@@ -430,6 +432,9 @@ def run(*, batch_path: str | None, out_path: str | None,
     if not books:
         click.echo("Empty batch.", err=True)
         sys.exit(0)
+
+    if announce_cap:
+        _announce_ceiling_cap(quiet=quiet)
 
     # BUI-346: normalize each book's title at the handoff boundary, before
     # anything downstream (DB cache lookup, subprocess, DB upsert) sees it.
@@ -610,8 +615,8 @@ def run(*, batch_path: str | None, out_path: str | None,
             fresh_fmvs, books, server_url=server_url, force=force,
         )
 
-        # 3c'. BUI-1028: the ceiling cap, behind FMV_CEILING_CAP (default off:
-        # no row carries a `ceiling` candidate and this loop does nothing).
+        # 3c'. BUI-1028: the ceiling cap, on unless FMV_CEILING_CAP turns it
+        # off (then no row carries a `ceiling` candidate and this is a no-op).
         # After the rescue and the cross-check, for the same reason the
         # rescue's "never changes a priced book" rule exists: a row either tier
         # priced is not a refusal any more.
@@ -1359,12 +1364,25 @@ def _hand_price_candidates(server_url: str, book: dict, *,
 
 
 def _ceiling_cap_enabled() -> bool:
-    """BUI-1028: is the ceiling-cap rule on? `FMV_CEILING_CAP=1` (also
-    true/yes/on). Read on EVERY call, never cached, so flipping the env var
-    takes effect on the next run with no deploy. Unset or anything else means
-    OFF, and OFF is byte-identical to the pre-BUI-1028 output."""
-    return os.environ.get("FMV_CEILING_CAP", "").strip().lower() in (
-        "1", "true", "yes", "on")
+    """BUI-1028: is the ceiling-cap rule on? On by default (BUI-1567), so
+    every run caps the same books. `FMV_CEILING_CAP=0` (also false/no/off) is
+    the kill switch; unset, empty, or any other value means ON. Read on EVERY
+    call, never cached, so flipping the env var takes effect on the next run
+    with no deploy. OFF is byte-identical to the pre-BUI-1028 output."""
+    return os.environ.get("FMV_CEILING_CAP", "").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _announce_ceiling_cap(*, quiet: bool) -> None:
+    """BUI-1567: say on stderr whether this run caps refused books. Stderr
+    because stdout is JSON-Lines under --brief. Under `quiet`, only the OFF
+    state is worth a line."""
+    if not _ceiling_cap_enabled():
+        click.echo("ceiling cap: OFF (FMV_CEILING_CAP="
+                   f"{os.environ.get('FMV_CEILING_CAP', '')!r})", err=True)
+    elif not quiet:
+        click.echo(f"ceiling cap: on (factor "
+                   f"{fmv_math.CEILING_BID_FACTOR:.2f})", err=True)
 
 
 def _demote_empty_pool_flag_on_priced_row(server_url: str, inp: dict,
@@ -2821,13 +2839,13 @@ def _compute_and_upsert_one(result: dict, original_book: dict, *,
     fmv["variant_dropped"] = dropped_variant
     fmv["masthead_swapped_to"] = result.get("masthead_swapped_to")
     _demote_empty_pool_flag_on_priced_row(server_url, inp, fmv)
-    # BUI-1028: with the flag on, record the ceiling candidate for a raw
+    # BUI-1028: with the cap on, record the ceiling candidate for a raw
     # one_sided/too_wide refusal. Only RECORDED here: the cap is applied by
     # `_apply_ceiling_cap` AFTER the CGC-proxy rescue and cross-check have had
     # their say, so a book either of them prices is never capped instead. Never
     # for a `variant_dropped` book: its pool priced the BASE cover, and a cap
     # built off it is exactly the variant-blind number that flag withholds.
-    # With the flag off no key is added, so the result dict is unchanged.
+    # With the cap off no key is added, so the result dict is unchanged.
     if _ceiling_cap_enabled() and not dropped_variant:
         fmv["ceiling"] = fmv_math.ceiling_cap(
             pool_comps, target_grade, fmv.get("flag_reason"), grade_window)
@@ -6709,7 +6727,8 @@ def _fmt_counts(counts: dict[str, int]) -> str:
 
 
 def run_unpriced_rerun(*, server_url: str | None,
-                       max_requests: int | None = None) -> int:
+                       max_requests: int | None = None,
+                       quiet: bool = False) -> int:
     """Driver for `comic-fmv --unpriced-rerun` (BUI-1080). Returns the exit code.
 
     \b
@@ -6727,6 +6746,10 @@ def run_unpriced_rerun(*, server_url: str | None,
         click.echo("Error: COMICS_SERVER_URL must be set. --unpriced-rerun "
                    "reads and writes the comics server.", err=True)
         return 2
+
+    # BUI-1567: printed here, not by run() (which gets quiet=True below), so
+    # the job's log states the cap once even with nothing to re-price.
+    _announce_ceiling_cap(quiet=quiet)
 
     selected = _select_unpriced_rows(server_url)
     if selected is None:
@@ -6776,7 +6799,7 @@ def run_unpriced_rerun(*, server_url: str | None,
     try:
         final = run(batch_path=None, out_path=None, max_age_days=0.0,
                     force=False, quiet=True, server_url=server_url,
-                    books=[b for _, b in batch_rows])
+                    books=[b for _, b in batch_rows], announce_cap=False)
     except SystemExit as exc:
         failures.append(f"pricing run aborted (exit {exc.code})")
     except Exception as exc:  # noqa: BLE001 — unattended job: report, never crash

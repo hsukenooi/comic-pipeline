@@ -303,7 +303,7 @@ For an expensive pre-2000 book with too few raw sales, slab sales are often deep
 
 ### Ceiling cap
 
-Off by default, behind `FMV_CEILING_CAP=1`. It gives a refused book a deliberately low bid cap. The row stays flagged and `fmv_low`/`fmv_high` stay empty, so no report reads the cap as a price.
+On by default. Set `FMV_CEILING_CAP=0` to turn it off. It gives a refused book a deliberately low bid cap. The row stays flagged and `fmv_low`/`fmv_high` stay empty, so no report reads the cap as a price.
 
 ### Ledger advisory
 

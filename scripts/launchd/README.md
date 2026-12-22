@@ -61,8 +61,8 @@ Runs `comic-fmv --unpriced-rerun` on the 1st of the month at 10:00, after
 slab-watch-collect's 09:30. It re-runs the default pricing path (never
 `--force`, so hand-priced rows are skipped) over every unpriced row, oldest
 `updated_at` first, capped at `UNPRICED_RERUN_MAX_REQUESTS` books per run
-(default 150). It sets `FMV_CEILING_CAP=1` in the plist because launchd does
-not inherit shell exports; provider keys resolve through `ebay-sold-comps`
+(default 150). The ceiling cap is on by default in `comic-fmv`, so the plist
+sets nothing for it. Provider keys resolve through `ebay-sold-comps`
 exactly as for slab-watch-collect. The log prints BEFORE and AFTER counts
 (flagged by reason, capped). Heartbeat contract: `unpriced-rerun` in
 `docs/reference/job-heartbeat-contract.md`.

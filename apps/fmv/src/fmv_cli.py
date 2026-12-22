@@ -236,7 +236,8 @@ def cli(batch_path: str | None, out_path: str | None,
     # BUI-1080: a scheduled re-pricing run over the unpriced set; returns a
     # real exit code like --slab-watch-collect.
     if unpriced_rerun:
-        sys.exit(fmv_runner.run_unpriced_rerun(server_url=server_url))
+        sys.exit(fmv_runner.run_unpriced_rerun(server_url=server_url,
+                                                 quiet=quiet))
     fmv_runner.run(
         batch_path=batch_path,
         out_path=out_path,

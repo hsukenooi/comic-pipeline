@@ -221,7 +221,7 @@ class TestCli:
             res = CliRunner().invoke(
                 fmv_cli.cli, ["--unpriced-rerun", "--server-url", SERVER])
         assert res.exit_code == 1
-        drv.assert_called_once_with(server_url=SERVER)
+        drv.assert_called_once_with(server_url=SERVER, quiet=False)
 
     @pytest.mark.parametrize("other", ["--probe", "--sentinel-probe",
                                        "--slab-watch-collect"])
