@@ -3899,6 +3899,7 @@ def test_get_all_bids_response_shape_still_includes_pre_existing_fields(api):
         "seller", "local_snipe_at", "local_snipe_result", "gixen_vanished_at",
         "notes", "ebay_no_price_at", "group_changed_at",
         "ebay_bid_checked_at", "ebay_bid_status",  # BUI-1349
+        "prior_status",  # BUI-1562
     }
 
 
@@ -5791,3 +5792,19 @@ def test_api_bids_exposes_ebay_bid_audit_fields(api):
     assert rows["200000991"]["ebay_bid_status"] == "WINNING"
     assert rows["200000992"]["ebay_bid_checked_at"] is None
     assert rows["200000992"]["ebay_bid_status"] is None
+
+
+def test_api_bids_exposes_prior_status(api):
+    """BUI-1562: a tombstone keeps the status it overwrote, so a removed live
+    snipe reads differently from a swept win."""
+    _seed_bid_row("200000993", status="WON")
+    _seed_bid_row("200000994", status="PENDING")
+    conn = _dbconn()
+    from server import db as server_db
+    server_db.mark_bids_purged(conn, ["200000993"])
+    server_db.delete_bid(conn, "200000994")
+    conn.commit()
+    conn.close()
+    rows = {r["item_id"]: (r["status"], r["prior_status"]) for r in api.get("/api/bids").json()}
+    assert rows["200000993"] == ("REMOVED", "WON")
+    assert rows["200000994"] == ("REMOVED", "PENDING")

@@ -14,6 +14,7 @@ import slab_buttons as sb
 
 NOW = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
 ITEM = "111111111111"
+OTHER = "222222222222"  # another copy of the same book
 
 
 def press(uid, action="act", item=ITEM, text="Snipe $402", chat=42, message_id=7, markup=True):
@@ -49,6 +50,7 @@ class World:
         self.item = ebay_item()
         self.owned = {"match_status": "not_in_cache", "verdict": "Not in collection", "flags": []}
         self.owned_rc = self.list_rc = 0
+        self.bids = []  # GET /api/bids rows
         self.add_result = {"status": "added", "max_bid": 402.0}
         self.add_lands, self.add_rc, self.add_raises = True, 0, None
         self.server_down = self.telegram_down = self.replies_down = False
@@ -73,7 +75,9 @@ class World:
         if self.server_down:
             raise sa.SlabAlertError("GET failed")
         if path == "/api/comics/slab-alerts":
-            return {"copies": [self.row] if self.row else []}
+            return {"copies": [self.row, dict(self.row, item_id=OTHER)] if self.row else []}
+        if path == "/api/bids":
+            return [b for b in self.bids if b["item_id"] == params["item_id"]]
         assert path == "/api/comics/slab-watch"
         return {"items": self.books}
 
@@ -186,6 +190,72 @@ def test_removed_snipe_is_not_added_again(w):
     w.snipes.clear()
     w.go(press(6))
     assert len(w.adds) == 1
+    assert w.texts[-1] == ("This snipe was added earlier at $402 and isn't on Gixen now. "
+                           "Run /comic:buy.")
+
+
+def test_later_tap_with_an_unreadable_list_claims_nothing(w):
+    w.go(press(5))
+    w.list_rc = 1
+    w.go(press(6))
+    assert len(w.adds) == 1 and "could not be read" in w.texts[-1]
+
+
+def bid_row(status, id=1, **kw):
+    return {"id": id, "item_id": ITEM, "status": status, "max_bid": 402.0,
+            "winning_bid": None, "prior_status": None, **kw}
+
+
+@pytest.mark.parametrize("rows,blocked", [
+    ([bid_row("PENDING")], True),
+    ([bid_row("WON")], True),
+    ([bid_row("ENDED")], True),                               # result unknown
+    ([bid_row("ENDED", winning_bid=402.0)], True),            # a tie is not a loss
+    ([bid_row("REMOVED", prior_status="WON")], True),         # swept win, not collected yet
+    ([bid_row("REMOVED", prior_status="ENDED")], True),
+    ([bid_row("REMOVED")], True),                             # no record of what it was
+    ([], True),
+    ([bid_row("PENDING"), bid_row("LOST", id=2)], True),
+    ([bid_row("LOST")], False),
+    ([bid_row("FAILED")], False),
+    ([bid_row("ENDED", winning_bid=500.0)], False),
+    ([bid_row("REMOVED", prior_status="PENDING")], False),    # he removed it
+    ([bid_row("REMOVED", prior_status="LOST")], False),
+    ([bid_row("WON"), bid_row("LOST", id=2)], False),
+])
+@pytest.mark.parametrize("state", ["added", "uncertain"])
+def test_second_copy_waits_on_the_first(w, state, rows, blocked):
+    w.go(press(5))
+    saved = w.state()
+    assert saved["attempts"][ITEM]["comic_id"] == 7
+    saved["attempts"][ITEM]["state"] = state
+    w.state_path.write_text(json.dumps(saved))
+    w.bids = rows
+    w.go(press(6, item=OTHER))
+    assert len(w.adds) == (1 if blocked else 2)
+    if blocked:
+        assert "another copy" in w.texts[-1]
+        assert w.texts[-1].endswith("Run /comic:buy to bid on both.")
+    else:
+        assert w.texts[-1] == "Snipe added at $402"
+
+
+def test_two_copies_tapped_together_add_one(w):
+    w.bids = [bid_row("PENDING")]
+    w.go(press(5), press(6, item=OTHER))
+    assert [a["item_id"] for a in w.adds] == [ITEM]
+
+
+def test_unreadable_first_copy_refuses_and_another_book_does_not_block(w):
+    w.go(press(5))
+    w.bids = [{"item_id": ITEM}]  # malformed
+    w.go(press(6, item=OTHER))
+    assert len(w.adds) == 1 and "could not be checked" in w.texts[-1]
+    saved = w.state()
+    saved["attempts"][ITEM]["comic_id"] = 8
+    w.state_path.write_text(json.dumps(saved))
+    w.go(press(7, item=OTHER))
+    assert len(w.adds) == 2
 
 
 def test_replayed_update_adds_once(w):
@@ -334,7 +404,8 @@ def test_missing_row_and_old_server_row_add_nothing(w):
     w.go(press(5))
     w.row = None
     w.go(press(6))
-    assert w.adds == [] and len(w.replies) == 2
+    assert w.adds == [] and "no stored max bid" in w.texts[0]
+    assert "not on the comics server" in w.texts[1]
 
 
 def test_thousands_separator_on_the_button(w):

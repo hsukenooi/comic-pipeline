@@ -2828,6 +2828,9 @@ async def api_get_all_bids(item_id: str | None = None, snipe_group: int | None =
             "end_date_iso": item.get("auction_end_at"),
             "added_at": item.get("added_at"),
             "status": item["status"],
+            # BUI-1562: the status a tombstone overwrote (BUI-660), so a reader can
+            # tell a removed live snipe (PENDING) from a swept win or loss.
+            "prior_status": item.get("prior_status"),
             "status_mirror": item.get("status_mirror"),
             "winning_bid": item.get("winning_bid"),
             "seller": item.get("seller"),

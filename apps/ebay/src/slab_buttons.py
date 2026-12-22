@@ -25,6 +25,14 @@ again: a crash, a timeout, or an unclear failure is settled by reading
 result that proves nothing reached Gixen (a policy block, a server that was down
 before the add, a row rejected before the network) clears the record.
 
+The cost: when Gixen definitely rejects an add, `add-batch` reports the same
+`failed` it reports for a lost response, so the reply says uncertain and that
+item's button never adds again. Run /comic:buy for it.
+
+One copy per book: a tap is refused while an earlier tap's snipe on another copy
+(same `comic_id`) is live, uncertain, won, or ended with an unknown result. A
+lost or removed copy does not block. /comic:buy can bid on both.
+
 `--dry-run` runs the read-only checks and prints the outcome. It adds nothing,
 sends nothing, writes nothing, and sends no offset, so no tap is confirmed.
 
@@ -371,7 +379,10 @@ class Buttons:
 
     def find_snipe(self, item_id: str) -> dict | None:
         """This item's row in `gixen list`, or None. Raises Refused when the
-        list cannot be read, which never means "no snipe"."""
+        command fails. The rows come from the comics server's database: when the
+        server cannot pull from Gixen it still answers, with its last state. So
+        a snipe added on gixen.com, or an add whose response was lost, can be
+        missing here. None is not proof that Gixen has nothing."""
         rc, out, err = self.call(["gixen", "list", "--json"], CHECK_TIMEOUT)
         if rc != 0:
             raise Refused(f"the Gixen snipe list could not be read ({last_error_line(err)})")
@@ -382,6 +393,35 @@ class Buttons:
             raise Refused("the Gixen snipe list was unreadable") from e
         # Newest first; a live row outranks the history of an earlier snipe.
         return next((r for r in mine if r.get("status") == "PENDING"), mine[0] if mine else None)
+
+    def check_other_copies(self, item_id: str, comic_id: Any) -> None:
+        """Refuse when an earlier tap may still win, or has won, another copy
+        of this book. A win reaches the collection days later, so the ownership
+        check alone does not catch it."""
+        for other, attempt in self.state["attempts"].items():
+            if other == item_id or attempt.get("comic_id") != comic_id:
+                continue
+            try:
+                rows = sa._get(self.base, "/api/bids", {"item_id": other})
+                rows = sorted(rows, key=lambda r: (r["status"] == "PENDING", r["id"]))
+                bid = rows[-1] if rows else {}
+                status = bid.get("status")
+                if status in ("REMOVED", "PURGED"):  # PENDING before: he removed it
+                    before = bid.get("prior_status")
+                    status = "REMOVED" if before == "PENDING" else before
+                paid = bid.get("winning_bid")
+                outbid = (status == "ENDED" and paid is not None
+                          and float(paid) > float(bid["max_bid"]))
+            except (sa.SlabAlertError, ValueError, KeyError, TypeError, AttributeError) as e:
+                print(f"error: {e}", file=sys.stderr)
+                raise Refused("your snipe on another copy of this book "
+                              "could not be checked") from e
+            if status in ("LOST", "FAILED", "REMOVED") or outbid:
+                continue
+            what = {"PENDING": "you already have", "WON": "you won"}.get(
+                status, "you may already have")
+            raise Refused(f"{what} a {money(attempt['max_bid'])} snipe on another copy of "
+                          f"this book (item {other})", then="Run /comic:buy to bid on both.")
 
     # --- the add -----------------------------------------------------------
 
@@ -417,7 +457,8 @@ class Buttons:
 
     def add(self, item_id: str, bid: int, row: dict, item: dict) -> str:
         attempts = self.state["attempts"]
-        attempts[item_id] = {"state": "started", "max_bid": bid, "at": self.now().isoformat()}
+        attempts[item_id] = {"state": "started", "max_bid": bid, "at": self.now().isoformat(),
+                             "comic_id": row.get("comic_id")}
         try:
             self.save()  # durable before the add starts
         except BaseException:
@@ -466,6 +507,9 @@ class Buttons:
         attempt = self.state["attempts"].get(item_id)
         if attempt:
             if attempt["state"] == "added":
+                if self.find_snipe(item_id) is None:
+                    return (f"This snipe was added earlier at {money(attempt['max_bid'])} "
+                            f"and isn't on Gixen now. {BUY}")
                 return f"Snipe already added at {money(attempt['max_bid'])}"
             if self.dry_run:
                 return "An earlier add is unsettled; a live run would check gixen list"
@@ -481,6 +525,7 @@ class Buttons:
         if existing is not None:
             raise Refused(f"Gixen already has a snipe for this item at "
                           f"{existing.get('max_bid')} ({existing.get('status')})", then="")
+        self.check_other_copies(item_id, row.get("comic_id"))
         if self.dry_run:
             return f"Would add a snipe at {money(bid)}"
         return self.add(item_id, bid, row, item)
