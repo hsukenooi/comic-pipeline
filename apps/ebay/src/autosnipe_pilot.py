@@ -47,6 +47,7 @@ import slab_deals
 from autosnipe import (LANDED, YEAR, Autosnipe, Book, last_error_line, lot_prose, money, parse_time,
                        snipe_books)
 from condition_defects import grade_value
+from ebay_fetch import usd_price
 
 SPACING = timedelta(minutes=60)     # between two pilot auctions, and before a result is trusted
 CONFIRM_WAIT = timedelta(days=2)    # a win eBay's check has not reached by then counts as won
@@ -436,7 +437,7 @@ class Pilot:
                  if b.item_id not in {str(r["item_id"]) for r in self.rows}]
         for item in self.search(f"{self.series} {self.issue}"):
             iid, title = str(item.get("item_id")), item.get("title") or ""
-            end, price = parse_time(item.get("end_date_iso")), slab_deals._price(item)
+            end, price = parse_time(item.get("end_date_iso")), usd_price(item)
             if iid in known:
                 self.count("already seen")
                 continue
@@ -467,8 +468,7 @@ class Pilot:
                 break
             item = self.fetch([iid]).get(iid)
             if item:
-                # Text such as "$41.29". Only a dollar price is comparable.
-                got[iid] = {**item, "current_price": slab_deals._price(item)}
+                got[iid] = item
         return got
 
     def screen(self, books, live):

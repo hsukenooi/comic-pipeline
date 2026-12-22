@@ -32,7 +32,7 @@ import requests
 
 import grade_tokens
 from comic_identity import should_reject
-from ebay_fetch import get_token, load_config, search_by_keyword
+from ebay_fetch import get_token, load_config, search_by_keyword, usd_price
 from seller_scan import _server_base
 
 DEFAULT_SHORTLIST = 3
@@ -159,17 +159,6 @@ def _health_gate(base: str) -> None:
 # --- Step 2: active listings ----------------------------------------------
 
 
-def _price(item: dict) -> float | None:
-    """USD price of a parsed itemSummary, or None (no currency blending)."""
-    raw = item.get("current_price")
-    if not isinstance(raw, str) or not raw.startswith("$"):
-        return None
-    try:
-        return float(raw[1:].replace(",", ""))
-    except ValueError:
-        return None
-
-
 def _squash(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
@@ -224,7 +213,7 @@ def classify_listing(item: dict, *, title: str, issue: str,
             text, title, issue,
             release_year=str(year) if year else None, include_graded=True):
         return None, "rejected"
-    price = _price(item)
+    price = usd_price(item)
     if price is None:
         return None, "no_usd_price"
     return {

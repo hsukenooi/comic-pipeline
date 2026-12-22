@@ -73,6 +73,7 @@ from pathlib import Path
 
 from condition_defects import (DEFECT_LABELS, GRADE_FLOOR, GRADE_FLOOR_CODE, below_grade_floor,
                                grade_value)
+from ebay_fetch import usd_price
 
 CONFIG_DEFAULT = Path.home() / ".config" / "comic-autosnipe" / "env"
 DEFAULTS = {
@@ -470,11 +471,8 @@ class Book:
 
     @property
     def price(self):
-        p = self.listing.get("current_price")
-        try:
-            return float(p) if p is not None else None
-        except (TypeError, ValueError):
-            return None
+        """The current bid in dollars, or None when unknown."""
+        return usd_price(self.listing)
 
     def as_json(self):
         return {"item_id": self.item_id, "name": self.name, "url": self.url,

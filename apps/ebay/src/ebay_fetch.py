@@ -1531,23 +1531,22 @@ def search_by_keyword(keyword, token, base_url, *, max_results=500, buying_optio
 # listing as the row's own identity.
 
 
-def _parse_active_ask_price(item: dict) -> "float | None":
-    """The numeric USD price of a parsed itemSummary (BUI-954), or None.
+def usd_price(item: dict) -> "float | None":
+    """The USD price of a parse_item() or parse_item_summary() dict, else None.
 
-    `parse_item_summary` already formats `current_price` as a currency-symbol
-    string (`"$25.00"` for USD, `"GBP 25.00"` otherwise — see its docstring).
-    Only a `$`-prefixed price is accepted: a display-only ceiling must not
-    blend currencies (the same posture BUI-675's raw-comp currency gate
-    takes), and there is no FX conversion here to make a non-USD number
-    comparable.
+    Both format `current_price` as text: "$25.00" for USD, and "GBP 25.00"
+    otherwise. Thousands commas are read too. There is no FX conversion here, so a non-USD price is
+    unknown, not a dollar amount. So is "$0.00", which is how both write a
+    price eBay did not send.
     """
     raw = item.get("current_price")
     if not isinstance(raw, str) or not raw.startswith("$"):
         return None
     try:
-        return float(raw[1:].replace(",", ""))
+        value = float(raw[1:].replace(",", ""))
     except ValueError:
         return None
+    return value if 0 < value < float("inf") else None
 
 
 def _title_matches_ask_identity(title: str, *, grade: float,
@@ -1634,7 +1633,7 @@ def search_active_asks(keyword, token, base_url, *, grade, certifier=None,
         if not _title_matches_ask_identity(title, grade=grade,
                                            certifier=certifier, label=label):
             continue
-        price = _parse_active_ask_price(item)
+        price = usd_price(item)
         if price is not None:
             prices.append(price)
     if not prices:
