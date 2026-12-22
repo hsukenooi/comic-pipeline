@@ -49,12 +49,15 @@ class Fake:
         if argv[:2] == ["ebay-watchlist", "--record"]:
             return 0, "", ""
         if argv[:2] == ["gixen", "list"]:
-            return 0, json.dumps([{"item_id": s} for s in self.snipes]), ""
+            return 0, json.dumps([s if isinstance(s, dict) else {"item_id": s}
+                                  for s in self.snipes]), ""
         if argv[:3] == ["locg", "collection", "check-batch"]:
             items = json.loads(Path(argv[3]).read_text())["items"]
             res = [{"series": i["series"], "issue": i["issue"],
                     "match_status": "not_in_cache", "verdict": "❌ Not in collection",
-                    "flags": [], **self.collection.get(i["issue"], {})} for i in items]
+                    "flags": [], **self.collection.get(i["issue"], {}),
+                    **({} if "year" in i else self.collection.get((i["issue"], "undated"), {}))}
+                   for i in items]
             return 0, json.dumps({"results": res}), ""
         if argv[0] == "grade-photos":
             wd = Path(argv[argv.index("--workdir") + 1])
@@ -80,6 +83,7 @@ class Fake:
         if argv[:2] == ["gixen", "build-batch"]:
             Path(argv[argv.index("--out") + 1]).write_text("[]")
             self.working_list = json.loads(Path(argv[3]).read_text())
+            self.brief = autosnipe.json_lines(Path(argv[2]).read_text())
             return 0, "", ""
         if argv[:2] == ["gixen", "add-batch"]:
             rows = [{"item_id": w["item_id"], "status": self.add_status} for w in self.working_list]
@@ -568,3 +572,276 @@ def test_identify_skips_read_plainly(tmp_path, title, words):
     s = make(Fake(watch("1"), {"1": listing("1", title)}), tmp_path)
     s.execute()
     assert words in format_message(s)
+
+
+# ---------- lots (BUI-1559) ----------
+
+LOT_TITLE = "Amazing Spider-Man #1-4 lot VF (1985)"
+
+
+def lot_listing(iid="9", title=LOT_TITLE, *, published="1985", **extra):
+    specifics = {"Publisher": "Marvel", **({"Publication Year": published} if published else {})}
+    return listing(iid, title, grade=extra.pop("grade", "VF"), item_specifics=specifics, **extra)
+
+
+def run_lot(tmp_path, item=None, cfg=None, **fake_kw):
+    fake = Fake(watch("9"), {"9": item or lot_listing()}, **fake_kw)
+    s = make(fake, tmp_path, **(cfg or {}))
+    s.execute()
+    return s, fake, by_id(s)["9"]
+
+
+def test_priced_lot_builds_one_snipe(tmp_path):
+    s, fake, b = run_lot(tmp_path, collection={"2": {"match_status": "in_collection"}})
+    assert not b.skip, b.skip
+    # 0.85 x (3 unowned x $40) = $102.
+    assert b.fmv["max_bid"] == 102 and b.owned == ["2"]
+    assert [w["item_id"] for w in fake.working_list] == ["9"]
+    assert [r for r in fake.brief if r["item_id"] == "9"] == [
+        {"item_id": "9", "comic_id": None, "max_bid": 102, "flag_reason": None}]
+    sent = json.loads((tmp_path / "fmv_in.json").read_text())
+    assert [r["item_id"] for r in sent] == ["lot:9:1", "lot:9:3", "lot:9:4"]
+    assert all(r["year"] == 1985 and r["grade"] == "VF" for r in sent)
+    msg = format_message(s)
+    assert "Lot of 4: Amazing Spider-Man #1, #2, #3, #4 (1985)" in msg and "you own #2" in msg
+    assert not any(c[0] == "grade-seats" for c in fake.calls)
+
+
+@pytest.mark.parametrize("row", [
+    {"flag_reason": "too_wide"}, {"source": "ledger-advisory"}, {"source": "skipped_lookup_error"},
+    {"max_bid": None}, {"comic_id": None},
+])
+def test_lot_with_one_unpriced_book_is_skipped(tmp_path, row):
+    _, fake, b = run_lot(tmp_path, fmv={"lot:9:3": row})
+    assert b.skip_code in ("needs_manual", "no_price") and "#3" in b.skip
+    assert not any(c[:2] == ["gixen", "add-batch"] for c in fake.calls)
+
+
+@pytest.mark.parametrize("owned,code", [(["1"], None), (["1", "2"], "lot_owned")])
+def test_lot_owned_half_boundary(tmp_path, owned, code):
+    _, _, b = run_lot(tmp_path, collection={n: {"match_status": "in_collection"} for n in owned})
+    assert b.skip_code == code
+
+
+@pytest.mark.parametrize("key,verdict,code", [
+    ("2", {"match_status": "ambiguous_cross_volume"}, "maybe_owned"),
+    ("2", {"flags": ["Pattern A"]}, "maybe_owned"),
+    ("2", {"match_status": "in_collection", "flags": ["printing"]}, "maybe_owned"),
+    ("2", {"verdict": "Not in cache (cache 20 days stale)"}, "collection_stale"),
+    (("2", "undated"), {"match_status": "in_collection"}, "maybe_owned"),
+])
+def test_lot_uncertain_collection_verdict_skips(tmp_path, key, verdict, code):
+    _, _, b = run_lot(tmp_path, collection={key: verdict})
+    assert b.skip_code == code
+
+
+@pytest.mark.parametrize("title,extra,code", [
+    ("Amazing Spider-Man #1-13 lot VF (1985)", {}, "lot_size"),
+    ("Lot of 5 Amazing Spider-Man #1-4 VF (1985)", {}, "lot_count"),
+    ("Amazing Spider-Man #1-4 VF (1985) 6 comics", {}, "lot_count"),
+    ("Amazing Spider-Man #1, 2, 2 lot VF (1985)", {}, "lot"),
+    ("Amazing Spider-Man 1-4 lot VF (1985)", {}, "lot"),
+    ("Amazing Spider-Man #1-4 + Venom #1 lot VF (1985)", {}, "lot"),
+    ("Amazing Spider-Man & Venom #1-4 lot VF (1985)", {}, "lot"),
+    ("Amazing Spider-Man #1-4 lot you pick VF (1985)", {}, "lot"),
+    ("Amazing Spider-Man comic lot VF (1985)", {}, "lot"),
+    ("Amazing Spider-Man #1-4 lot VF (1985)", {"grade": None}, "lot_grade"),
+    ("Amazing Spider-Man #1-4 lot VG to FN (1985)", {"grade": "FN"}, "lot_grade"),
+    ("Amazing Spider-Man #1-4 lot VG-FN (1985)", {"grade": "FN"}, "lot_grade"),
+    ("Amazing Spider-Man #1-4 lot mixed grades (1985)", {}, "lot_grade"),
+    ("Amazing Spider-Man #1-4 lot VF", {"cover_year": None}, "lot_year"),
+    ("Amazing Spider-Man #1-4 lot VF 1963 1999", {"cover_year": None}, "lot_year"),
+    (LOT_TITLE, {"certifier": "cgc"}, "slab"),
+    (LOT_TITLE, {"condition_defects": [{"code": "rust", "phrase": "rust"}]}, "seller_defect"),
+])
+def test_lot_gates(tmp_path, title, extra, code):
+    _, fake, b = run_lot(tmp_path, lot_listing(title=title, **extra))
+    assert b.skip_code == code, b.skip
+    assert not any(c[:2] == ["gixen", "add-batch"] for c in fake.calls)
+
+
+def test_lot_current_bid_and_spend_cap_apply_to_the_whole_lot(tmp_path):
+    _, _, b = run_lot(tmp_path, lot_listing(price=136.0))  # max bid is $136
+    assert b.skip_code == "over_max"
+    _, _, b = run_lot(tmp_path, cfg={"AUTOSNIPE_SPEND_CAP": 135})
+    assert b.skip_code == "spend_cap"
+
+
+@pytest.mark.parametrize("lot_hours,single_hours,dropped", [(24, 48, "1"), (48, 24, "9")])
+def test_mixed_batch_keeps_one_snipe_per_book(tmp_path, lot_hours, single_hours, dropped):
+    w = watch("9", hours=lot_hours) + watch("1", hours=single_hours) + watch("2")
+    fake = Fake(w, {"9": lot_listing(hours=lot_hours),
+                    "1": listing("1", "The Amazing Spider-Man #3 (1985)", hours=single_hours),
+                    "2": listing("2", "X-Men #141 (1981)")})
+    s = make(fake, tmp_path)
+    s.execute()
+    assert by_id(s)[dropped].skip_code == "duplicate"
+    assert sorted(x["item_id"] for x in fake.working_list) == sorted({"1", "2", "9"} - {dropped})
+    assert sum(c[0] == "comic-fmv" for c in fake.calls) == 1
+
+
+PLAIN = "Amazing Spider-Man #298-300 Lot of 3 VF 1988"
+
+
+def plain_lot(title=PLAIN, **extra):
+    extra.setdefault("published", "1988")
+    extra.setdefault("cover_year", None)
+    return lot_listing(title=title, **extra)
+
+
+@pytest.mark.parametrize("title,extra", [
+    (PLAIN, {}),
+    (PLAIN, {"published": None}),
+    ("Marvel Amazing Spider-Man #298-300 Bronze Age Key Comics Lot VF 8.0 (1988)", {"grade": "VF"}),
+    (PLAIN, {"condition_description": "All three are VF."}),
+])
+def test_plain_lot_still_prices(tmp_path, title, extra):
+    _, _, b = run_lot(tmp_path, plain_lot(title, **extra))
+    assert not b.skip, b.skip
+
+
+@pytest.mark.parametrize("title,extra", [
+    ("Incredible Hulk #180-182 (no 181) VG lot 1974", {"grade": "VG", "published": "1974"}),
+    ("Incredible Hulk #180-182 without 181 VG lot 1974", {"grade": "VG", "published": "1974"}),
+    ("Amazing Spider-Man #298-300 (300 not included) VF 1988 lot", {}),
+    ("ASM #298-300 Lot F-NM 1988", {"grade": "NM"}),
+    ("ASM #298-300 Lot G-VF 1988", {}),
+    ("ASM #298-300 Lot F to VF 1988", {}),
+    ("ASM #298-300 Lot VF 1988 300 is F", {}),
+    ("ASM #298-300 Lot VF, G 1988", {}),
+    ("ASM #298-300 Lot NM G+ 1988", {"grade": "NM"}),
+    ("ASM #298-300 Lot F/VF 1988", {}),
+    ("Amazing Spider-Man (1963) #1-4 lot NM", {"grade": "NM", "published": "2018"}),
+    ("Amazing Spider-Man (1963) #300-302 lot VF", {}),
+    ("Amazing Spider-Man (1963) #300-302 lot VF", {"published": None}),
+    ("Amazing Spider-Man #1-3 Annual lot VF 1964", {"published": "1964"}),
+    ("X-Men Annuals #3-5 lot VF 1988", {}),
+    ("X-Men Specials #3-5 lot VF 1988", {}),
+    ("Lot VF 1988 Amazing Spider-Man #298-300",
+     {"condition_description": "Grades range from GD to VF. #300 is a 4.0"}),
+    (PLAIN, {"description_snippet": "#300 is a 4.0"}),
+    (PLAIN, {"condition_description": "Ranges GD to VF"}),
+    (PLAIN, {"description_snippet": "#299 is only good."}),
+    (PLAIN, {"description_snippet": "#300 not included."}),
+    ("Marvel Milestone Editions X-Men #1-3 lot VF 1991", {"published": "1991"}),
+    ("JC Penney Amazing Spider-Man #298-300 lot VF 1988", {}),
+    ("Amazing Spider-Man #298-300 Mexican lot VF 1988", {}),
+    ("Amazing Spider-Man #298-300 covers only lot VF 1988", {}),
+    ("Amazing Spider-Man #298-300 lot VF 1988 water damaged", {}),
+])
+def test_lot_that_cannot_be_read_for_certain_is_skipped(tmp_path, title, extra):
+    _, fake, b = run_lot(tmp_path, plain_lot(title, **extra))
+    assert b.skip
+    assert not any(c[:2] == ["gixen", "add-batch"] for c in fake.calls)
+
+
+@pytest.mark.parametrize("single,lot_title,dup", [
+    ("Wolverine #1 (1982)", "Wolverine Limited Series #1-4 lot VF 1982", True),
+    ("Secret Wars #8 (1984)", "Marvel Super Heroes Secret Wars #8-10 lot VF 1984", True),
+    ("Wolverine #1 (1988)", "Wolverine Limited Series #1-4 lot VF 1982", False),
+    ("Thor #1 (1982)", "Wolverine Limited Series #1-4 lot VF 1982", False),
+])
+def test_same_run_overlap_in_one_night(tmp_path, single, lot_title, dup):
+    year = single[-5:-1]
+    fake = Fake(watch("1", hours=24) + watch("9"),
+                {"1": listing("1", single, hours=24, cover_year=int(year)),
+                 "9": lot_listing(title=lot_title, published=lot_title[-4:], cover_year=None)})
+    s = make(fake, tmp_path)
+    s.execute()
+    assert not by_id(s)["1"].skip
+    assert (by_id(s)["9"].skip_code == "duplicate") is dup, by_id(s)["9"].skip
+
+
+@pytest.mark.parametrize("status,dup", [("PENDING", True), ("WON", True), ("LOST", False)])
+def test_lot_overlapping_an_existing_snipe_is_skipped(tmp_path, status, dup):
+    snipes = [{"item_id": "77", "title": "Amazing Spider-Man #300 (1988) VF", "status": status}]
+    _, _, b = run_lot(tmp_path, plain_lot(), snipes=snipes)
+    assert (b.skip_code == "duplicate") is dup
+
+
+@pytest.mark.parametrize("add_status,dup", [("added", True), ("indeterminate", True), ("failed", False)])
+def test_later_run_never_bids_again_on_a_sniped_lot_book(tmp_path, add_status, dup):
+    run_lot(tmp_path, plain_lot(), add_status=add_status)
+    fake = Fake(watch("1"), {"1": listing("1", "Amazing Spider-Man #300 (1988)", cover_year=1988)})
+    s = make(fake, tmp_path)
+    s.execute()
+    assert (by_id(s)["1"].skip_code == "duplicate") is dup
+
+
+def test_unreadable_lots_file_stops_the_run(tmp_path):
+    (tmp_path / "lots.json").write_text("{nope")
+    with pytest.raises(autosnipe.RunError, match="sniped lots"):
+        run_lot(tmp_path, plain_lot())
+
+
+# The seller's text outside the title is read too (BUI-1559).
+CLEAN_BODY = (
+    "Up for auction is a lot of 3 comics: Amazing Spider-Man #298, #299 and #300, all VF. "
+    "Please see the photos for condition. Each comic ships bagged and boarded in a sturdy box. "
+    "Shipping is $5.00 and we combine shipping. Returns accepted within 30 days. "
+    "Check out our other listings! All sales final, good luck bidding and have a good day.")
+
+
+@pytest.mark.parametrize("field", ["description_text", "condition_description",
+                                   "description_snippet"])
+def test_lot_with_a_clean_body_still_prices(tmp_path, field):
+    _, _, b = run_lot(tmp_path, plain_lot(**{field: CLEAN_BODY}))
+    assert not b.skip, b.skip
+
+
+@pytest.mark.parametrize("note", [
+    "Issue 299 is not included", "grades: 298 VF, 299 VG", "grades: 298 vf, 299 vg",
+    "Does not include issue 299", "These are reprints", "Facsimile editions",
+    "issue 299 has no cover", "Covers only", "Mexican editions", "Grades vary",
+    "Lot has 2 comics", "Price is for each comic", "2nd print", "You get two books",
+    "Includes #298 and #301", "Books are in good condition", "299 is a 6.0",
+    "These have been trimmed", "Low grade copies",
+    "299 not incl.", "Only 298 and 300", "298 and 300 only", "299 is a reader",
+    "299 is NOT in this lot", "You will receive one comic", "299 lacks the centerfold",
+    "Doesn't include 299", "299 isn’t in this lot",
+])
+@pytest.mark.parametrize("field", ["description_text", "condition_description",
+                                   "description_snippet"])
+def test_lot_whose_text_disagrees_is_skipped(tmp_path, field, note):
+    _, fake, b = run_lot(tmp_path, plain_lot(**{field: note}))
+    assert b.skip_code in {"lot_words", "lot_grade", "lot_count"}, b.skip
+    assert not any(c[:2] == ["gixen", "add-batch"] for c in fake.calls)
+
+
+def test_lot_with_cut_off_text_is_skipped(tmp_path):
+    _, _, b = run_lot(tmp_path, plain_lot(description_text=CLEAN_BODY, text_truncated=True))
+    assert b.skip_code == "lot_words"
+
+
+@pytest.mark.parametrize("word", [
+    "Replica", "Restored", "Trimmed", "Dutch", "Low Grade", "Coverless", "Reproduction",
+    "Japanese", "Color Touch", "Damaged",
+])
+def test_lot_condition_word_before_the_issues_is_skipped(tmp_path, word):
+    title = f"{word} Amazing Spider-Man #298-300 lot VF 1988"
+    _, fake, b = run_lot(tmp_path, plain_lot(title))
+    assert b.skip
+    assert not any(c[:2] == ["gixen", "add-batch"] for c in fake.calls)
+
+
+def test_a_decimal_grade_before_lot_is_not_a_count(tmp_path):
+    _, _, b = run_lot(tmp_path, plain_lot("Amazing Spider-Man #298-300 8.5 Lot 1988", grade="8.5"))
+    assert not b.skip, b.skip
+
+
+def test_single_book_ignores_the_body(tmp_path):
+    item = listing("9", "Amazing Spider-Man #300 (1988)",
+                   description_text="Reprint. Grades vary. #1 seller.")
+    _, _, b = run_lot(tmp_path, item)
+    assert not b.skip, b.skip
+
+
+def test_body_text_is_opt_in_and_bounded():
+    import ebay_fetch
+    data = {"itemId": "v1|1|0", "title": "X", "description": "<p>Issue &amp; more</p>"}
+    assert "description_text" not in ebay_fetch.parse_item(data)
+    parsed = ebay_fetch.parse_item(data, with_body=True)
+    assert (parsed["description_text"], parsed["text_truncated"]) == ("Issue & more", False)
+    for key in ("description", "conditionDescription"):
+        long = {**data, key: "a " * ebay_fetch.BODY_TEXT_MAX}
+        assert ebay_fetch.parse_item(long, with_body=True)["text_truncated"]
