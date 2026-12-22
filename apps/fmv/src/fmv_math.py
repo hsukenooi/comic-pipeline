@@ -778,6 +778,28 @@ def median_bid_cap(median: float | None, fmv_high: float | None,
     return min(clean_round(MEDIAN_BID_FACTOR * median), int(fmv_high))
 
 
+# ─── Wish-list tier floor (BUI-1497) ─────────────────────────────────────────
+
+# Tiers whose bid never drops below BASE_BID_FACTOR x fmv_high for thin comps.
+FLOORED_WISH_TIERS = ("must_have", "want")
+
+
+def wish_tier_floor(wish_tier: object, fmv_high: float | None,
+                    grade_confidence: object) -> int | None:
+    """The minimum bid a wanted book gets, or None when no floor applies.
+
+    The floor undoes a cut made for thin comps, or a median below it. It never
+    undoes a cut made because the photos don't support the grade, so a shaky
+    `grade_confidence` gets no floor. Passing "HIGH" comps to `bid_factor`
+    isolates that photo cut.
+    """
+    if wish_tier not in FLOORED_WISH_TIERS or fmv_high is None:
+        return None
+    if bid_factor("HIGH", grade_confidence) < BASE_BID_FACTOR:  # type: ignore[arg-type]
+        return None
+    return min(clean_round(BASE_BID_FACTOR * fmv_high), int(fmv_high))
+
+
 # ─── Sold-comp ceiling cap (BUI-1028) ─────────────────────────────────────────
 #
 # A raw `one_sided` / `too_wide` refusal whose pool still holds at least two

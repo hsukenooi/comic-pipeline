@@ -642,6 +642,8 @@ def run(*, batch_path: str | None, out_path: str | None,
     final = _stitch(books, cached, fresh_fmvs, skipped_hand,
                     skipped_lookup_error, skipped_rejected,
                     schema_mismatch, listing_title)
+    for row in final:
+        _apply_wish_tier_floor(row)
 
     if not quiet:
         _print_table(final)
@@ -4866,6 +4868,29 @@ def _build_notes(fmv: dict) -> str:
 
 # ─── Step 4 — Stitch + present ────────────────────────────────────────────────
 
+def _apply_wish_tier_floor(row: dict) -> None:
+    """Raise a wanted raw book's max bid to its tier floor (BUI-1497).
+
+    Runs on the stitched rows, after every write, so the stored FMV stays
+    tier-blind and a cached row bids what a fresh one does. `default_max_bid`
+    keeps the un-floored bid and is set only when the floor raised it. Refused,
+    advisory, certified, and CGC-proxy rows are left alone: they have no raw
+    band of their own for a floor to stand on.
+    """
+    fmv = row.get("fmv") or {}
+    max_bid = fmv.get("max_bid")
+    if (max_bid is None or fmv.get("flag_reason") or fmv.get("graded")
+            or fmv.get("cgc_proxy") or fmv.get("ledger_advisory")):
+        return
+    floor = fmv_math.wish_tier_floor(
+        row["input"].get("wish_tier"), fmv.get("fmv_high"),
+        fmv.get("grade_confidence"))
+    if floor is not None and floor > max_bid:
+        fmv["default_max_bid"] = max_bid
+        fmv["max_bid"] = floor
+        fmv["bid_basis"] = "high"  # the floor is 0.80 x fmv_high
+
+
 def _stitch(books: list[dict], cached: dict[int, dict],
             fresh: dict[int, dict],
             skipped_hand: dict[int, dict] | None = None,
@@ -5025,7 +5050,7 @@ def _input_summary(book: dict) -> dict:
     return {k: book.get(k) for k in
             ("item_id", "title", "issue", "year", "publisher", "grade",
              "grade_confidence", "locg_id", "locg_variant_id", "notes",
-             "certifier", "label", "page_quality", "listing_type")
+             "certifier", "label", "page_quality", "listing_type", "wish_tier")
             if book.get(k) is not None}
 
 
@@ -5663,6 +5688,10 @@ def _brief_row(r: dict) -> dict:
         "comic_id": comic_id,
         "fmv_id": fmv_id,
         "max_bid": fmv.get("max_bid"),
+        # BUI-1497: the wish-list tier passed in, and the bid before the tier
+        # floor raised it (null when the floor changed nothing).
+        "wish_tier": (r.get("input") or {}).get("wish_tier"),
+        "default_max_bid": fmv.get("default_max_bid"),
         "flag_reason": fmv.get("flag_reason"),
         "confidence": fmv.get("confidence"),
         "fmv_low": fmv.get("fmv_low"),
@@ -5882,6 +5911,10 @@ def _print_table(rows: list[dict]) -> None:
             fmv_str = "n/a"
             med_str = "n/a"
             mb_str = "n/a"
+        if fmv.get("default_max_bid") is not None:
+            # BUI-1497: a wish-list tier raised this bid. Show both numbers.
+            tier = str(inp.get("wish_tier")).replace("_", "-")
+            mb_str = f"${fmv['max_bid']} {tier} (${fmv['default_max_bid']})"
         # BUI-949: same dispatch `_brief_row` uses for its `provenance` key —
         # reads the raw row/`fmv` dict directly, never the `fmv_str`/`mb_str`
         # display strings just built above, so this cell can't drift from

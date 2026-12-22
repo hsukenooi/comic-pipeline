@@ -677,6 +677,14 @@ def test_render_table_rows_and_banners():
     assert "⚠️ Cache is 3 days old" in out
 
 
+def test_render_table_tier_column():
+    """BUI-1497: the wish tier shows by name, and an older server shows a dash."""
+    row = {"series": "Batman", "issue": "227", "verdict": "v", "flags": []}
+    out = render_table({"results": [{**row, "wish_tier": "must_have"}, row]})
+    assert "| Batman #227 | v | Must-Have |" in out
+    assert "| Batman #227 | v | — |" in out
+
+
 def test_render_table_variant_in_comic_cell():
     payload = {
         "cache_age_days": 5,

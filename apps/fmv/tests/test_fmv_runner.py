@@ -5624,7 +5624,10 @@ class TestBriefProjection:
                   # max_bid was built from. Additive.
                   "median", "bid_tier", "bid_basis",
                   # BUI-1242: a slab row's pre-widening band top. Additive.
-                  "bid_high"}
+                  "bid_high",
+                  # BUI-1497: the wish-list tier, and the bid before its
+                  # minimum raised it. Additive.
+                  "wish_tier", "default_max_bid"}
 
     def test_fresh_row_projects_top_level_ids(self):
         row = {
@@ -5654,7 +5657,9 @@ class TestBriefProjection:
                          "active_ask_low": None, "active_ask_n": None,
                          # BUI-1219: absent on this hand-built fmv dict.
                          "median": None, "bid_tier": None, "bid_basis": None,
-                         "bid_high": None}
+                         "bid_high": None,
+                         # BUI-1497: no tier passed in.
+                         "wish_tier": None, "default_max_bid": None}
 
     def test_fresh_row_fmv_notes_matches_upsert_notes(self):
         # BUI-505: the brief line's fmv_notes must be exactly what

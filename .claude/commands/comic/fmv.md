@@ -33,7 +33,9 @@ If either step fails, **stop immediately** — the comics server is unreachable 
 comic-fmv --batch <working_list.json> --out <results.json> --brief
 ```
 
-`--batch` JSON shape: `[{item_id, title, issue, year, publisher?, variant?, grade, grade_confidence?, locg_id?, locg_variant_id?, notes?}, ...]`
+`--batch` JSON shape: `[{item_id, title, issue, year, publisher?, variant?, grade, grade_confidence?, wish_tier?, locg_id?, locg_variant_id?, notes?}, ...]`
+
+`wish_tier` (optional, `must_have`|`want`|`fill_in`, BUI-1497) is the book's wish-list tier from `locg collection check-batch`. `must_have` and `want` set a minimum raw bid of 0.80 × `fmv_high`, unless the photo grade is shaky (`grade_confidence` `medium-low` or `low`). A raised row carries the lower bid as `default_max_bid`. The stored FMV never depends on the tier.
 
 `title` must be the series name only (BUI-1225): a listing-style title (a grade word like `Cond`/`NM-`/`VF`, or a spaced ` - ` tagline) is refused per row with `source: "skipped_listing_title"` before any fetch or write; clean rows in the batch still price.
 

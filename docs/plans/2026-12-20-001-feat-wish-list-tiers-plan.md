@@ -16,7 +16,7 @@ Every wish-list book has one of three tiers. You reviewed them in the sheet on 2
 | **Want** | 182 | Mid-price keys, early Silver Age runs, artist runs | The higher of 0.80 x FMV high and today's bid |
 | **Fill-In** | 718 | Run filler | Today's bid (0.60 to 0.80 x FMV high, or the median sale) |
 
-The server holds 1,014 entries. The other 64 are drops, duplicates, and owned books, which leave in `BUI-1539: Remove Seven Duplicate Uncanny X-Men Entries from the Wish List`.
+The server held 1,014 entries. On 2026-12-22, 60 dropped or duplicate entries came off, which leaves 954. The other 4 are books already owned, tracked in `BUI-1539: Remove Seven Duplicate Uncanny X-Men Entries from the Wish List`.
 
 ## Tier Rules From Your Review
 
@@ -40,7 +40,8 @@ Each rule sets the maximum bid. FMV high is the top of the fair-value range.
 
 - **Must-Have Is About Attention, Not Price** – Hsu Ken is patient and waits for deals. Must-Have books sort first in the scans and `/comic:buy`.
 - **Shaky Photo Grade Wins Over Tier** – The tier lifts a bid cut for thin price data. It never lifts a bid cut because the photos don't support the grade. The replay does not model this cut, so its results are optimistic.
-- **Hunt-List Ceiling** – It still caps every tier.
+- **Raw Books Only** – Certified slabs and CGC-proxy prices get no tier effect. Hunt-list ceilings apply to slabs, so they never meet a tier bid.
+- **Stored FMV Never Changes** – The minimum applies to the bid shown for this run, not to the saved price.
 - **No FMV** – Refused, ceiling-capped, and ledger-advisory rows get no tier effect.
 - **Advice, Not a Rule** – `/comic:buy` shows the tier bid at the existing bid gate, such as `Must-Have: $X (default $Y)` when the two differ. You approve or override, as today.
 
@@ -61,9 +62,9 @@ The replay matched past losses to today's tiers by title, over 8 months. It excl
 ## Build
 
 1. **Store** – Add an optional `tier` field (`must_have`, `want`, or `fill_in`) to `wish-list.json` items. The LOCG import no longer writes that file (BUI-208), so the field survives the sync, like the BUI-387 `year` stamp.
-2. **Server** – Add `POST /api/comics/wish-list/tier` to set tiers in bulk, keyed by name plus year or series. Names alone collide: the list holds two entries named The Avengers #1 (1963 and 2018). Return `tier` from the wish-list and collection-check reads.
+2. **Server** – Add `POST /api/comics/wish-list/tier` to set tiers in bulk, keyed by name, plus series when two entries share one. Names alone can collide: the list holds two entries named The Avengers #1 (1963 and 2018). Return `tier` from the wish-list and collection-check reads.
 3. **Load** – Load the reviewed sheet's tiers once through the new endpoint.
-4. **Pricing** – Add a `--tier` input to `comic-fmv`. Apply the tier floor after `bid_factor`, stamp `tier_floor=<tier>` in the notes, and carry `tier` in `--brief`.
+4. **Pricing** – Add a `wish_tier` key to each `comic-fmv` batch row. Apply the minimum after the FMV is saved, and carry `wish_tier` and `default_max_bid` in `--brief`.
 5. **Skills** – `/comic:buy` reads the tier from collection-check, passes it to `comic-fmv`, and shows it at the bid gate. `/comic:wishlist-add` takes an optional tier. The scan tools sort Must-Have first.
 6. **Deploy** – Server first, then the clients, per the repo rule.
 
