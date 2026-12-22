@@ -144,7 +144,8 @@ def test_bin_row_is_priced_without_max_bid(monkeypatch):
     monkeypatch.setattr(sa.subprocess, "run", run)
     fmvs = sa.run_fmv([{"item_id": "111111111111"}], probe=False)
     assert sa.market_of(fmvs["111111111111"]) == (1200.0, "MEDIUM", None)
-    c = {"item_id": "111111111111", "expected": 500.0, "ceiling": 1500.0}
+    c = {"item_id": "111111111111", "expected": 500.0, "ceiling": 1500.0,
+         "price": 485.0, "ship_used": 15.0}
     assert sa.gate([c], fmvs, CFG) == [c] and c["market"] == 1200.0
 
 
@@ -181,7 +182,8 @@ def test_failed_fmv_never_reads_cheap():
 
 
 def test_margin_gate_boundary():
-    mk = lambda e: {"item_id": "1", "expected": e, "ceiling": 1500.0}  # noqa: E731
+    mk = lambda e: {"item_id": "1", "expected": e, "ceiling": 1500.0,  # noqa: E731
+                    "ship_used": 0.0, "price": e}
     assert sa.gate([mk(1080.0)], {"1": fmv()}, CFG)[0]["discount"] == 0.1
     assert sa.gate([mk(1080.01)], {"1": fmv()}, CFG) == []
     assert sa.gate([mk(900.0)], {"1": fmv()}, dict(CFG, margin=0.3)) == []
@@ -254,10 +256,8 @@ def test_checks_flag_no_returns_and_drop_weak_seller():
     fetched = {"111111111111": full_item(returns=False), "111111111112": full_item(pct="90")}
     out = sa.check_copies([a, b], CFG, fetched.get)
     assert [c["item_id"] for c in out] == ["111111111111"]
-    text, markup, shown = sa.render(out, "This month's spend: $0 (no cap)", CFG, NOW)
-    assert "no returns" in text and "Walk away above $1,070" in text
-    assert markup["inline_keyboard"][0][0]["callback_data"] == "sa:act:111111111111"
-    assert shown == out
+    ((shown, message),) = sa.render(out, NOW)
+    assert shown is out[0] and "No returns" in message["text"]
 
 
 def test_checks_failed_fetch_never_alerts():
@@ -299,13 +299,97 @@ def test_checks_reprice_from_item_shipping_regates_seen_set():
     assert out[0]["expected"] == 925.0
 
 
-def test_render_budget_leaves_rest_unshown(monkeypatch):
-    monkeypatch.setattr(sa, "MESSAGE_BUDGET", 500)
-    alerts = [dict(_passed(item_id=str(111111111110 + i)),
-                   checks={"verdict": "pass", "flags": []}) for i in range(5)]
-    text, markup, shown = sa.render(alerts, "spend", CFG, NOW)
-    assert 0 < len(shown) < 5 and len(text) <= 600 and "more next scan" in text
-    assert len(markup["inline_keyboard"]) == len(shown)
+# --- messages (BUI-1561) ------------------------------------------------------
+
+
+def _ready(**kw):
+    """A copy as render() sees it: gated and checked."""
+    flags = kw.pop("flags", [])
+    c = _passed(checks={"verdict": "pass", "flags": flags})
+    c.update(max_bid=1070, **kw)
+    return c
+
+
+def _auction(hours=7.5, **kw):
+    end = (NOW + timedelta(hours=hours)).isoformat()
+    return _ready(listing_type="Auction", end_date=end, **kw)
+
+
+def test_buy_it_now_message_and_buttons():
+    ((_, m),) = sa.render([_ready()], NOW)
+    assert m["text"] == (
+        '<a href="https://www.ebay.com/itm/111111111111">Amazing Spider-Man #23</a>'
+        " · CGC 6.5 · Buy It Now\n$910 all-in · market $1,200 · 24% under")
+    assert m["parse_mode"] == "HTML" and m["disable_web_page_preview"] is True
+    assert m["reply_markup"]["inline_keyboard"] == [[
+        {"text": "Open on eBay", "url": "https://www.ebay.com/itm/111111111111"},
+        {"text": "Skip", "callback_data": "sa:pass:111111111111"}]]
+
+
+def test_auction_message_has_no_deal_wording():
+    ((_, m),) = sa.render([_auction(price=304.0, flags=["returns not accepted"])], NOW)
+    assert m["text"].split("\n")[0].endswith(" · CGC 6.5 · auction ends in 7h")
+    assert m["text"].split("\n")[1] == (
+        "Snipe up to $1,070 · market $1,200 · current bid $304 · No returns")
+    assert "under" not in m["text"] and "all-in" not in m["text"]
+    assert m["reply_markup"]["inline_keyboard"] == [[
+        {"text": "Snipe $1,070", "callback_data": "sa:act:111111111111"},
+        {"text": "Skip", "callback_data": "sa:pass:111111111111"}]]
+    ((_, m),) = sa.render([_auction(hours=0.5, price=401.6)], NOW)
+    assert "ends in under 1h" in m["text"] and "current bid $401.60" in m["text"]
+
+
+def test_best_offer_message_shows_the_offer_not_the_ask():
+    c = _ready(best_offer=True, price=1000.0, expected=900.0, discount=0.25,
+               flags=["returns unknown"])
+    ((_, m),) = sa.render([c], NOW)
+    assert m["text"].split("\n")[1] == (
+        "Offer $890 (ask $1,000) · about $900 all-in · market $1,200 · 25% under")
+
+
+def test_message_escapes_html():
+    c = _ready(book="Tales & <Suspense> #39", url='https://e.com/i?a=1&b="2"')
+    ((_, m),) = sa.render([c], NOW)
+    assert m["text"].startswith(
+        '<a href="https://e.com/i?a=1&amp;b=&quot;2&quot;">Tales &amp; &lt;Suspense&gt; #39</a>')
+
+
+def test_send_only_keyboard_keeps_only_the_url_button():
+    (_, bin_m), (_, auction_m) = sa.render(
+        [_ready(), _auction(item_id="111111111112")], NOW, buttons=False)
+    assert [b["text"] for b in bin_m["reply_markup"]["inline_keyboard"][0]] == ["Open on eBay"]
+    assert "reply_markup" not in auction_m
+
+
+def test_send_order_and_cap_keeps_auctions(monkeypatch):
+    alerts = [_auction(hours=20, item_id="late"), _ready(item_id="small", discount=0.1),
+              _auction(hours=2, item_id="soon"), _ready(item_id="big", discount=0.5)]
+    assert [c["item_id"] for c, _ in sa.render(alerts, NOW)] == ["big", "small", "soon", "late"]
+    monkeypatch.setattr(sa, "MAX_PER_SCAN", 3)  # a Buy It Now waits, not an auction
+    assert [c["item_id"] for c, _ in sa.render(alerts, NOW)] == ["big", "soon", "late"]
+
+
+@pytest.mark.parametrize("bid,alerts", [(976.0, True), (990.0, False), (1000.0, False)])
+def test_auction_gate_is_current_bid_below_whole_dollar_max_bid(bid, alerts):
+    # cap (0.9 x 1200) / 1.08 - 10 = 990.00
+    cfg = dict(CFG, tax_rate=0.08)
+    c = _passed(listing_type="Auction", price=bid, expected=(bid + 10) * 1.08)
+    assert bool(sa.gate([c], {c["item_id"]: fmv()}, cfg)) is alerts
+    assert c["max_bid"] == 990
+
+
+def test_max_bid_rounds_down():
+    c = _passed()  # (1080 / 1.07) - 10 = 999.35
+    sa.gate([c], {c["item_id"]: fmv()}, dict(CFG, tax_rate=0.07))
+    assert c["max_bid"] == 999
+
+
+def test_reprice_from_item_shipping_recomputes_max_bid():
+    c = _passed(listing_type="Auction", price=900.0, shipping=None, ship_used=15.0,
+                expected=915.0, max_bid=1065)
+    item = dict(full_item(), shippingOptions=[{"shippingCost": {"value": "25.00"}}])
+    (out,) = sa.check_copies([c], CFG, lambda _id: item, {}, NOW)
+    assert out["max_bid"] == 1055
 
 
 # --- Telegram ---------------------------------------------------------------
@@ -421,8 +505,6 @@ def server(monkeypatch, tmp_path):
             return {"items": [BOOK, dict(BOOK, comic_id=8, min_grade=None)]}
         if path == "/api/comics/slab-alerts":
             return {"copies": rec["prev"]}
-        if path == "/api/comics/purchases/spend":
-            return {"months": [{"month": "2026-11", "currency": "USD", "total": 450.0}]}
         raise AssertionError(path)
     monkeypatch.setattr(sa, "_get", get)
     monkeypatch.setattr(sa, "_post", lambda base, path, body: rec["posts"].append((path, body)) or {})
@@ -443,13 +525,14 @@ def _scan(rec, *, dry_run=False, fmv_fn=None, **kw):
     return summary_, out
 
 
-def test_scan_sends_one_message_then_marks_alerted(server):
+def test_scan_sends_a_message_then_marks_alerted(server):
     s, _ = _scan(server)
     assert s["books"] == 1 and s["alerts"] == 1
     methods = [m for m, _ in server["tg"]]
     assert methods == ["getUpdates", "sendMessage"]
-    text = server["tg"][1][1]["text"]
-    assert "$450" in text and "no returns" in text
+    message = server["tg"][1][1]
+    assert message["chat_id"] == "42" and "No returns" in message["text"]
+    assert s["deferred"] == 0
     paths = [p for p, _ in server["posts"]]
     assert paths == ["/api/comics/slab-alerts", "/api/comics/slab-alerts"]
     mark = server["posts"][1][1]["copies"][0]
@@ -461,7 +544,7 @@ def test_send_only_mode_skips_getupdates_and_buttons(server, monkeypatch):
     s, _ = _scan(server)
     assert s["alerts"] == 1 and s["ratings"] == 0
     assert [m for m, _ in server["tg"]] == ["sendMessage"]
-    assert "reply_markup" not in server["tg"][0][1]
+    assert "callback_data" not in json.dumps(server["tg"][0][1])
 
 
 def test_read_buttons_rejects_garbage(monkeypatch):
@@ -491,6 +574,30 @@ def test_send_failure_leaves_copy_unalerted(server, monkeypatch):
     assert all("last_alerted_at" not in c for _, b in server["posts"] for c in b["copies"])
 
 
+def test_failure_midway_stamps_only_sent_copies_and_keeps_drops(server, monkeypatch):
+    ids = ["111111111111", "111111111112", "111111111113"]
+    sends = []
+
+    def tg(token, method, payload, **k):
+        if method != "sendMessage":
+            return []
+        sends.append(payload)
+        if len(sends) == 2:
+            raise sa.SlabAlertError("telegram sendMessage rate-limited")
+    monkeypatch.setattr(sa, "telegram_call", tg)
+    weak = "111111111114"
+    with pytest.raises(sa.SlabAlertError):
+        sa.scan(dry_run=False, now=NOW,
+                search=lambda *a, **k: [summary(i) for i in [*ids, weak]],
+                fetch=lambda i: full_item(pct="90" if i == weak else "99.9"),
+                fmv=lambda rows, probe: {r["item_id"]: fmv() for r in rows},
+                out=lambda *_: None)
+    assert len(sends) == 2
+    copies = [c for _, b in server["posts"] for c in b["copies"]]
+    assert [c["item_id"] for c in copies if c.get("last_alerted_at")] == ids[:1]
+    assert [c["item_id"] for c in copies if c.get("dropped_reason")] == [weak]
+
+
 def test_fmv_failure_is_hard(server):
     def bad(rows, probe):
         raise sa.SlabAlertError("comic-fmv exited 1")
@@ -505,7 +612,7 @@ def test_dry_run_writes_nothing(server):
                    fmv_fn=lambda rows, probe: probes.append(probe) or
                    {r["item_id"]: fmv() for r in rows})
     assert server["posts"] == [] and server["tg"] == [] and probes == [True]
-    assert "Slab alerts: 1" in out[0] and s["alerts"] == 1
+    assert "Buy It Now" in out[0] and s["alerts"] == 1
 
 
 def test_low_confidence_sends_nothing(server):

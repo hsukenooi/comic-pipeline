@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ebay-slab-alerts: Telegram alerts for underpriced CGC slabs (BUI-1419).
+"""ebay-slab-alerts: Telegram alerts for CGC slabs worth buying (BUI-1419).
 
 One scan, run every 12 hours by `com.comics.slab-alerts`:
 
@@ -12,20 +12,26 @@ One scan, run every 12 hours by `com.comics.slab-alerts`:
   4. Price. Every copy is priced all-in: item + shipping, plus tax at
      SLAB_ALERT_TAX_RATE on both. A Best Offer copy's item price is 0.89 x
      the ask (`slab_deals.BEST_OFFER_ACCEPTED_RATIO`). An auction uses its
-     current bid; its max bid keeps the all-in price at min(threshold,
-     ceiling).
+     current bid. The max bid is the whole dollar, rounded down, that keeps
+     the all-in price at or under min(threshold, ceiling), where threshold =
+     (1 - SLAB_ALERT_MARGIN) x market.
   5. Seen-set. A copy alerted before comes back only when its expected price
      dropped, a Best Offer appeared, or an auction entered its last day.
   6. Market. `comic-fmv --batch` graded mode prices each remaining copy at its
      grade. The market price is the band median; only MEDIUM, MEDIUM-HIGH, or
      HIGH confidence can alert. A failed or missing price never alerts.
-  7. Gate. grade >= min_grade, expected <= ceiling, and expected <=
-     (1 - SLAB_ALERT_MARGIN) x market.
+  7. Gate. grade >= min_grade, and then by listing type (BUI-1561):
+     - Buy It Now is a deal: expected <= ceiling and expected <= threshold.
+     - An auction is a snipe candidate, not a deal (its current bid says
+       nothing about the final price): last day, and current bid < max bid.
   8. Checks. `slab_checks.check_listing` on the full item. A weak seller
      drops the copy; no returns is shown in the alert, never dropped.
-  9. Send. One Telegram message, largest discount first, with Act and Pass
-     buttons per copy. No message when nothing qualifies. This month's spend
-     (`/api/comics/purchases/spend`) is shown for information only.
+  9. Send. One Telegram message (HTML) per copy: Buy It Now first, largest
+     discount first, then auctions by end time. The book name links to eBay.
+     Buttons: auction "Snipe $N" / "Skip" (they record act / pass; nothing
+     bids), Buy It Now "Open on eBay" / "Skip". At most MAX_PER_SCAN copies
+     per scan, auctions picked first because they cannot wait; the rest alert
+     next scan (`deferred` in the summary). No message when nothing qualifies.
 
   10. Drop memory (BUI-1449). A copy dropped after getItem (edition or
      vintage-price reason, a slab_checks drop, grade_mismatch, or the
@@ -38,15 +44,16 @@ One scan, run every 12 hours by `com.comics.slab-alerts`:
 
 Every copy seen is logged on the server (`POST /api/comics/slab-alerts`):
 first and last seen, and ended when a complete search no longer finds it.
-The alert state is written only after Telegram accepts the message, so a
-failed send retries next scan rather than going silent.
+A copy's alert state is written only after Telegram accepts its message, so
+a failed send retries next scan rather than going silent, and the copies
+already sent are not sent again.
 
 A failed scan (exit 1) or a partial one (exit 2: a search, getItem, or
 comic-fmv row failed) sends a short Telegram notice with the counts, so a
 broken scan never reads as a quiet one. If Telegram is the failure, the
 notice goes to stderr (the launchd log).
 
-`--dry-run` prints the message and writes nothing: no server writes, no
+`--dry-run` prints the messages and writes nothing: no server writes, no
 Telegram calls, and `comic-fmv --probe`.
 
 Env:
@@ -59,7 +66,7 @@ Env:
                                  copy at an unchanged price)
     SLAB_ALERT_STATE_FILE        default ~/.comics-server/slab-alerts-state.json
     SLAB_ALERT_READ_BUTTONS      default 1. 0 = send-only: no getUpdates and no
-                                 Act/Pass buttons, for a bot shared with other
+                                 act/pass buttons, for a bot shared with other
                                  jobs (getUpdates would consume their updates)
     TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID  (else read from
                                  ~/.config/tasks-to-linear.env, those two lines only)
@@ -67,7 +74,9 @@ Env:
 from __future__ import annotations
 
 import argparse
+import html
 import json
+import math
 import os
 import re
 import subprocess
@@ -90,8 +99,7 @@ DEFAULT_TAX_RATE = 0.08
 DEFAULT_SHIPPING = 15.0
 DEFAULT_MAX_ITEM_FETCHES = 40
 DEFAULT_DROP_TTL_DAYS = 7.0
-MAX_IN_MESSAGE = 15
-MESSAGE_BUDGET = 3800  # Telegram caps a message at 4096 characters
+MAX_PER_SCAN = 15  # one message per copy
 LAST_DAY = timedelta(hours=24)
 ALERT_CONFIDENCE = {"MEDIUM", "MEDIUM-HIGH", "HIGH"}
 # comic-fmv's BUI-663 ledger-advisory row (fmv_runner.SOURCE_LEDGER_ADVISORY):
@@ -354,19 +362,6 @@ def hunt_list(base: str) -> list[dict]:
             and i.get("min_grade") is not None and i.get("ceiling") is not None]
 
 
-def month_spend(base: str, now: datetime) -> str:
-    """Informational only: a failure reads 'unavailable', never blocks."""
-    try:
-        months = _get(base, "/api/comics/purchases/spend", {"months": 1}).get("months") or []
-    except (SlabAlertError, AttributeError, ValueError):
-        return "This month's spend: unavailable"
-    month = now.strftime("%Y-%m")
-    total = sum(float(m.get("total") or 0) for m in months
-                if isinstance(m, dict) and m.get("month") == month
-                and (m.get("currency") or "USD") == "USD")
-    return f"This month's spend: ${total:,.0f} (no cap)"
-
-
 # --- Pricing and gates ------------------------------------------------------
 
 
@@ -602,8 +597,21 @@ def fmv_rows(copies: list[dict]) -> list[dict]:
     return rows
 
 
+def price_gate(c: dict, cfg: dict) -> bool:
+    """Set the copy's `max_bid` and `discount`, and say whether its price
+    alerts. `max_bid` is computed only here, as whole dollars rounded down, so
+    the text, the button, and any later bid are one value that never exceeds
+    the cap. Call again after `expected` or `ship_used` changes."""
+    cap = min(c["threshold"], c["ceiling"])
+    c["max_bid"] = math.floor(item_cap(cap, c["ship_used"], cfg))
+    c["discount"] = round(1 - c["expected"] / c["market"], 4)
+    if c.get("listing_type") == "Auction":
+        return c["price"] < c["max_bid"]
+    return c["expected"] <= cap
+
+
 def gate(copies: list[dict], fmvs: dict[str, dict], cfg: dict) -> list[dict]:
-    """Copies that clear the confidence and margin gates, with market added."""
+    """Copies that clear the confidence and price gates, with market added."""
     out = []
     for c in copies:
         row = fmvs.get(c["item_id"])
@@ -615,8 +623,7 @@ def gate(copies: list[dict], fmvs: dict[str, dict], cfg: dict) -> list[dict]:
             continue
         c["market"] = market
         c["threshold"] = round((1 - cfg["margin"]) * market, 2)
-        if c["expected"] <= c["threshold"] and c["expected"] <= c["ceiling"]:
-            c["discount"] = round(1 - c["expected"] / market, 4)
+        if price_gate(c, cfg):
             out.append(c)
     return out
 
@@ -632,12 +639,26 @@ def aspect_grade(raw: Any) -> float | None:
     return nums.pop() if len(nums) == 1 else None
 
 
+def _send_order(c: dict) -> tuple:
+    """Buy It Now first, largest discount first, then auctions by end time."""
+    if c.get("listing_type") != "Auction":
+        return (0, -c["discount"])
+    end = _end(c)
+    return (1, end.timestamp() if end else math.inf)
+
+
+def _urgency_order(c: dict) -> tuple:
+    """Who gets a capped slot: auctions cannot wait for the next scan."""
+    kind, rank = _send_order(c)
+    return (-kind, rank)
+
+
 def check_copies(copies: list[dict], cfg: dict, fetch,
                  prev_rows: dict[str, dict] | None = None,
                  now: datetime | None = None,
                  stats: dict[str, int] | None = None) -> list[dict]:
-    """Pre-alert checks on the full item, largest discount first, up to
-    SLAB_ALERT_MAX_ITEM_FETCHES. A failed fetch never alerts (`fetch_failed`).
+    """Pre-alert checks on the full item, auctions first, up to
+    SLAB_ALERT_MAX_ITEM_FETCHES; the result is in send order. A failed fetch never alerts (`fetch_failed`).
     A Grade aspect that disagrees with the title grade the copy was priced
     at skips it (`grade_mismatch`). When the item shows shipping the
     summary did not, the copy is re-priced and re-gated, including the
@@ -654,7 +675,7 @@ def check_copies(copies: list[dict], cfg: dict, fetch,
         drops.append({"item_id": c["item_id"], "dropped_reason": why[:40],
                       "dropped_at": now.isoformat(), "dropped_price": c["price"]})
     out = []
-    for c in sorted(copies, key=lambda c: -c["discount"])[:cfg["max_item_fetches"]]:
+    for c in sorted(copies, key=_urgency_order)[:cfg["max_item_fetches"]]:
         try:
             item = fetch(c["item_id"])
         except Exception as e:  # noqa: BLE001 - one bad getItem must not sink the scan
@@ -689,65 +710,72 @@ def check_copies(copies: list[dict], cfg: dict, fetch,
             if ship is not None:
                 c["shipping"] = ship
                 c["expected"], c["ship_used"] = expected_price(c, cfg)
-                if c["expected"] > min(c["threshold"], c["ceiling"]):
+                if not price_gate(c, cfg):
                     drop(c, "shipping")  # price-driven only; an already-alerted skip is not stamped
                     continue
                 if not needs_alert(c, prev_rows.get(c["item_id"]), now):
                     continue
-                c["discount"] = round(1 - c["expected"] / c["market"], 4)
         c["checks"] = verdict
         out.append(c)
-    out.sort(key=lambda c: -c["discount"])
+    out.sort(key=_send_order)
     return out
 
 
-def _copy_lines(i: int, c: dict, cfg: dict, now: datetime) -> list[str]:
-    cap = item_cap(min(c["threshold"], c["ceiling"]), c["ship_used"], cfg)
-    kind = c["listing_type"] or "?"
+def _usd(value: float) -> str:
+    """Whole dollars bare, else with cents: a $401.60 bid must not read $402."""
+    return f"${value:,.0f}" if value == int(value) else f"${value:,.2f}"
+
+
+def _message_text(c: dict, now: datetime) -> str:
+    """The two HTML lines of one copy's alert."""
+    name = html.escape(c["book"])
+    if c.get("url"):
+        name = f'<a href="{html.escape(c["url"])}">{name}</a>'
+    head = [name, f"CGC {c['grade']:g}"]
+    market = f"market ${c['market']:,.0f}"
     if c["listing_type"] == "Auction":
         end = _end(c)
-        left = f", ends in {max((end - now).total_seconds(), 0) / 3600:.0f}h" if end else ""
-        price = f"bid ${c['price']:,.0f}{left}. Max bid ${cap:,.0f}"
-    elif c.get("best_offer"):
-        kind = "Best Offer"
-        price = (f"ask ${c['price']:,.0f}, likely ${c['price'] * slab_deals.BEST_OFFER_ACCEPTED_RATIO:,.0f}"
-                 f". Walk away above ${cap:,.0f}")
+        hours = int((end - now).total_seconds() // 3600) if end else None
+        head.append("auction" if hours is None else
+                    f"auction ends in {f'{hours}h' if hours >= 1 else 'under 1h'}")
+        body = [f"Snipe up to ${c['max_bid']:,}", market, f"current bid {_usd(c['price'])}"]
     else:
-        price = f"BIN ${c['price']:,.0f}. Walk away above ${cap:,.0f}"
-    ship = "ship est." if c.get("shipping") is None else f"ship ${c['ship_used']:,.0f}"
-    notes = list(c["checks"].get("flags") or [])
-    if c["checks"].get("verdict") == "pass_unverified":
-        notes.append("no cert number")
-    notes = [n.replace("returns not accepted", "no returns") for n in notes]
-    return [
-        f"{i}. {c['book']} CGC {c['grade']:g} ({kind}), {c['discount']:.0%} under market",
-        f"   {price}",
-        f"   all-in ${c['expected']:,.0f} ({ship}, tax) vs market ${c['market']:,.0f} "
-        f"({c['confidence']}), ceiling ${c['ceiling']:,.0f}",
-        *( [f"   Note: {', '.join(notes)}"] if notes else [] ),
-        f"   {c['url']}",
-    ]
+        head.append("Buy It Now")
+        body = [f"${c['expected']:,.0f} all-in", market, f"{c['discount']:.0%} under"]
+        if c.get("best_offer"):
+            # The all-in figure assumes an accepted offer, not the ask.
+            offer = math.floor(round(c["price"] * slab_deals.BEST_OFFER_ACCEPTED_RATIO, 2))
+            body[0] = f"Offer ${offer:,} (ask {_usd(c['price'])}) · about {body[0]}"
+    if "returns not accepted" in (c["checks"].get("flags") or []):
+        body.append("No returns")
+    return f"{' · '.join(head)}\n{' · '.join(body)}"
 
 
-def render(alerts: list[dict], spend_line: str, cfg: dict,
-           now: datetime) -> tuple[str, dict, list[dict]]:
-    """(text, reply_markup, copies shown). Copies past the size budget are
-    not shown and so not marked alerted: they alert next scan."""
-    head = [f"Slab alerts: {len(alerts)} copies at or under "
-            f"{1 - cfg['margin']:.0%} of market", spend_line, ""]
-    text, shown, kb = "\n".join(head), [], []
-    for c in alerts[:MAX_IN_MESSAGE]:
-        block = "\n".join(_copy_lines(len(shown) + 1, c, cfg, now)) + "\n"
-        if len(text) + len(block) > MESSAGE_BUDGET:
-            break
-        text += block
-        shown.append(c)
-        n = len(shown)
-        kb.append([{"text": f"Act {n}", "callback_data": f"sa:act:{c['item_id']}"},
-                   {"text": f"Pass {n}", "callback_data": f"sa:pass:{c['item_id']}"}])
-    if len(shown) < len(alerts):
-        text += f"\n+{len(alerts) - len(shown)} more next scan"
-    return text.rstrip(), {"inline_keyboard": kb}, shown
+def _keyboard(c: dict, buttons: bool) -> list[dict]:
+    """One row of buttons. `buttons` False (send-only) leaves no callbacks."""
+    skip = {"text": "Skip", "callback_data": f"sa:pass:{c['item_id']}"}
+    if c["listing_type"] == "Auction":
+        snipe = {"text": f"Snipe ${c['max_bid']:,}",
+                 "callback_data": f"sa:act:{c['item_id']}"}
+        return [snipe, skip] if buttons else []
+    row = [{"text": "Open on eBay", "url": c["url"]}] if c.get("url") else []
+    return row + [skip] if buttons else row
+
+
+def render(alerts: list[dict], now: datetime, *,
+           buttons: bool = True) -> list[tuple[dict, dict]]:
+    """[(copy, sendMessage payload without chat_id)] in send order, at most
+    MAX_PER_SCAN. A copy left out is not marked alerted: it alerts next scan."""
+    picked = sorted(alerts, key=_urgency_order)[:MAX_PER_SCAN]
+    messages = []
+    for c in sorted(picked, key=_send_order):
+        payload: dict[str, Any] = {"text": _message_text(c, now), "parse_mode": "HTML",
+                                   "disable_web_page_preview": True}
+        row = _keyboard(c, buttons)
+        if row:
+            payload["reply_markup"] = {"inline_keyboard": [row]}
+        messages.append((c, payload))
+    return messages
 
 
 def _default_fetch():
@@ -809,37 +837,38 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
     alerts = (check_copies(passed, cfg, fetch or _default_fetch(), prev_rows, now, stats)
               if passed else [])
     drops = stats.pop("drops", [])
-    text, markup, shown = render(alerts, month_spend(base, now), cfg, now) if alerts \
-        else ("", {}, [])
+    messages = render(alerts, now, buttons=buttons)
     summary = {"books": len(books), "copies": len(observations), "eligible": len(eligible),
                "unpriced": sum(1 for c in eligible if c.get("unpriced")),
                "fmv_failed": sum(1 for c in eligible if c.get("fmv_failed")),
-               "priced_pass": len(passed), **stats, "alerts": len(shown),
+               "priced_pass": len(passed), **stats, "alerts": len(messages),
+               "deferred": len(alerts) - len(messages),
                "ratings": rated, "errors": errors, "warnings": warnings}
     if dry_run:
-        out(text or "No copies qualify; no message would be sent.")
+        out("\n\n".join(m["text"] for _, m in messages)
+            or "No copies qualify; no message would be sent.")
         out(json.dumps(summary))
         return summary
     if observations:
         _post(base, "/api/comics/slab-alerts", {"copies": observations})
-    if shown:
-        token, chat_id = telegram_creds()
-        payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
-        if buttons:  # send-only mode: no buttons nobody would answer
-            payload["reply_markup"] = markup
-        telegram_call(token, "sendMessage", payload)
-        stamp = now.isoformat()
-        _post(base, "/api/comics/slab-alerts", {"copies": [
-            {"item_id": c["item_id"], "last_alerted_at": stamp,
-             "alerted_expected": c["expected"], "alerted_best_offer": c["best_offer"],
-             "alerted_last_day": in_last_day(c, now),
-             "dropped_reason": None, "dropped_at": None, "dropped_price": None}
-            for c in shown]})
-    if drops:  # last, so bookkeeping never delays an alert
-        alerted = {c["item_id"] for c in shown}
-        drops = [d for d in drops if d["item_id"] not in alerted]
-    if drops:
-        _post(base, "/api/comics/slab-alerts", {"copies": drops})
+    sent: set[str] = set()
+    try:
+        if messages:
+            token, chat_id = telegram_creds()
+            for c, message in messages:
+                telegram_call(token, "sendMessage", {"chat_id": chat_id, **message})
+                # Stamped per copy, so a later failure never re-sends this one.
+                _post(base, "/api/comics/slab-alerts", {"copies": [
+                    {"item_id": c["item_id"], "last_alerted_at": now.isoformat(),
+                     "alerted_expected": c["expected"],
+                     "alerted_best_offer": c["best_offer"],
+                     "alerted_last_day": in_last_day(c, now),
+                     "dropped_reason": None, "dropped_at": None, "dropped_price": None}]})
+                sent.add(c["item_id"])
+    finally:  # after the sends, so bookkeeping never delays an alert
+        drops = [d for d in drops if d["item_id"] not in sent]
+        if drops:
+            _post(base, "/api/comics/slab-alerts", {"copies": drops})
     out(json.dumps(summary))
     return summary
 
@@ -847,15 +876,16 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(
         prog="ebay-slab-alerts",
-        description="Scan the slab hunt list and send one Telegram alert for CGC copies "
-                    "priced at or under the margin below market. Never bids or buys.",
+        description="Scan the slab hunt list and send one Telegram alert per CGC copy: "
+                    "Buy It Now at or under the margin below market, or an auction in "
+                    "its last day still under its max bid. Never bids or buys.",
         epilog="Env: SLAB_ALERT_MARGIN (0.10), SLAB_ALERT_TAX_RATE (0.08), "
                "SLAB_ALERT_DEFAULT_SHIPPING (15), SLAB_ALERT_MAX_BOOKS (0 = all), "
                "SLAB_ALERT_MAX_ITEM_FETCHES (40), SLAB_ALERT_DROP_TTL_DAYS (7), "
                "SLAB_ALERT_STATE_FILE, "
                "TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID.")
     p.add_argument("--dry-run", action="store_true",
-                   help="Print the message; write nothing and call no Telegram API "
+                   help="Print the messages; write nothing and call no Telegram API "
                         "(comic-fmv runs with --probe)")
     p.add_argument("--max-books", type=int, default=None,
                    help="Scan only the first N hunt-list books (overrides SLAB_ALERT_MAX_BOOKS)")
