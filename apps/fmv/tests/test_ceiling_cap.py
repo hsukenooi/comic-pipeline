@@ -3,7 +3,7 @@
 The rule (measured in docs/audit/2026-10-01-sold-comp-ceiling-oos.md): on a
 refusal with at least two comps at or above the target grade, cap the bid at
 0.60 x the median price of the lowest grade rung of that at-or-above pool,
-rounded DOWN to the clean step. Behind FMV_CEILING_CAP, default off.
+rounded DOWN to the clean step. On by default; FMV_CEILING_CAP=0 turns it off.
 """
 
 import copy
@@ -145,6 +145,7 @@ def _compute(monkeypatch, comps=None, **kw):
 
 
 def test_flag_off_adds_no_key_and_apply_is_a_no_op(monkeypatch):
+    monkeypatch.setenv("FMV_CEILING_CAP", "0")
     out, bodies = _compute(monkeypatch)
     assert "ceiling" not in out["fmv"]
     before = copy.deepcopy(out)
@@ -159,20 +160,95 @@ def test_flag_off_adds_no_key_and_apply_is_a_no_op(monkeypatch):
     assert "refused_reason" not in fmv_runner._brief_row(out)
 
 
-@pytest.mark.parametrize("raw", ["", "0", "no", "off", "false", "2", "ceiling"])
-def test_flag_values_that_are_not_on_stay_off(monkeypatch, raw):
+def test_the_cap_is_on_when_unset(monkeypatch):
+    assert fmv_runner._ceiling_cap_enabled() is True
+    out, _ = _compute(monkeypatch)
+    assert out["fmv"]["ceiling"]["reason"] == "capped"
+
+
+@pytest.mark.parametrize("raw", ["0", "false", "no", "off", "OFF", " False "])
+def test_kill_switch_values_turn_the_cap_off(monkeypatch, raw):
     monkeypatch.setenv("FMV_CEILING_CAP", raw)
     assert fmv_runner._ceiling_cap_enabled() is False
     out, _ = _compute(monkeypatch)
     assert "ceiling" not in out["fmv"]
 
 
-def test_flag_is_read_per_call_not_cached(monkeypatch):
-    assert fmv_runner._ceiling_cap_enabled() is False
-    monkeypatch.setenv("FMV_CEILING_CAP", "1")
+@pytest.mark.parametrize("raw", ["", "  ", "1", "yes", "2", "ceiling", "disabled"])
+def test_empty_and_unrecognized_values_stay_on(monkeypatch, raw):
+    monkeypatch.setenv("FMV_CEILING_CAP", raw)
     assert fmv_runner._ceiling_cap_enabled() is True
-    monkeypatch.delenv("FMV_CEILING_CAP")
+
+
+def test_flag_is_read_per_call_not_cached(monkeypatch):
+    assert fmv_runner._ceiling_cap_enabled() is True
+    monkeypatch.setenv("FMV_CEILING_CAP", "0")
     assert fmv_runner._ceiling_cap_enabled() is False
+    monkeypatch.delenv("FMV_CEILING_CAP")
+    assert fmv_runner._ceiling_cap_enabled() is True
+
+
+# ─── The visible state line (BUI-1567) ───────────────────────────────────────
+
+ON_LINE = f"ceiling cap: on (factor {fmv_math.CEILING_BID_FACTOR:.2f})"
+OFF_LINE = "ceiling cap: OFF (FMV_CEILING_CAP='off')"
+
+
+def _run_cached(monkeypatch, **kwargs):
+    """One `run()` over a single cache hit: no fetch, no write."""
+    row = {"input": {"title": "X", "issue": "1", "grade": 6.0},
+           "source": "cached", "fmv": {}}
+    monkeypatch.setattr(fmv_runner, "_split_by_db_cache",
+                        lambda *a, **k: ({0: row}, [], {}, {}, {}))
+    monkeypatch.setattr(fmv_runner, "_brief_row", lambda r: {"title": "X"})
+    fmv_runner.run(batch_path=None, out_path=None, max_age_days=7.0,
+                   force=False, server_url="http://s",
+                   books=[dict(row["input"])], **kwargs)
+
+
+def _cap_lines(text):
+    return [ln for ln in text.splitlines() if ln.startswith("ceiling cap:")]
+
+
+@pytest.mark.parametrize("env,quiet,expected", [
+    (None, False, [ON_LINE]),
+    (None, True, []),
+    ("off", False, [OFF_LINE]),
+    ("off", True, [OFF_LINE]),
+])
+def test_run_states_the_cap_on_stderr_only(monkeypatch, capsys, env, quiet,
+                                           expected):
+    if env is not None:
+        monkeypatch.setenv("FMV_CEILING_CAP", env)
+    monkeypatch.setattr(fmv_runner, "_print_table", lambda rows: None)
+    _run_cached(monkeypatch, quiet=quiet, brief=True)
+    captured = capsys.readouterr()
+    assert _cap_lines(captured.err) == expected
+    # --brief stdout stays pure JSON-Lines.
+    assert [json.loads(ln) for ln in captured.out.splitlines()] == [{"title": "X"}]
+
+
+@pytest.mark.parametrize("env,quiet,expected", [
+    (None, False, [ON_LINE]),
+    (None, True, []),
+    ("off", True, [OFF_LINE]),
+])
+def test_unpriced_rerun_states_the_cap_once(monkeypatch, capsys, env, quiet,
+                                            expected):
+    if env is not None:
+        monkeypatch.setenv("FMV_CEILING_CAP", env)
+    book = {"title": "X", "issue": "1", "grade": 6.0}
+    monkeypatch.setattr(fmv_runner, "_select_unpriced_rows",
+                        lambda url: ([{"title": "X"}], 0, 0))
+    monkeypatch.setattr(fmv_runner, "_unpriced_book", lambda row: dict(book))
+    monkeypatch.setattr(fmv_runner, "_split_by_db_cache", lambda *a, **k: (
+        {0: {"input": book, "source": "cached", "fmv": {}}}, [], {}, {}, {}))
+    monkeypatch.setattr(fmv_runner, "_ping_unpriced_rerun_heartbeat",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(fmv_runner, "_ping_unpriced_rerun_failure",
+                        lambda *a, **k: None)
+    fmv_runner.run_unpriced_rerun(server_url="http://s", quiet=quiet)
+    assert _cap_lines(capsys.readouterr().err) == expected
 
 
 # ─── Runner: flag on ─────────────────────────────────────────────────────────

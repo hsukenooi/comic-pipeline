@@ -23,15 +23,9 @@
              (BUI-1424). Update the path when the nvm node version changes. -->
         <key>FMV_FIRECRAWL_BIN</key>
         <string>/Users/hsukenooi/.nvm/versions/node/v22.22.0/bin/firecrawl</string>
-        <!-- BUI-1028: the ceiling cap is read from the environment of the
-             comic-fmv process itself, and launchd does not inherit an
-             interactive shell's exports, so it is set here explicitly. Without
-             it a re-run would leave one_sided/too_wide refusals uncapped.
-             The provider key (SOLD_COMPS_KEY) is NOT set here:
+        <!-- The provider key (SOLD_COMPS_KEY) is NOT set here:
              ebay-sold-comps resolves it itself (env, then apps/ebay/.env),
              the same way it does for slab-watch-collect. -->
-        <key>FMV_CEILING_CAP</key>
-        <string>1</string>
         <!-- Optional (BUI-1080): override the default 150-book-per-run cap
              (each raw book costs 1-3 provider queries) without a code
              deploy. Uncomment and set a value, then `launchctl unload` /
