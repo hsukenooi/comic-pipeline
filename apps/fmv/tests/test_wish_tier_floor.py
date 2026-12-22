@@ -88,3 +88,10 @@ def test_brief_and_table_show_both_bids(capsys):
 
 def test_input_summary_carries_the_tier():
     assert fmv_runner._input_summary({"wish_tier": "want"}) == {"wish_tier": "want"}
+
+
+def test_raised_row_no_longer_reads_as_cut():
+    row = _row(bid_factor=0.60, confidence="LOW", n=3)
+    assert "haircut" in fmv_runner._provenance(row)
+    fmv_runner._apply_wish_tier_floor(row)
+    assert "haircut" not in fmv_runner._provenance(row)

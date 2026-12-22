@@ -2595,9 +2595,10 @@ def _wish_items_or_empty() -> list[dict[str, Any]]:
     """Wish-list entries for the advisory ``wish_tier`` (BUI-1497). A missing or
     corrupt wish-list means no tier, never a failed ownership check."""
     try:
-        return cmd_wish_list_from_cache()
+        items = cmd_wish_list_from_cache()
     except (FileNotFoundError, json.JSONDecodeError):
         return []
+    return [i for i in items or [] if isinstance(i, dict) and isinstance(i.get("name"), str)]
 
 
 @router.get("/api/comics/collection/check")

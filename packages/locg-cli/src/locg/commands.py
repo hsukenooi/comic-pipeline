@@ -2016,7 +2016,9 @@ def wish_tier_for(
     Uses the matcher's own series keys (masthead aliases included), printing
     ordinal, and ±1-year gate. An export entry's ``release_date`` outranks its
     ``year`` stamp, which is keyed by name and so can carry a same-named
-    volume's year. A dated match beats an undated one, and when matches still
+    volume's year. An entry with neither matches any year: about 100 hand-added
+    vintage keys are undated, and dropping their tier would be worse than a
+    rare same-named modern issue picking one up. A dated match beats an undated one, and when matches still
     disagree the lowest tier wins, because a tier can only raise a bid.
     """
     issue_key = normalize_issue_key(str(issue))

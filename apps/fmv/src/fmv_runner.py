@@ -5547,7 +5547,7 @@ def _raw_provenance(fmv: dict) -> str:
     basis = _raw_basis(fmv)
     tokens = [f"{basis} n{fmv.get('n') or 0}"]
     haircut = _haircut_source(fmv)
-    if haircut:
+    if haircut and fmv.get("default_max_bid") is None:  # BUI-1497: a tier minimum undid it
         tokens.append(f"haircut {haircut}")
     return " ".join(tokens)
 

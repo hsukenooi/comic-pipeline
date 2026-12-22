@@ -62,8 +62,11 @@ def test_add_accepts_a_tier(client):
     assert tiers["Thor #337"] == tiers["Thor #338"] == "want"
 
 
-def test_corrupt_wish_list_never_breaks_an_ownership_check(client):
-    (client.store / "wish-list.json").write_text("{ not json")
+@pytest.mark.parametrize("content", [
+    "{ not json", '{"items": null}', '{"items": ["x", {"name": null}, {"name": 5}]}',
+])
+def test_corrupt_wish_list_never_breaks_an_ownership_check(client, content):
+    (client.store / "wish-list.json").write_text(content)
     r = client.get("/api/comics/collection/check",
                    params={"series": "Amazing Spider-Man", "issue": "300"})
     assert r.status_code == 200
