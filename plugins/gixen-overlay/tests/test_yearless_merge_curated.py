@@ -226,3 +226,29 @@ def test_a_stub_takes_every_price_column_of_the_other_row():
     _merge(conn, "sweep")
 
     assert _state(conn, kept) == before
+
+
+def test_undo_of_a_moved_cap_is_refused_not_silently_dropped():
+    conn = _fresh_db()
+    yeared, yearless = _pair(conn)
+    kept = _price(conn, yeared, 90, 110)
+    gone = upsert_fmv(conn, yearless, 9.2, flag_reason="too_wide")
+    seen = dict(conn.execute("SELECT * FROM fmv WHERE id=?", (gone,)).fetchone())
+    save = {"fmv_id": gone, "cap": 400, "year": 1963, "note": "hand: mine",
+            "seen": seen}
+    record_fmv_decisions(conn, proposals=[], run_id="r1", saves=[save])
+    _merge(conn, "sweep")
+
+    with pytest.raises(overlay_db.FmvCurationConflict, match="re-run comic-fmv"):
+        record_fmv_decisions(conn, proposals=[], run_id="r1",
+                             saves=[{**save, "cap": None}])
+    assert _state(conn, kept)["ceiling_cap"] == 400
+
+
+def test_skip_of_a_gone_row_stays_quiet_when_the_run_saved_no_cap():
+    conn = _fresh_db()
+    save = {"fmv_id": 999, "cap": None, "year": None, "note": "", "seen": {}}
+
+    answer = record_fmv_decisions(conn, proposals=[], run_id="r1", saves=[save])
+
+    assert answer["saved"] == answer["restored"] == []

@@ -1786,6 +1786,73 @@ def test_backfill_year_guard_skip_reports_unresolved_not_resolved(api, monkeypat
     assert row[0] is None, "PER-104 guard must leave the yearless row unwritten"
 
 
+def _seed_curated_conflict() -> tuple[int, int]:
+    """X #1 (1963) hand cap 400 beside X #1 (no year) hand cap 250."""
+    conn = sqlite3.connect(os.environ["DB_PATH"])
+    ids = []
+    for year, cap in ((1963, 400), (None, 250)):
+        comic_id = conn.execute(
+            "INSERT INTO comics (title, issue, year) VALUES ('X', '1', ?)",
+            (year,)).lastrowid
+        conn.execute(
+            "INSERT INTO fmv (comic_id, grade, flag_reason, pricing_basis, "
+            "ceiling_cap, provenance) VALUES (?, 9.0, 'too_wide', 'ceiling', "
+            "?, 'hand')", (comic_id, cap))
+        ids.append(comic_id)
+    conn.commit()
+    conn.close()
+    return ids[0], ids[1]
+
+
+@pytest.mark.parametrize("dry_run", ["false", "true"])
+def test_backfill_year_pages_to_the_end_past_a_curated_conflict(
+    api, monkeypatch, dry_run
+):
+    """BUI-1572: a refused merge is unresolved, so paging terminates."""
+    from gixen_overlay import routes
+    from gixen_overlay.locg_lookup import LocgResolution
+
+    _, yearless = _seed_curated_conflict()
+    monkeypatch.setattr(
+        routes, "resolve_year_and_locg",
+        lambda *_a, **_kw: LocgResolution(year=1963, locg_id=None, locg_variant_id=None),
+    )
+
+    offset, pages = 0, []
+    for _ in range(3):
+        body = api.post("/api/comics/backfill-year", params={
+            "dry_run": dry_run, "active_only": "false", "offset": offset}).json()
+        pages.append(body)
+        offset = body["next_offset"]
+        if body["scanned"] == 0:
+            break
+
+    assert [p["scanned"] for p in pages] == [1, 0]
+    (entry,) = pages[0]["results"]
+    assert entry["comic_id"] == yearless
+    if dry_run == "false":
+        # A dry run never calls upsert_comic, so it predicts no merge or skip.
+        assert entry["resolved"] is False
+        assert entry["skipped"] == entry["reason"] == "curated_price_conflict"
+        assert "merged" not in entry
+
+
+def test_link_fmv_keeps_the_resolved_row_when_the_merge_is_refused(api):
+    """BUI-1572: the bid must not move to the other curated price."""
+    _, yearless = _seed_curated_conflict()
+    conn = sqlite3.connect(os.environ["DB_PATH"])
+    wanted = conn.execute(
+        "SELECT id FROM fmv WHERE comic_id=?", (yearless,)).fetchone()[0]
+    conn.close()
+    api.post("/api/bids", json={"item_id": "700000005", "max_bid": 50.0})
+
+    r = api.post("/api/bids/700000005/link-fmv",
+                 json={"comic_id": yearless, "grade": 9.0, "year": 1963})
+
+    assert r.status_code == 200, r.text
+    assert r.json()["fmv_id"] == wanted
+
+
 def test_backfill_year_offset_pages_past_unresolvable_head(api, monkeypatch):
     """BUI-721: the scan has no OFFSET, so unresolved rows re-occupy the head
     of every subsequent scan — a repeated small-limit run over an

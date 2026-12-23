@@ -1091,6 +1091,7 @@ async def api_link_fmv(item_id: str, req: LinkFmvRequest, request: Request):
             (fmv_id,),
         ).fetchone()
         if comic is not None and comic["year"] is None:
+            skip_reason: dict[str, str] = {}
             promoted_comic_id = upsert_comic(
                 db,
                 title=comic["title"],
@@ -1099,8 +1100,10 @@ async def api_link_fmv(item_id: str, req: LinkFmvRequest, request: Request):
                 variant=comic["variant"],
                 locg_id=comic["locg_id"],
                 locg_variant_id=comic["locg_variant_id"],
+                skip_reason=skip_reason,
             )
-            if promoted_comic_id != comic["id"]:
+            # A refused merge (BUI-1572) keeps the row the caller resolved.
+            if not skip_reason and promoted_comic_id != comic["id"]:
                 # BUI-925: re-resolve on the FULL key. `upsert_comic`'s merge
                 # leaves exactly one fmv row per identity on the survivor, but
                 # "one row at that grade" stopped being true once a slab row
@@ -2384,7 +2387,8 @@ async def api_backfill_year(
     PER-104 guard (a yeared sibling exists at a different year — see
     `upsert_comic`'s docstring) also reports `resolved: false`, plus
     `skipped: "yeared_sibling_conflict"` and the `year` Metron returned (for
-    diagnosis) — never `resolved: true` for a row whose `year` column is
+    diagnosis). A merge refused because two curated prices differ (BUI-1572)
+    reports the same way with `skipped: "curated_price_conflict"` — never `resolved: true` for a row whose `year` column is
     still `NULL` after the call (docs/solutions/conventions/
     an-endpoint-success-report-is-not-a-write.md: BUI-721 was exactly this —
     the response claimed a write that never happened).

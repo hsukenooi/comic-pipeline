@@ -2545,7 +2545,10 @@ def upsert_comic(
     from "guard refused" apart (e.g. a backfill endpoint reporting counts —
     see docs/solutions/conventions/an-endpoint-success-report-is-not-a-write.md)
     must pass this out-param rather than trust the return value. Left `None`
-    (the default), behavior is unchanged for every existing caller.
+    (the default), behavior is unchanged for every existing caller. The codes
+    are `yeared_sibling_conflict` and `curated_price_conflict` (BUI-1572: the
+    yeared id is returned, but the yearless row was left unmerged because two
+    curated prices differ).
 
     BUI-591/BUI-599: `title` is normalized before it becomes row identity — the
     duplicated issue number and any listing junk trailing it are removed; see
@@ -2645,6 +2648,8 @@ def upsert_comic(
             if orphan is not None:
                 if not _merge_yearless_into_yeared(conn, orphan["id"], existing_yeared["id"]):
                     conn.execute("DELETE FROM comics WHERE id=?", (orphan["id"],))
+                elif skip_reason is not None:
+                    skip_reason["code"] = "curated_price_conflict"
             conn.execute(
                 "UPDATE comics SET locg_id=COALESCE(?, locg_id), "
                 "locg_variant_id=COALESCE(?, locg_variant_id) WHERE id=?",
@@ -2773,6 +2778,8 @@ def upsert_comic(
         if orphan is not None:
             if not _merge_yearless_into_yeared(conn, orphan["id"], canonical_yeared["id"]):
                 conn.execute("DELETE FROM comics WHERE id=?", (orphan["id"],))
+            elif skip_reason is not None:
+                skip_reason["code"] = "curated_price_conflict"
         conn.execute(
             "UPDATE comics SET locg_id=COALESCE(?, locg_id), "
             "locg_variant_id=COALESCE(?, locg_variant_id) WHERE id=?",
@@ -3394,7 +3401,8 @@ def _apply_curated_cap(conn: sqlite3.Connection, run_id: str,
     The stored cap is OURS when the newest save from this `run_id` is still
     exactly what the row holds. Then a new number replaces it, and a skip
     (`cap` null) puts back the state it replaced. When it is not ours, a skip
-    changes nothing, and a number is accepted only if the row still holds what
+    changes nothing (unless the row is gone and this run saved a cap, which
+    raises), and a number is accepted only if the row still holds what
     the results file saw (`seen`). `updated_at` is part of both comparisons,
     except that a machine row priced again with an identical result still
     counts as what the results file saw.
@@ -3418,6 +3426,13 @@ def _apply_curated_cap(conn: sqlite3.Connection, run_id: str,
             == ("hand", last["cap"], last["saved_at"]))
     if not ours:
         if cap is None:
+            # BUI-1572: a merge can move this run's cap to another fmv id. A
+            # quiet no-op here would leave the retracted cap live.
+            if row is None and conn.execute(
+                    "SELECT 1 FROM fmv_curations WHERE run_id = ?",
+                    (run_id,)).fetchone() is not None:
+                raise FmvCurationConflict(
+                    f"the stored row fmv_id {fmv_id} is gone; re-run comic-fmv")
             return None
         if row is None:
             raise FmvCurationConflict(
