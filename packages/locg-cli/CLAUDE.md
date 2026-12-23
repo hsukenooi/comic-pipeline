@@ -105,7 +105,7 @@ locg collection --fields name,id
 
 # Append a title to the local wish-list cache (no LOCG round-trip).
 # `locg collection import` never touches wish-list.json (BUI-208) — it is the
-# single source of truth for wish state, so this local add (marked
+# only file that holds local wish state, so this local add (marked
 # source: local) survives a subsequent import; only a server-side removal or
 # a manual re-seed changes it.
 locg wish-list add "Amazing Spider-Man #300"
@@ -151,6 +151,8 @@ If auto-login fails (wrong credentials, rate limit, network error) the command s
 
 ## Architecture
 
+The tree covers the LOCG client path. The package also holds `_atomic.py`, `authority.py`, `cache.py`, `check_batch.py`, `collection_cache.py`, `collection_io.py`, `metron.py`, and `parsing.py`.
+
 ```
 src/locg/
 ├── __init__.py      # Package version
@@ -181,7 +183,7 @@ src/locg/
 ## Testing
 
 ```bash
-PYTHONPATH=src python3 -m pytest tests/ -v
+uv run pytest
 ```
 
 ## Dependencies

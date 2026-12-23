@@ -204,13 +204,13 @@ The photo grade outranks the seller grade for the floor. The user's grade overri
 
 Every row that reaches this step has already cleared Step 1.5's condition-defect gate. Don't re-add a dropped row here — a book the standing rule refused is out regardless of what it prices at, and pricing it spends a provider request on a book you will not bid on.
 
-Run `comic-fmv` directly — do not read `fmv.md` mid-flow. The CLI handles fetch (via `ebay-fetch sold-comps`), cache, dedup, IQR, quartiles, confidence rubric, self-exclusion, and DB upsert.
+Run `comic-fmv` directly — do not read `fmv.md` mid-flow. The CLI handles fetch (via `ebay-sold-comps`), cache, dedup, IQR, quartiles, confidence rubric, self-exclusion, and DB upsert.
 
 ```bash
 comic-fmv --batch <working_list.json> --out <results.json> --brief
 ```
 
-**Input:** Working list JSON: `[{item_id, title, issue, year, publisher?, variant?, grade, grade_confidence?, wish_tier?, locg_id?, locg_variant_id?, notes?}, ...]` for the comics that survived collection check (with photo-assessed grades from Step 2.5 if applicable). **Pass `publisher` whenever you know it — including Marvel and DC (BUI-566)** — and `variant` for non-base editions; both feed FMV accuracy (BUI-161). `ebay-sold-comps` applies per-publisher policy centrally (Marvel → `marvel`; DC and its imprints → nothing, a safe no-op; indie → the name verbatim), so withholding the field only ever loses signal. `fmv.md` owns the per-publisher detail and the limits of what the qualifier can disambiguate. Include `grade_confidence` (`high`|`medium`|`medium-low`|`low` — all four levels; fmv.md owns the haircut each applies) for comics graded from photos in Step 2.5; omit it for seller-stated grades — an absent `grade_confidence` means no bid haircut (standard 80% max bid).
+**Input:** Working list JSON: `[{item_id, title, issue, year, publisher?, variant?, grade, grade_confidence?, wish_tier?, locg_id?, locg_variant_id?, notes?}, ...]` for the comics that survived collection check (with photo-assessed grades from Step 2.5 if applicable). **Pass `publisher` whenever you know it — including Marvel and DC (BUI-566)** — and `variant` for non-base editions; both feed FMV accuracy (BUI-161). `ebay-sold-comps` applies per-publisher policy centrally (Marvel → `marvel`; DC and its imprints → nothing, a safe no-op; indie → the name verbatim), so withholding the field only ever loses signal. `fmv.md` owns the per-publisher detail and the limits of what the qualifier can disambiguate. Include `grade_confidence` (`high`|`medium`|`medium-low`|`low` — all four levels; fmv.md owns the haircut each applies) for comics graded from photos in Step 2.5; omit it for seller-stated grades — an absent `grade_confidence` means no photo haircut (Step 3's `max_bid` rules apply unchanged).
 
 **Certified (slab) rows (BUI-930)** carry the same `item_id`/`title`/`issue`/`year`/`grade` plus `certifier`, `label`, `page_quality`, `cert_number`, and `listing_type` — pass Step 1's values straight through. **Drop `grade_confidence` for these rows**; `comic-fmv` ignores it (a certified grade is not a photo judgement), so sending one is a no-op, not a haircut. A certified row never touches the raw market: no raw pool, no CGC-proxy rescue, no cross check, no ungraded anchor, no first-party comps, and none of §7a's discount factors — it prices from that certifier's own slab sales at that label only.
 
@@ -458,6 +458,6 @@ A non-zero exit from `--record` (exit 6 means a corrupt seen-store) is reported 
 
 ---
 
-## Subagent Strategy (30+ books)
+## Subagent Strategy (50+ books)
 
 `comic-fmv` fans out internally and caches hits, so one CLI call handles 50+ books — reach for subagents only if eBay identification itself is rate-limited/large, or you want the orchestrator's context tight above 50+ books. FMV always stays a single CLI call regardless — parallelize identification, not FMV. That single call is also the budget-cheapest shape: per Step 3's provider request budget (BUI-570), splitting the batch re-arms the BUI-535 breaker per chunk, and a large batch on the live provider takes minutes, not seconds.

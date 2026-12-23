@@ -374,7 +374,7 @@ Needs manual series canonical: 1 (see .notes.md)
 
 CSV exported to: ~/Downloads/locg-bulk-import-2026-05-23T14:30:00.csv
 
-**Next step:** Run `/comic:collection-sync` (it drives the LOCG upload in the browser; you only clear Cloudflare and log in).
+**Next step:** Run `/comic:collection-sync` (it drives the LOCG upload in the browser; you only log in to LOCG in Aside if asked).
 Pending push total: N rows; oldest pending = X days.
 ```
 

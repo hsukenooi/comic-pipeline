@@ -1,11 +1,11 @@
 ---
 name: comic:seller-scan
-description: Scan an eBay seller's active listings and surface any that match your LOCG wish list. Use when you want to check if a specific seller has comics you're looking for.
+description: Scan an eBay seller's active listings and surface any that match your wish-list. Use when you want to check if a specific seller has comics you're looking for.
 ---
 
 # Comic Seller Scan
 
-Fetch all active listings from an eBay seller and fuzzy-match them against your LOCG wish list. Outputs a match table you can feed directly into `/comic:buy`.
+Fetch all active listings from an eBay seller and fuzzy-match them against the wish-list on the comics server. Outputs a match table you can feed directly into `/comic:buy`.
 
 ## Input
 
@@ -134,10 +134,10 @@ runs behave normally (only new slab matches surface).
 ## Output
 
 **If this skill is running as a dispatched sub-agent** (rather than inline in
-the caller's own context), your final act is to send this output — the
-human-readable table or the `--json` object — to the dispatching agent via
-`SendMessage`. A sub-agent's plain-text return does not reach the caller on
-its own (BUI-569).
+the caller's own context), return this output, the human-readable table or the
+`--json` object, as your final message. If you have a `SendMessage` tool, also
+send it to the dispatching agent: a named teammate's plain text may not reach
+the caller (BUI-569).
 
 **Human-readable (default):**
 ```
@@ -225,11 +225,11 @@ The gate runs on the **final verified matches only** (after the Claude pass abov
 
 A dropped listing is **never marked seen** — like a never-verified candidate, it resurfaces on every re-scan so it stays visible if the seller edits the listing or the drop turns out to be a misread. It does **not** count toward `incomplete` or the exit code: it's a completed verdict, not a failed verification.
 
-Plain "staining", "foxing", and "tanning" are **not** triggers, and neither are spine tape alone, a spine split, or a missing piece of cover — those are `/comic:grade` calls. Most listings carry no seller-written condition note at all, so a blank/absent `defect_dropped` entry is not proof a listing is clean; the classifier also scans the title and the full item description (BUI-1471), but structural damage visible only in photos is still a job for `/comic:grade`.
+Plain "staining", "foxing", and "tanning" are **not** triggers, and neither is a spine split — those are `/comic:grade` calls. Most listings carry no seller-written condition note at all, so a blank/absent `defect_dropped` entry is not proof a listing is clean; the classifier also scans the title and the full item description (BUI-1471), but structural damage visible only in photos is still a job for `/comic:grade`.
 
 ## Feed matches into /comic:buy
 
-Copy the eBay URLs from the URL column (MATCH rows, plus any UNCERTAIN rows the user cleared) and pass them to `/comic:buy`. The buy workflow will identify, check your collection, calculate FMV, and add snipes.
+Copy the eBay URLs from the URL column (MATCH rows) and pass them to `/comic:buy`. The buy workflow will identify, check your collection, calculate FMV, and add snipes.
 
 **Or skip the copy step (BUI-576):** `/comic:buy` Step 1 also accepts the raw `--json` blob directly — pass `sellers[*].matches` and it pulls the `item_id`s itself, still fetching each listing fresh (no reuse of this scan's title/price/end-time — see buy.md Step 4 for the data-age rule that governs freshness downstream).
 

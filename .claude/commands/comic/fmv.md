@@ -1,6 +1,6 @@
 ---
 name: comic:fmv
-description: Calculate fair market value for a raw (ungraded) comic from eBay sold listings. Use when the user wants to price a comic, set a bid cap, or validate an auction's current price.
+description: Calculate fair market value for a raw or certified (CGC/CBCS) comic from eBay sold listings. Use when the user wants to price a comic, set a bid cap, or validate an auction's current price.
 ---
 
 # Comic FMV
@@ -53,7 +53,7 @@ Literal example (build it directly — the shape is documented here, don't grep 
 
 **Don't guess it, though.** An absent `publisher` is safe (the base query passes through untouched); a *wrong* one is not — a misattributed indie or Marvel name appends a term that narrows the pool to nothing or to the wrong market. Pass it when you actually know the publisher; leave it out when you don't.
 
-**What the Marvel qualifier does *not* do:** it cannot separate two *Marvel* volumes that share an issue number — X-Men Vol. 1 #85 and Vol. 2 #85 are both `marvel`. Only `year` disambiguates a same-publisher relaunch, so a **year-less** pre-2000 book on a relaunched masthead can still price off a pool polluted with cheap modern issues (the signature: a suspiciously low range and a LOW/degenerate confidence, while a sibling issue above the relaunch's issue ceiling prices cleanly and HIGH). Treat that as a signal to supply `year`, not as a reason to re-run. BUI-1004 measured the qualifier on sold-comps.com (the current primary): see `docs/audit/2026-09-28-marvel-query-recall.md`.
+**What the Marvel qualifier does *not* do:** it cannot separate two *Marvel* volumes that share an issue number — X-Men Vol. 1 #85 and Vol. 2 #85 are both `marvel`. Only `year` disambiguates a same-publisher relaunch, so a **year-less** pre-2000 book on a relaunched masthead can still price off a pool polluted with cheap modern issues (the signature: a suspiciously low range and a LOW/degenerate confidence, while a sibling issue above the relaunch's issue ceiling prices cleanly and HIGH). Treat that as a signal to supply `year`, not as a reason to re-run. BUI-1004 measured the qualifier on sold-comps.com: see `docs/audit/2026-09-28-marvel-query-recall.md`.
 
 `grade_confidence` (optional, `high`|`medium`|`medium-low`|`low` — **four** levels, BUI-162) is the photo-coverage confidence from `/comic:grade`. When present and low, it haircuts the max bid — `medium-low` and `low` haircut **differently** (0.70 vs 0.60), so don't collapse them. Absent → standard bid, no haircut (back-compat for seller-stated grades and manual runs): 1.00 × median on a VERY HIGH/HIGH/MEDIUM raw row, 80% of `fmv_high` otherwise (BUI-1219). A medium-low or low value always returns the row to factor × `fmv_high`.
 
@@ -147,7 +147,7 @@ The sold-comps.com API is a **shared, finite budget**, and a batch spends far mo
 
 **One batch is safe at any size (BUI-701).** `sold_comps.py` paces its own sold-comps.com dispatch in code (~48 req/min, ~20% under the provider's 60 req/min ceiling, shared across all worker threads) and gives a 429 a long, jittered backoff, so a single invocation fits the rate window on its own (a 200-book batch is covered by a mocked-clock test). **Don't chunk a batch by hand to dodge 429s** — it doesn't help, and it pays the breaker-reset cost this section warns against.
 
-**There is no `--max-workers` on `comic-fmv`.** That flag exists on `ebay-sold-comps`, which `comic-fmv` invokes with a fixed command line, so it cannot be set from this path — do not offer it to the user. Batch composition and `--force` discipline are the only levers here; concurrency is not one of them (sold-comps.com is separately capped at 4 concurrent requests internally and, since BUI-701, paced below its rate ceiling in code — so the knob would be near-inert for the default primary anyway).
+**There is no `--max-workers` on `comic-fmv`.** That flag exists on `ebay-sold-comps`, which `comic-fmv` invokes with a fixed command line, so it cannot be set from this path — do not offer it to the user. Batch composition and `--force` discipline are the only levers here; concurrency is not one of them (sold-comps.com is separately capped at 4 concurrent requests internally and, since BUI-701, paced below its rate ceiling in code — so the knob would be near-inert anyway).
 
 **A budget-exhausted zero looks exactly like an illiquid book.** A breaker-tripped fetch returns `comps=0` — shape-identical to a genuine no-comps book. After any large or repeated run, check `breaker_tripped` before telling the user a book is illiquid, and watch stderr for `<provider> appears down — N consecutive errors, circuit breaker tripped (BUI-535)`. Same discipline as the `fetch-err` ≠ `n/a` rule above.
 

@@ -54,7 +54,7 @@ Statuses: `PENDING → WON/LOST/ENDED/FAILED`, plus the soft-delete tombstone. *
 
 The scan tools (`seller-scan`, `wishlist-sellers`) reject a certified (CGC/CBCS) listing by default — pass `--include-graded` (BUI-932, off by default) to surface slabs instead.
 
-`skills/` is a symlink to `.claude/skills/`; the runnable skill bodies are in `.claude/commands/comic/`.
+The runnable skill bodies are in `.claude/commands/comic/`.
 
 ## Conventions
 

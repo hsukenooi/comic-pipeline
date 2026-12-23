@@ -179,7 +179,7 @@ Run the listings from one seller sequentially through `/comic:buy` — Gixen ses
 | Mistake | Fix |
 |---|---|
 | Wish-list books without an issue number never appear | Items like "Secret Wars HC" or "Watchmen TPB" have no `#N` in the name and are silently skipped by the matcher. This is by design — they are not searchable as individual issues. They will never surface here regardless of how many sellers carry them. |
-| 409 from the collection-check endpoint | The collection was never imported on this server. Run the LOCG import flow (`/comic:collection-add`) before re-running — the script hard-fails on a 409 rather than treating ownership as "unknown" (that would surface books you already own). |
+| 409 from the collection-check endpoint | The collection was never imported on this server. Run the LOCG import (`/comic:collection-sync` Step 5) before re-running — the script hard-fails on a 409 rather than treating ownership as "unknown" (that would surface books you already own). |
 | First run seems to hang | A cold first run searches eBay for every matchable wish-list item (~685 items at ~2 s each = ~20 min). This is expected. Progress prints to stderr — run without `2>/dev/null` to watch the cache-fill. Subsequent runs are far faster. |
 | Re-run shows no new sellers even though auctions changed | Check that the 7-day search cache has not expired and the seen-item filter is not hiding results from a prior run. To debug, confirm `COMICS_SERVER_URL` is set and check `~/.cache/wishlist-sellers/`. |
 
