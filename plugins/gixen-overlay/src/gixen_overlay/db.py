@@ -2052,15 +2052,18 @@ def _migrate_sweep_allcaps_orphans(conn: sqlite3.Connection) -> None:
 
     orphans = _find_yearless_orphans(conn)
 
+    merged = []
     for orphan in orphans:
-        _merge_yearless_into_yeared(conn, orphan["yearless_id"], orphan["yeared_id"])
+        if _merge_yearless_into_yeared(
+                conn, orphan["yearless_id"], orphan["yeared_id"]):
+            continue
         conn.execute("DELETE FROM comics WHERE id=?", (orphan["yearless_id"],))
+        merged.append((orphan["title"], orphan["issue"]))
 
-    if orphans:
+    if merged:
         logger.info(
             "_migrate_sweep_allcaps_orphans: merged %d orphan(s): %s",
-            len(orphans),
-            [(r["title"], r["issue"]) for r in orphans],
+            len(merged), merged,
         )
     _set_migration_marker(conn, "sweep_allcaps_orphans")
 
@@ -2640,8 +2643,8 @@ def upsert_comic(
                 (title, issue, *v_param),
             ).fetchone()
             if orphan is not None:
-                _merge_yearless_into_yeared(conn, orphan["id"], existing_yeared["id"])
-                conn.execute("DELETE FROM comics WHERE id=?", (orphan["id"],))
+                if not _merge_yearless_into_yeared(conn, orphan["id"], existing_yeared["id"]):
+                    conn.execute("DELETE FROM comics WHERE id=?", (orphan["id"],))
             conn.execute(
                 "UPDATE comics SET locg_id=COALESCE(?, locg_id), "
                 "locg_variant_id=COALESCE(?, locg_variant_id) WHERE id=?",
@@ -2768,8 +2771,8 @@ def upsert_comic(
             (title, issue, *v_param),
         ).fetchone()
         if orphan is not None:
-            _merge_yearless_into_yeared(conn, orphan["id"], canonical_yeared["id"])
-            conn.execute("DELETE FROM comics WHERE id=?", (orphan["id"],))
+            if not _merge_yearless_into_yeared(conn, orphan["id"], canonical_yeared["id"]):
+                conn.execute("DELETE FROM comics WHERE id=?", (orphan["id"],))
         conn.execute(
             "UPDATE comics SET locg_id=COALESCE(?, locg_id), "
             "locg_variant_id=COALESCE(?, locg_variant_id) WHERE id=?",
@@ -2803,72 +2806,157 @@ def upsert_comic(
 # ---------------------------------------------------------------------------
 
 
+# The columns that say WHICH price an `fmv` row is. Every other column is the
+# row's price state, read from the table so a later column is merged too.
+_FMV_IDENTITY_COLUMNS = ("id", "comic_id", "grade", "certifier", "label")
+
+# What sets the bid on a row. Two curated rows must agree on all of these.
+_FMV_BID_NUMBERS = ("low", "high", "bid_high", "ceiling_cap", "median",
+                    "bid_tier", "pricing_basis")
+
+
+def _yearless_fmv_pairs(
+    conn: sqlite3.Connection, yearless_id: int, yeared_id: int
+) -> list[tuple[dict, dict | None]]:
+    """Each yearless `fmv` row beside the yeared row of the same identity.
+
+    The identity is (grade, certifier, label), not grade alone (BUI-924): a
+    CGC 9.6 slab row is not a duplicate of the raw 9.6 row.
+    """
+    pairs = []
+    for row in conn.execute(
+            "SELECT * FROM fmv WHERE comic_id=?", (yearless_id,)).fetchall():
+        match = conn.execute(
+            "SELECT * FROM fmv WHERE comic_id=? AND grade=? AND certifier=? "
+            "AND label=?",
+            (yeared_id, row["grade"], row["certifier"], row["label"]),
+        ).fetchone()
+        pairs.append((dict(row), None if match is None else dict(match)))
+    return pairs
+
+
+def _is_curated(row: dict) -> bool:
+    return row.get("provenance") == FMV_PROVENANCE_HAND
+
+
+def _bid_numbers(row: dict) -> tuple:
+    basis = row.get("pricing_basis") or FMV_PRICING_BASIS_DIRECT
+    return tuple(basis if k == "pricing_basis" else row.get(k)
+                 for k in _FMV_BID_NUMBERS)
+
+
+def _curated_conflicts(pairs: list[tuple[dict, dict | None]]) -> list[dict]:
+    """The pairs where both rows are curated and their numbers differ."""
+    return [
+        {
+            "grade": yearless["grade"],
+            "certifier": yearless["certifier"],
+            "label": yearless["label"],
+            **{side: {k: row.get(k) for k in _FMV_BID_NUMBERS}
+               for side, row in (("yearless", yearless), ("yeared", yeared))},
+        }
+        for yearless, yeared in pairs
+        if yeared is not None
+        and _is_curated(yearless) and _is_curated(yeared)
+        and _bid_numbers(yearless) != _bid_numbers(yeared)
+    ]
+
+
+def _merged_price_state(
+    keep: dict, drop: dict, columns: list[str]
+) -> tuple[dict, bool]:
+    """What the surviving row `keep` takes from the deleted row `drop`.
+
+    Returns `(updates, whole)`; `whole` means `drop`'s price state replaces
+    `keep`'s outright. Price states are not mixed column by column, because
+    that can put a price beside a flag, or a cap beside a price.
+
+    A curated row wins whole. Otherwise a row holding a price or a flag keeps
+    its state, and a bare stub takes the other row's. The one exception is a
+    band with a single end, which takes the missing end from another price.
+    """
+    take_all = {k: drop[k] for k in columns}
+
+    def fill(skip: tuple[str, ...] = ()) -> dict:
+        return {k: drop[k] for k in columns
+                if k not in skip and keep[k] is None and drop[k] is not None}
+
+    def decided(row: dict) -> bool:
+        return any(row.get(k) is not None
+                   for k in ("low", "high", "flag_reason"))
+
+    if _is_curated(keep):
+        return {}, False
+    if _is_curated(drop):
+        return take_all, True
+    if not decided(keep):
+        return (take_all, True) if decided(drop) else (fill(), False)
+    if keep.get("flag_reason") or drop.get("flag_reason"):
+        return {}, False
+    low = keep["low"] if keep["low"] is not None else drop["low"]
+    high = keep["high"] if keep["high"] is not None else drop["high"]
+    one_ended = (keep["low"] is None) != (keep["high"] is None)
+    if not one_ended or low is None or high is None or low > high:
+        return {}, False
+    updates = fill(("median", "bid_tier", "ceiling_cap", "bid_high"))
+    # BUI-1242: the bid basis belongs to the `high` it came with.
+    if keep["high"] is None:
+        updates["bid_high"] = drop.get("bid_high")
+    return updates, False
+
+
 def _merge_yearless_into_yeared(
     conn: sqlite3.Connection, yearless_id: int, yeared_id: int
-) -> None:
+) -> list[dict]:
     """Reparent all fmv children from a yearless orphan onto a yeared row.
 
-    For each fmv IDENTITY on yearless_id — (grade, certifier, label), not
-    grade alone (BUI-924):
+    For each fmv identity on yearless_id (see `_yearless_fmv_pairs`):
     - No conflict (yeared has no fmv at that identity): reassign comic_id
       in-place.
-    - Conflict (yeared already has fmv at that identity): COALESCE non-null
-      fields into the yeared fmv, reparent bid_fmvs and bids.fmv_id, then
-      delete the duplicate yearless fmv row.
+    - Conflict (yeared already has fmv at that identity): move the price state
+      onto the yeared fmv per `_merged_price_state`, reparent bid_fmvs and
+      bids.fmv_id, then delete the duplicate yearless fmv row.
 
-    Keying the lookup on grade alone would treat a yearless CGC 9.6 slab row
-    as a duplicate of the yeared raw 9.6 row, COALESCE two different markets'
-    prices into one, and DELETE the slab — and the yeared row's own UNIQUE
-    constraint no longer stops it, because the two rows are legitimately
-    distinct under the widened key.
+    BUI-1572: when two curated rows at one identity hold different numbers,
+    nothing about this book is changed, a warning names both, and the
+    conflicts are returned. An empty list means the merge ran.
 
-    Does NOT delete the yearless comics row — caller's responsibility.
+    Does NOT delete the yearless comics row. The caller does, and ONLY on an
+    empty return: deleting it cascades to the `fmv` rows left behind.
     """
-    yearless_fmvs = conn.execute(
-        "SELECT id, grade, low, high, comps, confidence, notes, updated_at, "
-        "certifier, label, pricing_basis, bid_high "
-        "FROM fmv WHERE comic_id=?",
-        (yearless_id,),
-    ).fetchall()
-
-    for yfmv in yearless_fmvs:
-        yeared_fmv = conn.execute(
-            "SELECT id FROM fmv WHERE comic_id=? AND grade=? AND certifier=? "
-            "AND label=?",
-            (yeared_id, yfmv["grade"], yfmv["certifier"], yfmv["label"]),
+    pairs = _yearless_fmv_pairs(conn, yearless_id, yeared_id)
+    conflicts = _curated_conflicts(pairs)
+    if conflicts:
+        book = conn.execute(
+            "SELECT title, issue, year FROM comics WHERE id=?", (yeared_id,)
         ).fetchone()
+        logger.warning(
+            "_merge_yearless_into_yeared: NOT merging %s #%s (%s), comics %s "
+            "into %s: two curated prices differ: %s",
+            book["title"], book["issue"], book["year"], yearless_id,
+            yeared_id, conflicts)
+        return conflicts
 
+    columns = [
+        r["name"] for r in conn.execute("PRAGMA table_info(fmv)")
+        if r["name"] not in _FMV_IDENTITY_COLUMNS
+    ]
+    for yfmv, yeared_fmv in pairs:
         if yeared_fmv is None:
             conn.execute("UPDATE fmv SET comic_id=? WHERE id=?", (yeared_id, yfmv["id"]))
         else:
-            # Merge non-null fields from yearless into yeared (COALESCE keeps
-            # existing non-null values; yearless fills gaps only).
-            conn.execute(
-                """
-                UPDATE fmv SET
-                    low           = COALESCE(low,        ?),
-                    high          = COALESCE(high,       ?),
-                    comps         = COALESCE(comps,      ?),
-                    confidence    = COALESCE(confidence, ?),
-                    notes         = COALESCE(notes,      ?),
-                    updated_at    = COALESCE(updated_at, ?),
-                    -- BUI-924: travels with `low`/`notes` deliberately. The
-                    -- merge can COALESCE a price UP from the yearless row;
-                    -- leaving its basis behind would strip that price's
-                    -- haircut and silently raise the cap it computes.
-                    pricing_basis = COALESCE(pricing_basis, ?),
-                    -- BUI-1242: travels with `high` for the same reason. The
-                    -- RHS reads the OLD row, so this fires exactly when the
-                    -- COALESCE above takes the yearless high.
-                    bid_high      = CASE WHEN high IS NULL THEN ? ELSE bid_high END
-                WHERE id=?
-                """,
-                (
-                    yfmv["low"], yfmv["high"], yfmv["comps"],
-                    yfmv["confidence"], yfmv["notes"], yfmv["updated_at"],
-                    yfmv["pricing_basis"], yfmv["bid_high"], yeared_fmv["id"],
-                ),
-            )
+            updates, whole = _merged_price_state(yeared_fmv, yfmv, columns)
+            if updates:
+                marks = ", ".join(f"{k} = ?" for k in updates)
+                conn.execute(f"UPDATE fmv SET {marks} WHERE id = ?",
+                             (*updates.values(), yeared_fmv["id"]))
+            if whole:
+                # A curation resolves by fmv_id, so it follows its price. The
+                # replaced state's own records must not shadow it.
+                conn.execute("DELETE FROM fmv_curations WHERE fmv_id=?",
+                             (yeared_fmv["id"],))
+                conn.execute("UPDATE fmv_curations SET fmv_id=? WHERE fmv_id=?",
+                             (yeared_fmv["id"], yfmv["id"]))
             # Reparent bid_fmvs; preserve the higher is_primary if both exist.
             for bf in conn.execute(
                 "SELECT bid_id, is_primary FROM bid_fmvs WHERE fmv_id=?",
@@ -2897,31 +2985,39 @@ def sweep_orphan_yearless_comics(
     """Find yearless rows that have a yeared sibling and merge them in.
 
     When dry_run=True reports what would change without touching the DB.
-    Returns a summary dict with 'merged' (or 'would_merge') count and details.
+    Returns a summary dict with 'merged' (or 'would_merge') count and details,
+    plus 'conflict_count' and 'conflicts' for the books left unmerged because
+    two curated prices differ (BUI-1572).
     """
-    orphans = _find_yearless_orphans(conn)
-
-    details = [
-        {
+    details: list[dict] = []
+    conflicts: list[dict] = []
+    for row in _find_yearless_orphans(conn):
+        ids = (row["yearless_id"], row["yeared_id"])
+        found = (_curated_conflicts(_yearless_fmv_pairs(conn, *ids)) if dry_run
+                 else _merge_yearless_into_yeared(conn, *ids))
+        book = {
             "title": row["title"],
             "issue": row["issue"],
             "yearless_id": row["yearless_id"],
             "yeared_id": row["yeared_id"],
         }
-        for row in orphans
-    ]
+        if found:
+            conflicts.append({**book, "rows": found})
+            continue
+        details.append(book)
+        if not dry_run:
+            conn.execute("DELETE FROM comics WHERE id=?", (row["yearless_id"],))
 
+    summary = {"details": details, "conflict_count": len(conflicts),
+               "conflicts": conflicts}
     if dry_run:
-        return {"dry_run": True, "would_merge": len(details), "details": details}
-
-    for row in orphans:
-        _merge_yearless_into_yeared(conn, row["yearless_id"], row["yeared_id"])
-        conn.execute("DELETE FROM comics WHERE id=?", (row["yearless_id"],))
-    if orphans:
+        return {"dry_run": True, "would_merge": len(details), **summary}
+    if details:
         conn.commit()
 
-    logger.info("sweep_orphan_yearless_comics: merged %d orphan(s)", len(orphans))
-    return {"dry_run": False, "merged": len(details), "details": details}
+    logger.info("sweep_orphan_yearless_comics: merged %d orphan(s), refused %d",
+                len(details), len(conflicts))
+    return {"dry_run": False, "merged": len(details), **summary}
 
 
 # ---------------------------------------------------------------------------
