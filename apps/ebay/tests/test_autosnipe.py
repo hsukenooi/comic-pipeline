@@ -229,6 +229,109 @@ def test_duplicate_listing_keeps_first_ending(tmp_path):
     assert by_id(s)["1"].skip.startswith("Duplicate") and not by_id(s)["2"].skip
 
 
+def won(days_ago):
+    return {"status": "WON", "end_date_iso": iso(-24 * days_ago)}
+
+
+def later_night(tmp_path, title, snipe_title, **row):
+    """Watch one single on a night when an earlier night's snipe is in gixen."""
+    snipe = {"item_id": "77", "title": snipe_title, "status": "PENDING", **row}
+    year = autosnipe.YEAR.search(title)
+    fake = Fake(watch("1"), {"1": listing("1", title, cover_year=int(year.group()) if year else None)},
+                snipes=[snipe])
+    s = make(fake, tmp_path)
+    s.execute()
+    return s, fake, by_id(s)["1"]
+
+
+@pytest.mark.parametrize("row,dup", [
+    ({"status": "PENDING"}, True),
+    ({"status": None}, True),
+    (won(2), True),
+    (won(29), True),
+    ({"status": "WON"}, True),
+    ({"status": "WON", "end_date_iso": "soon"}, True),
+    (won(31), False),
+    ({"status": "LOST", "end_date_iso": iso(-24)}, False),
+])
+def test_copy_on_a_later_night_waits_for_the_first_one(tmp_path, row, dup):
+    title = "X-Men #141 (1981)"
+    _, fake, b = later_night(tmp_path, title, title, **row)
+    assert (b.skip_code == "duplicate") is dup, b.skip
+    assert bool(b.skip) is dup
+    # Skipped before any grading or pricing, and not recorded, so it comes back.
+    assert any(c[0] == "comic-fmv" for c in fake.calls) is not dup
+    assert (["ebay-watchlist", "--record", "1", "--outcome", "sniped"] in fake.calls) is not dup
+    if dup:
+        assert not any(c[:2] == ["ebay-watchlist", "--record"] for c in fake.calls)
+
+
+def test_second_copy_is_sniped_once_the_first_is_lost(tmp_path):
+    title = "X-Men #141 (1981)"
+    _, _, b = later_night(tmp_path, title, title)
+    assert b.skip_code == "duplicate"
+    s, _, b = later_night(tmp_path, title, title, status="LOST")
+    assert not b.skip and s.sniped() == [b]
+
+
+@pytest.mark.parametrize("watched,sniped", [
+    ("Amazing Spider-Man #124 (1973)", "Iron Man #124 (1979)"),
+    ("Amazing Spider-Man #124", "Iron Man #124"),
+    ("Absolute Flash #10 (2025)", "Absolute Green Lantern #10 (2025)"),
+    ("X-Men #1 (1991)", "X-Force #1 (1991)"),
+    ("Batman #12 (1993)", "Batman Adventures #12 (1993)"),
+    ("X-Men #3 (1965)", "X-Men Annual #3 (1965)"),
+    ("X-Men Annual #3 (1979)", "X-Men #3 (1979)"),
+    ("X-Men #1 (1991)", "X-Men #1 (1963)"),
+    ("X-Men #141 (1981)", "X-Men #142 (1981)"),
+])
+def test_a_snipe_on_a_different_book_does_not_block(tmp_path, watched, sniped):
+    _, _, b = later_night(tmp_path, watched, sniped)
+    assert b.skip_code != "duplicate", b.skip
+
+
+@pytest.mark.parametrize("watched,sniped", [
+    ("Uncanny X-Men #141 (1981)", "The X-Men #141 VF"),
+    ("Thor #337 (1983)", "The Mighty Thor #337 (1983)"),
+    ("X-Men Annual #3 (1979)", "X-Men Annual 3 1979"),
+    ("X-Men #141 (1981)", "X-Men #0141 CGC 9.4"),
+    ("Amazing Spider-Man #298 (1988)", "Amazing Spider-Man #298 1988 Newsstand Variant CGC 9.0"),
+    ("Amazing Spider-Man #299 (1988)", "Amazing Spider-Man #298-300 Lot of 3 VF 1988"),
+])
+def test_a_snipe_on_the_same_book_blocks(tmp_path, watched, sniped):
+    _, _, b = later_night(tmp_path, watched, sniped)
+    assert b.skip_code == "duplicate", b.skip
+
+
+def test_the_items_own_row_never_blocks_it(tmp_path):
+    s = make(Fake([], {}), tmp_path)
+    s.snipe_rows = [{"item_id": "1", "title": "X-Men #141 (1981)", "status": "PENDING"}]
+    b = autosnipe.Book("1", "u/1", "t", NOW, series="X-Men", issue="141", year=1981)
+    s.books = [b]
+    s.drop_duplicates()
+    assert not b.skip
+
+
+@pytest.mark.parametrize("lots", [False, True])
+def test_a_snipe_title_that_cannot_be_read_is_noted(tmp_path, monkeypatch, lots):
+    real = autosnipe.snipe_books
+
+    def read(title, **kw):
+        if title == "bad":
+            raise ValueError("boom")
+        return real(title, **kw)
+
+    monkeypatch.setattr(autosnipe, "snipe_books", read)
+    item = plain_lot() if lots else listing("9", "X-Men #141 (1981)")
+    iid = item["item_id"]
+    fake = Fake(watch(iid), {iid: item},
+                snipes=[{"item_id": "77", "title": "bad", "status": "PENDING"}])
+    s = make(fake, tmp_path)
+    s.execute()
+    assert not by_id(s)[iid].skip, by_id(s)[iid].skip
+    assert [n for n in s.notes if "77" in n] == ["could not read the title of snipe 77: boom"]
+
+
 def test_ungraded_book_is_photo_graded_and_priced_at_photo_grade(tmp_path):
     seats = {"1": {"seats": [], "policy": {"consensus": {"grade": 6.0, "confidence": "MEDIUM"}}}}
     fake = Fake(watch("1"), {"1": listing("1", "X-Men #141 (1981)", grade=None)}, seats=seats)

@@ -12,7 +12,8 @@ Flow (each step shells out to the same console script /comic:buy uses):
   2. gixen list --json                      drop items that already have a snipe
   3. timing                                 skip auctions ending within 6 hours
   4. ebay_fetch (import)                    fetch each listing fresh
-  5. identify, BIN, defect, duplicate gates
+  5. identify, BIN, defect, duplicate gates. A single is a duplicate when another
+     listing tonight, a live snipe, or a recent win covers the same book (BUI-1594)
   6. locg collection check-batch            skip owned, flagged, or stale rows (R11)
   7. grade-photos + grade-seats             photo-grade raw books with no stated
                                             grade or a price above $100
@@ -187,6 +188,9 @@ _COUNT_WORDS = ("two", "three", "four", "five", "six", "seven", "eight", "nine",
 LOT_WORD_COUNT = re.compile(
     rf"\b({'|'.join(_COUNT_WORDS)}|both)\s+(?:comic\s+)?(?:comics?|books?|issues?)\b", re.I)
 YEAR = re.compile(r"(?<![#\d])(?:19[3-9]\d|20\d\d)(?!\d)")
+# A win this recent still blocks a second copy (BUI-1594). The collection check
+# covers older wins, once they are recorded there.
+JUST_WON_DAYS = 30
 # Words too common to show that two series names are the same book.
 SERIES_STOPWORDS = frozenset(
     "the of a and marvel dc comics comic limited series mini super heroes uncanny incredible "
@@ -243,7 +247,7 @@ SKIP_MESSAGES = {
     "lot_words": ("The lot listing says more than the run can read", BUY),
     "lot_grade": ("The lot states no single grade", BUY),
     "lot_owned": ("You already own half or more of this lot", NOTHING),
-    "duplicate": ("A second listing of a book that ends sooner elsewhere", NOTHING),
+    "duplicate": ("Another listing, snipe, or recent win already covers this book", NOTHING),
     "pilot_book": ("May be the pilot book, which the pilot snipes on its own",
                    "price it with /comic:buy if it is a different book"),
     "owned": ("You already own it", NOTHING),
@@ -317,24 +321,45 @@ def fmv_problem(r):
     return None
 
 
-def same_book(a, b):
-    """Whether two (series, issue, year) may be one book. Errs toward yes."""
+def _series_pair(a, b):
+    """The telling words of both series names, or None when the issue, the years
+    or the annual marking already tell two (series, issue, year) books apart."""
     if a[1].lstrip("0") != b[1].lstrip("0"):
-        return False
+        return None
     if a[2] and b[2] and abs(int(a[2]) - int(b[2])) > 2:
-        return False
+        return None
     one, two = (set(re.findall(r"[a-z0-9]+", x[0].lower())) for x in (a, b))
     if ("annual" in one) != ("annual" in two):
-        return False
-    return bool(((one - SERIES_STOPWORDS) or one) & ((two - SERIES_STOPWORDS) or two))
+        return None
+    return (one - SERIES_STOPWORDS) or one, (two - SERIES_STOPWORDS) or two
 
 
-def snipe_books(title):
-    """The (series, issue, year) books a snipe's eBay title names, if readable."""
+def same_book(a, b):
+    """Whether two (series, issue, year) may be one book. Errs toward yes, for lots."""
+    pair = _series_pair(a, b)
+    return bool(pair and pair[0] & pair[1])
+
+
+def same_single(a, b):
+    """Whether two (series, issue, year) are one book. The series words must all
+    match, so X-Men is not X-Force and Batman is not Batman Adventures."""
+    pair = _series_pair(a, b)
+    return bool(pair and pair[0] == pair[1])
+
+
+def snipe_books(title, *, mark_annual=False):
+    """The (series, issue, year) books a snipe's eBay title names, if readable.
+
+    identify leaves "Annual" out of the series. mark_annual puts it back, as a
+    watched Book's series has it.
+    """
     from comic_identity import identify_comic
     ident = identify_comic(title)
     issues = ident.constituent_issues if ident.is_lot else [ident.issue]
-    return [(ident.series, str(n), ident.year) for n in issues if ident.series and n]
+    series = ident.series
+    if mark_annual and series and ident.edition == "annual":
+        series = f"{series} Annual"
+    return [(series, str(n), ident.year) for n in issues if series and n]
 
 
 def lot_year(item, title):
@@ -769,11 +794,39 @@ class Autosnipe:
         elif problem:
             b.drop(*problem)
 
+    def books_in_snipe(self, row, **kw):
+        """snipe_books for one gixen row. A title it cannot read is noted."""
+        try:
+            return snipe_books(row.get("title") or "", **kw)
+        except Exception as e:  # noqa: BLE001 -- one bad title must not stop the run
+            note = f"could not read the title of snipe {row.get('item_id')}: {e}"
+            if note not in self.notes:
+                self.notes.append(note)
+            return []
+
+    def blocks_second_copy(self, row):
+        """A live snipe, or one just won. An undated win counts as just won."""
+        if row.get("status") != "WON":
+            return True
+        end = parse_time(row.get("end_date_iso"))
+        return end is None or self.now - end <= timedelta(days=JUST_WON_DAYS)
+
     def drop_duplicates(self):
-        seen = {}
+        """One copy of a single: across tonight's list and earlier nights' snipes."""
         # Lots are compared book by book, after pricing (apply_spend_cap).
-        for b in sorted(self.live(), key=lambda x: x.end or self.now):
-            if b.lot:
+        singles = [b for b in self.live() if not b.lot]
+        if not singles:
+            return
+        sniped = [(book, str(r.get("item_id"))) for r in self.snipe_rows
+                  if self.blocks_second_copy(r)
+                  for book in self.books_in_snipe(r, mark_annual=True)]
+        seen = {}
+        for b in sorted(singles, key=lambda x: x.end or self.now):
+            mine = (b.series, b.issue, b.year)
+            hit = next((iid for other, iid in sniped
+                        if iid != b.item_id and same_single(mine, other)), None)
+            if hit:
+                b.drop("duplicate", f"Duplicate – a snipe already covers this book ({hit})")
                 continue
             key = (b.series.lower(), b.issue, b.year)
             if key in seen:
@@ -1063,10 +1116,10 @@ class Autosnipe:
         # (book, item_id, from a lot). Lots sniped earlier block lots and singles.
         claimed = [((v["series"], n, v.get("year")), iid, True)
                    for iid, v in self.lots.items() for n in v["issues"]]
-        # A live snipe on anything blocks a lot. Singles stay as they were.
+        # A live or won snipe on anything blocks a lot. drop_duplicates did singles.
         if any(b.lot for b in self.live()):
             claimed += [(book, str(r.get("item_id")), False) for r in self.snipe_rows
-                        for book in snipe_books(r.get("title") or "")]
+                        for book in self.books_in_snipe(r)]
         for b in sorted(self.live(), key=lambda x: x.end or self.now):
             books = [(b.series, n, b.year) for n in (b.lot or [b.issue]) if n not in b.owned]
             # Two singles are left to drop_duplicates.
