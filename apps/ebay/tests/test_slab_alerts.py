@@ -741,6 +741,28 @@ def test_vintage_price_rule_only_pre_1975_with_market(capsys):
     assert len(sa.check_copies([unpriced], CFG, lambda _id: full_item())) == 1
 
 
+@pytest.mark.parametrize("prev", [
+    [],
+    # Stamped by the floor before BUI-1592, at an unchanged bid.
+    [{"item_id": "111111111111", "comic_id": 7, "dropped_reason": "vintage_price: 9.8",
+      "dropped_at": NOW.isoformat(), "dropped_price": 100.0}],
+])
+def test_scan_vintage_price_floor_skips_auctions(server, monkeypatch, prev):
+    monkeypatch.setitem(BOOK, "year", 1974)
+    server["prev"] = prev
+    title = "Amazing Spider-Man #23 CGC 9.8 1974"
+    end = (NOW + timedelta(hours=20)).isoformat().replace("+00:00", "Z")
+    auction = summary(title=title, price="100.00", options=("AUCTION",), end=end)
+    bin_copy = summary("111111111112", title=title, price="100.00")
+    s = sa.scan(dry_run=False, now=NOW, search=lambda *a, **k: [auction, bin_copy],
+                fetch=lambda _id: full_item(),
+                fmv=lambda rows, probe: {r["item_id"]: fmv() for r in rows},
+                out=lambda _s: None)
+    assert s["alerts"] == 1 and s["edition_dropped"] == {"vintage_price": 1}
+    assert len(server["tg"]) == 1 and "111111111111" in server["tg"][0][1]["text"]
+    assert [d["item_id"] for d in _drop_posts(server) if d["dropped_reason"]] == ["111111111112"]
+
+
 def _auction_book_scan(hours, stats):
     end = (NOW + timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
     s = summary(options=("AUCTION",), end=end)

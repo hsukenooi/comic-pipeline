@@ -24,8 +24,11 @@ One scan, run every 12 hours by `com.comics.slab-alerts`:
      - Buy It Now is a deal: expected <= ceiling and expected <= threshold.
      - An auction is a snipe candidate, not a deal (its current bid says
        nothing about the final price): last day, and current bid < max bid.
-  8. Checks. `slab_checks.check_listing` on the full item. A weak seller
-     drops the copy; no returns is shown in the alert, never dropped.
+  8. Checks. The vintage price floor (BUI-1437: pre-1975, CGC 9.6+, under
+     half of market) drops Buy It Now copies only (BUI-1592): an auction's
+     price is just its current bid. `slab_checks.check_listing` runs on the
+     full item. A weak seller drops the copy; no returns is shown in the
+     alert, never dropped.
   9. Send. One Telegram message (HTML) per copy: Buy It Now first, largest
      discount first, then auctions by end time. The book name links to eBay.
      Buttons: auction "Snipe $N" / "Skip", Buy It Now "Open on eBay" / "Skip".
@@ -434,7 +437,8 @@ def _keyword(title: str, issue: str) -> str:
 
 _EDITION_RULES = {"signature", "marker", "lot", "mmyy", "pubyear", "vintage_price"}
 # BUI-1437: a pre-1975 CGC 9.6+ listed under this fraction of market is
-# treated as a wrong edition (rule 8 price floor).
+# treated as a wrong edition (rule 8 price floor). Not for auctions (BUI-1592):
+# their price is only the current bid.
 VINTAGE_PRICE_FLOOR_FRACTION = 0.5
 
 
@@ -516,7 +520,10 @@ def scan_book(book: dict, cfg: dict, prev_rows: dict[str, dict], now: datetime,
         observations.append(obs)
         # Old/new skew: an old server returns rows without the drop keys, and
         # .get() reads that as "no drop".
-        if drop_remembered(prev, copy["price"], cfg, now):
+        # BUI-1592: an auction stamped by the old price floor is not held back.
+        floored_auction = (copy["listing_type"] == "Auction"
+                           and str((prev or {}).get("dropped_reason")).startswith("vintage_price"))
+        if not floored_auction and drop_remembered(prev, copy["price"], cfg, now):
             if stats is not None:  # dropped before at this price: skip the refetch
                 stats["drop_remembered"] = stats.get("drop_remembered", 0) + 1
             continue
@@ -633,7 +640,8 @@ def check_copies(copies: list[dict], cfg: dict, fetch,
             stats["fetch_failed"] += 1
             continue
         vintage = ({"grade": c["grade"], "price": c["price"], "price_floor": VINTAGE_PRICE_FLOOR_FRACTION * c["market"]}
-                   if c.get("year") is not None and c["year"] < 1975
+                   if c.get("listing_type") != "Auction"
+                   and c.get("year") is not None and c["year"] < 1975
                    and c.get("market") is not None else {})
         reason = slab_edition_reason(
             c.get("title") or "",
