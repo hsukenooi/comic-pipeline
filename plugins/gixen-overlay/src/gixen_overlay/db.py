@@ -2984,6 +2984,7 @@ def _merge_yearless_into_yeared(
             )
             # Delete the now-redundant yearless fmv (cascade cleans its bid_fmvs).
             conn.execute("DELETE FROM fmv WHERE id=?", (yfmv["id"],))
+    return []
 
 
 def sweep_orphan_yearless_comics(
