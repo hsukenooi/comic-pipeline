@@ -50,7 +50,7 @@ table as-is; five column groups carry weight downstream:
   list means "scanned, nothing found") plus the raw note as
   `condition_description`. `/comic:buy` Step 1.5 drops these rows before FMV;
   standalone, surface the column and let the user decide. Plain "staining",
-  "foxing", "tanning", spine tape alone and spine splits are deliberately **not**
+  "foxing", "tanning", and spine splits are deliberately **not**
   triggers — `apps/ebay/src/condition_defects.py` is the one tested definition.
 - **Cert / PQ (BUI-923)** — `Cert` renders the certifier plus a non-Universal label
   (e.g. `CGC`, `CGC SS`); `PQ` renders the page quality (e.g. `OW/W`); both are

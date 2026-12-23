@@ -59,13 +59,13 @@ Five components:
 | check code | owner | threshold env var |
 |---|---|---|
 | `exposure_ceiling` | this package (`server/policy.py`) | `POLICY_EXPOSURE_CEILING` |
-| `unpriced_entry` | overlay — see root `CLAUDE.md` | none |
-| `over_fmv` | overlay — see root `CLAUDE.md` | `POLICY_FMV_MULTIPLE` |
-| `recomputed_cap` | overlay — see root `CLAUDE.md` | none (fixed rung constants) |
-| `fmv_staleness` | overlay — see root `CLAUDE.md` | `POLICY_FMV_STALE_DAYS` |
-| `duplicate_comic` | overlay — see root `CLAUDE.md` | none |
+| `unpriced_entry` | overlay — see `docs/reference/fmv-pipeline-and-policy.md` | none |
+| `over_fmv` | overlay — see `docs/reference/fmv-pipeline-and-policy.md` | `POLICY_FMV_MULTIPLE` |
+| `recomputed_cap` | overlay — see `docs/reference/fmv-pipeline-and-policy.md` | none (fixed rung constants) |
+| `fmv_staleness` | overlay — see `docs/reference/fmv-pipeline-and-policy.md` | `POLICY_FMV_STALE_DAYS` |
+| `duplicate_comic` | overlay — see `docs/reference/fmv-pipeline-and-policy.md` | none |
 
-The overlay (`plugins/gixen-overlay/src/gixen_overlay/policy.py`) contributes its five checks via the `check_bid_write` hookspec (`gixen/plugins.py`) — it has no CLAUDE.md of its own, so its two threshold env vars are documented in the root `CLAUDE.md`'s "gixen-overlay" architecture section, not here. This package owns only `exposure_ceiling` and the blocking mechanism below, which is shared by both packages' checks.
+The overlay (`plugins/gixen-overlay/src/gixen_overlay/policy.py`) contributes its five checks via the `check_bid_write` hookspec (`gixen/plugins.py`) — it has no CLAUDE.md of its own, so its two threshold env vars are documented in the repo root's `docs/reference/fmv-pipeline-and-policy.md`, not here. This package owns only `exposure_ceiling` and the blocking mechanism below, which is shared by both packages' checks.
 
 **Host-owned vars:**
 

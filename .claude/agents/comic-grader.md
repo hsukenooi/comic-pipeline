@@ -109,7 +109,7 @@ PROCEDURE:
 6. State any cap.
 7. Apply the scale, anchored on the enumerated defects.
 8. Reconcile with the SELLER-STATED GRADE rule.
-9. Send the OUTPUT FORMAT block(s) to `main` via `SendMessage` as your final act; plain-text returns do not reach the caller (BUI-569).
+9. Return the OUTPUT FORMAT block(s) as your final message. If you have a `SendMessage` tool, also send them to `main`: a named teammate's plain text may not reach the caller (BUI-569).
 
 OUTPUT FORMAT (exactly this, no preamble — one block per comic, labelled by item id when grading a batch). Write each label as plain text at the start of its line (`GRADE: 8.5`), never bold or other markdown (`**GRADE:**`); the harness parses them literally:
 PHOTO MAP: img-01: [content type], img-02: [content type], ... (one line per image)

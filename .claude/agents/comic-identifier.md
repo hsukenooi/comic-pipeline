@@ -45,9 +45,9 @@ Return **only** the table (plus any fetch-failure lines). Do not include raw JSO
 intermediate reasoning, or parsing notes — the caller's context receives only this
 output.
 
-**Your final act is to send that table to `main` via `SendMessage`** — plain text you
-return does not reach the caller on its own; going idle without this call leaves the
-dispatcher with nothing to read (BUI-569).
+**Your final message is that table.** The dispatcher reads it as your result. If you have a
+`SendMessage` tool, also send the table to `main`: a named teammate's plain text may not
+reach the dispatcher (BUI-569).
 
 The columns `ebay-fetch --identify` emits — pass them through exactly as printed, and
 never add, drop or reorder one:
