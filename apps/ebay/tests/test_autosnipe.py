@@ -253,6 +253,9 @@ def later_night(tmp_path, title, snipe_title, **row):
     ({"status": "WON", "end_date_iso": "soon"}, True),
     (won(31), False),
     ({"status": "LOST", "end_date_iso": iso(-24)}, False),
+    ({"status": "ENDED", "end_date_iso": iso(-24)}, True),
+    ({"status": "ENDED"}, True),
+    ({"status": "ENDED", "end_date_iso": iso(-24 * 31)}, False),
 ])
 def test_copy_on_a_later_night_waits_for_the_first_one(tmp_path, row, dup):
     title = "X-Men #141 (1981)"
@@ -284,6 +287,9 @@ def test_second_copy_is_sniped_once_the_first_is_lost(tmp_path):
     ("X-Men Annual #3 (1979)", "X-Men #3 (1979)"),
     ("X-Men #1 (1991)", "X-Men #1 (1963)"),
     ("X-Men #141 (1981)", "X-Men #142 (1981)"),
+    ("X-Factor #1 (1986)", "X-Men #1 (1986)"),
+    ("Marvel Comics Presents #1 (1988)", "DC Comics Presents #1 (1988)"),
+    ("Classic X-Men #1 (1986)", "X-Men #1 (1986)"),
 ])
 def test_a_snipe_on_a_different_book_does_not_block(tmp_path, watched, sniped):
     _, _, b = later_night(tmp_path, watched, sniped)
@@ -301,6 +307,56 @@ def test_a_snipe_on_a_different_book_does_not_block(tmp_path, watched, sniped):
 def test_a_snipe_on_the_same_book_blocks(tmp_path, watched, sniped):
     _, _, b = later_night(tmp_path, watched, sniped)
     assert b.skip_code == "duplicate", b.skip
+
+
+@pytest.mark.parametrize("watched,sniped", [
+    ("Fantastic Four #52 (1966)", "Fantastic Four Vol 1 #52 1966"),
+    ("Amazing Spider-Man #300 (1988)", "ASM #300"),
+    ("Amazing Spider-Man #300 (1988)", "Amazing Spider-Man (1963) #300 VF"),
+    ("X-Men #101 (1976)", "Bronze Age X-Men #101 1976"),
+    ("Doctor Strange #1 (1974)", "Dr. Strange #1 1974"),
+    ("Amazing Spider-Man #300 (1988)", "Spiderman #300 1988"),
+    ("Uncanny X-Men #266 (1990)", "Marvel Key Uncanny X-Men #266 1st Gambit"),
+])
+def test_seller_wording_does_not_hide_the_same_book(tmp_path, watched, sniped):
+    _, _, b = later_night(tmp_path, watched, sniped)
+    assert b.skip_code == "duplicate", b.skip
+
+
+@pytest.mark.parametrize("first,second", [
+    ("X-Men #141 (1981)", "Uncanny X-Men #141 (1981)"),
+    ("X-Men #141 (1981)", "X-Men #141"),
+])
+def test_two_copies_on_one_night_need_not_be_named_alike(tmp_path, first, second):
+    fake = Fake(watch("1", hours=24) + watch("2"),
+                {"1": listing("1", first, hours=24, cover_year=1981),
+                 "2": listing("2", second, cover_year=1981 if "(" in second else None)})
+    s = make(fake, tmp_path)
+    s.execute()
+    assert not by_id(s)["1"].skip and by_id(s)["2"].skip_code == "duplicate"
+
+
+@pytest.mark.parametrize("title", [None, "300  1 Dark Horse"])
+@pytest.mark.parametrize("lots", [False, True])
+def test_a_snipe_that_names_no_book_is_noted_once(tmp_path, title, lots):
+    item = plain_lot() if lots else listing("9", "X-Men #141 (1981)")
+    iid = item["item_id"]
+    fake = Fake(watch(iid), {iid: item},
+                snipes=[{"item_id": "77", "title": title, "status": "PENDING"}])
+    s = make(fake, tmp_path)
+    s.execute()
+    assert not by_id(s)[iid].skip, by_id(s)[iid].skip
+    assert [n for n in s.notes if "77" in n] == [
+        "could not read a book from the title of snipe 77"]
+    assert not s.alerts
+
+
+@pytest.mark.parametrize("days,dup", [(2, True), (31, False)])
+def test_an_ended_snipe_blocks_a_lot_only_while_recent(tmp_path, days, dup):
+    snipes = [{"item_id": "77", "title": "Amazing Spider-Man #300 (1988) VF",
+               "status": "ENDED", "end_date_iso": iso(-24 * days)}]
+    _, _, b = run_lot(tmp_path, plain_lot(), snipes=snipes)
+    assert (b.skip_code == "duplicate") is dup
 
 
 def test_the_items_own_row_never_blocks_it(tmp_path):
