@@ -102,8 +102,8 @@ def collect(get: Callable[[str], Any], post: Callable[[str, dict], Any], now: da
     counts = {"priced_pending": len(pending), "priced_settled": 0, "priced_failed": 0}
     if not pending:
         return counts
-    # Ended ones first: their final price is what expires.
-    due = sorted(pending, key=lambda r: not r["over"])[:MAX_CHECKS]
+    # Ended ones first: their final price is what expires. Then unknown end times.
+    due = sorted(pending, key=lambda r: (not r["over"], r["end_date"] is not None))[:MAX_CHECKS]
     browse = browse or _browse_lookup()
     found, seen = [], []
     for row in due:

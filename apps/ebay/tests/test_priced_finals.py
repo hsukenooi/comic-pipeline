@@ -129,3 +129,10 @@ def test_an_unwritable_archive_costs_only_the_archive(tmp_path, capsys):
 def test_a_failed_lookup_saves_no_details(tmp_path):
     _collect((None, 404), tmp_path / "x.jsonl")
     assert not (tmp_path / "x.jsonl").exists()
+
+
+def test_unknown_end_times_come_before_running_auctions(monkeypatch):
+    monkeypatch.setattr(pf, "MAX_CHECKS", 1)
+    _, (got,), _ = run([row("222222222222", over=False, end=-20.0), row(over=False, end=None)],
+                       browse=(item(end=-20.0), 200))
+    assert got["item_id"] == ID
