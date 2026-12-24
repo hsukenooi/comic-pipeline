@@ -7,7 +7,7 @@ The overlay wraps locg-cli's existing collection/wish-list functions (the matche
 
 ### Wishes for bought books (BUI-1624)
 `record-win/commit` and `import` each return `wish_cleanup`, covering only books that became owned in that call:
-- `would_remove`: exact matches (same title, same series apart from `(Vol. N)`, same release date), while the setting is off.
+- `would_remove`: exact matches (same title, same series apart from `(Vol. N)`, same release date), while the setting is off. A newsstand copy also matches the regular edition's wish, once the site lists the copy (BUI-1634). No other variant or printing does.
 - `removed`: the same matches, removed, while it is on.
 - `review`: looser matches, each with a `reason`. Never removed.
 - `error`: the cleanup failed. The purchase or import itself is still saved.
@@ -15,6 +15,10 @@ The overlay wraps locg-cli's existing collection/wish-list functions (the matche
 `WISH_REMOVE_WHEN_BOUGHT` turns removal on (`1`, `true`, `yes` or `on`). It is off by default, needs Hsu Ken's approval to turn on, and is set in `~/.comics-server/.env` followed by `launchctl kickstart`. Each removal is logged first as `type=wish_removed_bought` with the full entry. `POST /api/comics/wish-list/restore` body `{name, series_name?}` puts it back.
 
 Most wins match at the import, not when recorded, because a win often has no confirmed release date until then. A wish added with `force=true` is stored with `forced: true` and is never removed this way. The first import of an empty store is skipped.
+
+**Series and release date on a wish (BUI-1633).** The cleanup needs both, so a new wish saves each one when it is certain and leaves it out otherwise (`locg/wish_details.py` has the rules). The series comes from the collection's own site rows. The date comes from the same place, or from an optional `store_date` (Metron's) on `POST /api/comics/wish-list` and each `/batch` item. Store dates before 2000 or on the first of a month are ignored, because they often differ from the site's.
+
+`POST /api/comics/wish-list/fill-details` body `{store_dates?: {name: date}, dry_run?: true}` does the same for existing wishes. It previews by default, never changes a saved value, and returns `filled` and `still_missing`. A live run logs each entry as `type=wish_details_filled`. Back up first with `POST /api/comics/collection/backup`.
 
 ### Site listing (BUI-1620)
 Some editions have no entry on LOCG, so the book is logged there as another edition. `POST /api/comics/collection/site-listing` links one owned row to that entry: the row's four identity fields, `listed_as` (`series_name`, `full_title`, `release_date`, optional `publisher_name`, spelled as LOCG spells them), `reason` and `by`. `listed_as: null` removes the link. The import then applies the entry to the linked row and keeps the row's own title, and the upload CSV uses the entry's title. The link is only ever set by a person, because someone can own both editions.

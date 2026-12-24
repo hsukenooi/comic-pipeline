@@ -449,6 +449,16 @@ class WishRenameSeriesRequest(BaseModel):
     dry_run: bool = False
 
 
+class WishFillDetailsRequest(BaseModel):
+    """POST /api/comics/wish-list/fill-details (BUI-1633).
+
+    ``store_dates`` maps a wish's exact name to Metron's store date for it.
+    """
+
+    store_dates: dict[str, str] = Field(default_factory=dict)
+    dry_run: bool = True
+
+
 class WishRestoreRequest(BaseModel):
     """POST /api/comics/wish-list/restore (BUI-1624)."""
 
@@ -484,6 +494,9 @@ class WishListAddRequest(BaseModel):
     force: bool = False
     year: str | None = None
     tier: WishTier | None = None  # BUI-1497: absent reads as fill_in
+    # BUI-1633: Metron's store_date for the issue. Saved as the release date only
+    # when it is known to match the site's.
+    store_date: str | None = None
 
     @field_validator("title")
     @classmethod

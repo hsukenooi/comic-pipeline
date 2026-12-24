@@ -24,6 +24,8 @@ BOUGHT = {
     "release_date": "1970-10-01", "in_collection": 1, "source": "locg_export",
 }
 
+NEWSSTAND = {"full_title": "Batman #227 Newsstand Edition"}
+
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
@@ -92,7 +94,16 @@ def test_while_off_it_only_reports(store, monkeypatch, value):
     ({"release_date": None}, {}, "no release date"),
     ({"series_name": None}, {}, "no series"),
     ({"name": "Batman #227 2nd Printing"}, {}, "title differs"),
-    ({}, {"full_title": "Batman #227 Newsstand Edition"}, "title differs"),
+    ({}, {"full_title": "Batman #227 Direct Edition"}, "title differs"),
+    ({}, {"full_title": "Batman #227 Newsstand Foil Edition"}, "title differs"),
+    ({"name": "Batman #227 Newsstand Edition"}, {}, "title differs"),
+    ({"name": "Batman #227 2nd Printing"}, NEWSSTAND, "title differs"),
+    ({"release_date": None}, NEWSSTAND, "no release date"),
+    ({"release_date": "1970-04-01"}, NEWSSTAND, "release date"),  # too long before
+    ({"release_date": "1970-10-02"}, NEWSSTAND, "release date"),  # after it
+    ({"series_name": "Batman (2011 - 2016)"}, NEWSSTAND, "another volume"),
+    ({}, {**NEWSSTAND, "source": "agent_win"}, "no confirmed"),
+    ({"forced": True}, NEWSSTAND, "on purpose"),
     ({"series_name": "Batman (2011 - 2016)", "release_date": "2013-10-01"}, {}, "another volume"),
     ({"release_date": "1970-09-01"}, {}, "another volume or release date"),
     ({"series_name": "Batman (2011 - 2016)"}, {}, "another volume"),
@@ -110,6 +121,17 @@ def test_looser_matches_are_listed_and_kept(store, wish, row, reason):
     assert entry["wish"] == wish["name"]
     assert reason in entry["reason"]
     assert _wishes() == [wish, OTHER]
+
+
+@pytest.mark.parametrize("released", ["1970-10-01", "1971-01-01"])
+def test_a_newsstand_copy_settles_the_regular_edition(store, released):
+    reprint = {**WISH, "name": "Batman #227 2nd Printing"}
+    newsstand = {**WISH, "name": NEWSSTAND["full_title"], "release_date": released}
+    _wish(store, WISH, reprint, newsstand)
+    result = _buy({**BOUGHT, **NEWSSTAND, "release_date": released})
+    assert result["removed"] == [WISH, newsstand]
+    assert _wishes() == [reprint]
+    assert commands.cmd_wish_list_restore("Batman #227")["restored"] == WISH
 
 
 def test_two_equal_wishes_are_both_kept(store):

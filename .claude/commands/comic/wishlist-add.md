@@ -298,6 +298,8 @@ Omit `year` only for an issue Metron had no `cover_date` for (it is then added
 unstamped — safe, year-blind). It must be THIS issue's cover year, never
 `year_began` (Step 3 owns the BUI-129 rule).
 
+**Pass Metron's `store_date` when the issue has one (BUI-1633),** from the same Step 2 result as `cover_date`. The server saves it as the wish's release date only when it can be trusted, and works out the series itself. Both let a bought book leave the wish list automatically. Never send a `cover_date` as `store_date`.
+
 **`tier` is optional (BUI-1497).** Pass `"tier": "must_have"` or `"want"` only when the user names one. A book added without it is Fill-In. To change the tier of a book already wished, use `POST /api/comics/wish-list/tier` with `{"items": [{"name", "tier", "series_name"?}]}`.
 
 **`force: true` is per item, never batch-wide.** Set it ONLY on an issue the
@@ -312,6 +314,7 @@ never waives the guard for any other item in the same call.
 # batch_items.json, built from your to-add + confirmed-printing-conflict lists:
 #   {"items": [
 #     {"title": "The Mighty Thor #154", "year": "1968"},
+#     {"title": "Void Rivals #2", "year": "2023", "store_date": "2023-07-19"},
 #     {"title": "Children of the Vault #2"},
 #     {"title": "Amazing Spider-Man #300 2nd Printing", "year": "1988", "force": true}
 #   ]}
