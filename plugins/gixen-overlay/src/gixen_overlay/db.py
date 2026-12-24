@@ -565,9 +565,11 @@ def create_tables(conn: sqlite3.Connection) -> None:
     )
     _migrate_fmv_split(conn)
     _migrate_year_nullable(conn)
-    _migrate_sweep_allcaps_orphans(conn)
-    # variant column must exist before the unique-index migration references it.
+    # variant column must exist before the orphan sweep and the unique-index
+    # migration reference it, and after the `comics` rebuilds above, which
+    # recreate the table without it.
     _migrate_add_variant_column(conn)
+    _migrate_sweep_allcaps_orphans(conn)
     # BUI-950: purely additive, touches `comics` only, and has no ordering
     # dependency on anything else here (unlike `variant`, no later migration
     # reads or rebuilds around it).
@@ -2008,7 +2010,11 @@ def _migrate_year_nullable(conn: sqlite3.Connection) -> None:
 
 
 def _find_yearless_orphans(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    """Yearless comics rows that have a yeared sibling (same title/issue).
+    """Yearless comics rows that have a yeared sibling (same title/issue/variant).
+
+    `variant` is row identity (BUI-28): a yearless Newsstand copy is not an
+    orphan of the base edition (BUI-1607). Blank and NULL both mean the base
+    edition, as in the unique indexes.
 
     Shared SELECT for the one-time ALL-CAPS migration and the on-demand
     orphan sweep; both merge these rows into their yeared sibling and delete
@@ -2022,12 +2028,14 @@ def _find_yearless_orphans(conn: sqlite3.Connection) -> list[sqlite3.Row]:
             c.issue,
             (SELECT id FROM comics
              WHERE LOWER(title)=LOWER(c.title) AND issue=c.issue AND year IS NOT NULL
+               AND COALESCE(variant,'')=COALESCE(c.variant,'')
              ORDER BY (locg_id IS NULL), id LIMIT 1) AS yeared_id
         FROM comics c
         WHERE c.year IS NULL
           AND EXISTS (
               SELECT 1 FROM comics
               WHERE LOWER(title)=LOWER(c.title) AND issue=c.issue AND year IS NOT NULL
+                AND COALESCE(variant,'')=COALESCE(c.variant,'')
           )
         """
     ).fetchall()
