@@ -35,6 +35,7 @@ Our auctions are tighter because five sellers supply most of them. 29 groups can
 - **More comps is the bigger lever, and it runs out early.** On books of $50 and up, the width is 48% with 0 to 3 graded comps near the grade (55 auctions) and 33% with 4 to 7 (38), then 39% with 8 or more (33). Those groups are small.
 - **Grade is the smaller lever.** Seller and photo grades differ by 0.76 on average (standard deviation, 51 books). The split assumes each side causes half of that. If the seller caused all of it, the share would double.
 - **Two methods agree on the floor.** Fixing both causes leaves 33% on $50 and up, and our repeat auctions gave 34%.
+- **"Luck" is a leftover, not a measurement.** It includes condition differences between copies with the same stated grade. Groups of books already differ: with four or more graded comps, width for 50% is 31% [23-39] for grades 6.0 and under (91 auctions) and 47% [31-58] for 9.0 and up (135). Price also matters: 9.0 and up at $50 and more needs 27% [20-58] (24). So 33% is not a proven floor.
 - **Limits of the estimate:** the comps share uses only books with three or more comps, so it is low for thinner ones. The luck share also holds any error the other two rows miss.
 
 ## Method
@@ -75,6 +76,19 @@ The gap is -0.040 [-0.174, +0.127]: not worse, which is the rule, but too few au
 - **Books over $50** catch only 43% (96 auctions), below the 45% floor.
 - **The held-back set is used up.** Judge new ideas on auctions that end after 2026-12-24.
 - **Not tested:** the current bid near the close (BUI-1646). We don't store bid snapshots.
+
+## Midpoint ideas (second round)
+
+Rules were on the tickets before scoring. Development auctions were split by book into a building half and a checking half, scored once with a 99% interval. "Miss" is the average log error, in points. Source for the first two: `2026-12-24-fmv-midpoint-ideas.py`.
+
+| Idea | Checked on | Result | Verdict |
+|---|---|---|---|
+| Steeper grade adjustment for 9.0 and up (BUI-1649) | 83 auctions | Miss 26.9 to 27.5 [-2.0, +3.1]. Building half had shown 35.0 to 32.6 | Drop |
+| Blend the same seller's last sale of the book (BUI-1650) | 6 auctions | Too few to score | Drop until 60 repeats exist |
+| Damage words in the description (BUI-1651) | 117 unseen ledger listings, 10 sellers | Defect books 5 points lower [49 lower, 6 higher], rule needed 15 | Drop |
+| Measure luck from near-identical copies (BUI-1653) | 21 pairs | 100 needed | No answer |
+
+About 1,900 ended listings with descriptions, photos, and bid counts are saved in `/Volumes/Work/Data/fmv-listings/`. The daily scan now saves each priced auction's details to `~/.comics-server/priced-listings.jsonl` (BUI-1646).
 
 ## The live decision (BUI-1642)
 

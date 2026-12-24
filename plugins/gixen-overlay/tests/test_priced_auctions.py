@@ -101,6 +101,13 @@ def test_target_needs_both_the_share_and_the_width(api, low, high, hits, meets):
     assert _report(api)["priced_auctions"]["scored"]["meets_target"] is meets
 
 
+def test_pending_can_add_running_auctions(api):
+    _log(api, _row(end_date="2999-01-01T00:00:00+00:00"))
+    assert api.get(URL + "/pending").json()["count"] == 0
+    (item,) = api.get(URL + "/pending?running=true").json()["items"]
+    assert item["over"] is False
+
+
 def test_pending_lists_ended_and_unknown_end_only(api):
     _log(api, _row("111111", end_date=iso(hours=-2)), _row("222222", end_date=None))
     items = api.get(URL + "/pending").json()["items"]

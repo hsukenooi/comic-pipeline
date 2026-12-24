@@ -98,9 +98,10 @@ async def api_record_priced_auctions(req: PricedAuctionBatch) -> dict[str, Any]:
 
 
 @router.get("/api/comics/priced-auctions/pending")
-async def api_pending_priced_auctions(request: Request) -> dict[str, Any]:
-    """Listings that need an end time or a final price (`over`: it has ended)."""
-    items = pending_priced_items(request.app.state.db)
+async def api_pending_priced_auctions(request: Request, running: bool = False) -> dict[str, Any]:
+    """Listings that need an end time or a final price (`over`: it has ended).
+    `running=true` adds auctions still open."""
+    items = pending_priced_items(request.app.state.db, running=running)
     return {"count": len(items), "items": items}
 
 

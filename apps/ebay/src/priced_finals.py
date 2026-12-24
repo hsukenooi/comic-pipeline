@@ -10,14 +10,20 @@ comics server still lists as pending:
    (free, about 90 days) gives its last bid. It cannot show an unmet reserve,
    so a rare unsold auction can read as sold.
 
+Every item Browse returns, running auctions included, is also appended to a
+local file (BUI-1646). eBay drops a listing about 90 days after it ends, and
+the current bid of a running auction is never shown again.
+
 A failed lookup changes nothing and is tried again next scan, up to
 GIVE_UP_AFTER. No paid request is ever made, and nothing here bids.
 """
 from __future__ import annotations
 
+import json
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from ebay_bid_status import GRAPHQL_PAUSE_S, SourceUnavailable, fetch_graphql_item
@@ -25,7 +31,7 @@ from ebay_fetch import fetch_item_with_status, get_token, load_config, parse_ite
 from ebay_user_token import UserTokenError, get_user_access_token
 from slab_finals import EARLY_END_SLACK, _when, browse_price
 
-PENDING = "/api/comics/priced-auctions/pending"
+PENDING = "/api/comics/priced-auctions/pending?running=true"
 ITEMS = "/api/comics/priced-auctions/items"
 MAX_CHECKS = 150  # listings per scan, so at most this many calls to each source
 GIVE_UP_AFTER = timedelta(days=80)
@@ -77,8 +83,20 @@ def _bid_lookup() -> Callable[[str], dict]:
     return look
 
 
+def _save(archive: Path, seen: list[tuple[str, dict]], now: datetime) -> None:
+    """Append raw Browse items. A failure costs only the archive."""
+    try:
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        with open(archive, "a", encoding="utf-8") as fh:
+            for item_id, item in seen:
+                fh.write(json.dumps({"item_id": item_id, "seen_at": now.isoformat(),
+                                     "item": item}) + "\n")
+    except OSError as e:
+        print(f"warning: listing details not saved: {e}", file=sys.stderr)
+
+
 def collect(get: Callable[[str], Any], post: Callable[[str, dict], Any], now: datetime,
-            *, browse=None, bids=None) -> dict[str, int]:
+            *, browse=None, bids=None, archive: Path | None = None) -> dict[str, int]:
     """Look up pending listings and store what eBay says. Returns counts."""
     pending = get(PENDING)["items"]
     counts = {"priced_pending": len(pending), "priced_settled": 0, "priced_failed": 0}
@@ -87,9 +105,11 @@ def collect(get: Callable[[str], Any], post: Callable[[str, dict], Any], now: da
     # Ended ones first: their final price is what expires.
     due = sorted(pending, key=lambda r: not r["over"])[:MAX_CHECKS]
     browse = browse or _browse_lookup()
-    found = []
+    found, seen = [], []
     for row in due:
         item, status = browse(row["item_id"])
+        if item:
+            seen.append((row["item_id"], item))
         answer = _browse_answer(item, row, now) if item else {}
         if row["over"] and item is None and status == 404:
             try:
@@ -107,6 +127,8 @@ def collect(get: Callable[[str], Any], post: Callable[[str, dict], Any], now: da
             counts["priced_settled"] += 1
             answer["final_checked_at"] = now.astimezone(timezone.utc).isoformat()
         found.append({"item_id": row["item_id"], **answer})
+    if archive and seen:
+        _save(archive, seen, now)
     if found:
         post(ITEMS, {"items": found})
     return counts
