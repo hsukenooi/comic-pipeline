@@ -47,8 +47,9 @@ One scan, run every 12 hours by `com.comics.slab-alerts`:
      getItem is transient and is never stamped.
 
   11. Final prices (BUI-1563). After the alerts, `slab_finals.record_finals`
-     stores what each alerted auction that has ended sold for. One PAID
-     sold-comps.com request per auction, then Browse. The summary counts
+     stores what each alerted auction that has ended sold for,
+     from Browse, or first from sold-comps.com when paid lookups are
+     turned on. At most 10 auctions per scan. The summary counts
      `final_known` and `ended_below_max`. It never changes an alert, and a
      failure here is a stderr warning, not a failed scan.
 
@@ -74,9 +75,9 @@ Env:
     SLAB_ALERT_MAX_ITEM_FETCHES  default 40 (Browse getItem calls per scan)
     SLAB_ALERT_DROP_TTL_DAYS     default 7 (how long a remembered drop skips the
                                  copy at an unchanged price)
-    SLAB_ALERT_MAX_FINAL_LOOKUPS default 10 (ended auctions looked up per scan,
-                                 one paid sold-comps.com request each; 0 = no
-                                 paid requests, Browse only)
+    SLAB_ALERT_MAX_FINAL_LOOKUPS default 0 = no paid lookups, Browse only. 1-10
+                                 looks up that many ended auctions per scan on
+                                 sold-comps.com first, one PAID request each
     SLAB_ALERT_STATE_FILE        default ~/.comics-server/slab-alerts-state.json
     SLAB_ALERT_READ_BUTTONS      default 1. 0 = send-only: no act/pass
                                  buttons, and `ebay-slab-buttons` reads nothing
@@ -114,7 +115,7 @@ DEFAULT_TAX_RATE = 0.08
 DEFAULT_SHIPPING = 15.0
 DEFAULT_MAX_ITEM_FETCHES = 40
 DEFAULT_DROP_TTL_DAYS = 7.0
-DEFAULT_MAX_FINAL_LOOKUPS = 10
+DEFAULT_MAX_FINAL_LOOKUPS = 0  # paid sold-comps.com lookups are opt-in
 MAX_PER_SCAN = 15  # one message per copy
 LAST_DAY = timedelta(hours=24)
 ALERT_CONFIDENCE = {"MEDIUM", "MEDIUM-HIGH", "HIGH"}
@@ -168,7 +169,8 @@ def config() -> dict[str, float]:
         "drop_ttl_days": _env_float("SLAB_ALERT_DROP_TTL_DAYS", DEFAULT_DROP_TTL_DAYS,
                                     0.0, 365.0),
         "max_final_lookups": int(_env_float("SLAB_ALERT_MAX_FINAL_LOOKUPS",
-                                            DEFAULT_MAX_FINAL_LOOKUPS, 0, 1000)),
+                                            DEFAULT_MAX_FINAL_LOOKUPS, 0,
+                                            slab_finals.MAX_CHECKS)),
     }
 
 
@@ -869,7 +871,7 @@ def main(argv: list[str] | None = None) -> None:
         epilog="Env: SLAB_ALERT_MARGIN (0.10), SLAB_ALERT_TAX_RATE (0.08), "
                "SLAB_ALERT_DEFAULT_SHIPPING (15), SLAB_ALERT_MAX_BOOKS (0 = all), "
                "SLAB_ALERT_MAX_ITEM_FETCHES (40), SLAB_ALERT_DROP_TTL_DAYS (7), "
-               "SLAB_ALERT_MAX_FINAL_LOOKUPS (10), "
+               "SLAB_ALERT_MAX_FINAL_LOOKUPS (0 = no paid lookups), "
                "SLAB_ALERT_STATE_FILE, "
                "TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID.")
     p.add_argument("--dry-run", action="store_true",

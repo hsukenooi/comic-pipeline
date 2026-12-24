@@ -186,13 +186,27 @@ def test_failed_lookup_stays_unchecked(answers):
     assert posts == [] and counts["final_failed"] == 1
 
 
-def test_cap_bounds_paid_lookups_and_zero_is_browse_only():
-    rows = [row(str(i)) for i in range(5)]
-    counts, posts, calls = record(rows, max_lookups=2)
-    assert len(posts) == 2 and [c[0] for c in calls].count("sold") == 2
-    assert counts["final_pending"] == 5
-    _, posts, calls = record(rows, max_lookups=0, browse=(350.0, True))
-    assert len(posts) == 5 and {c[0] for c in calls} == {"browse"}
+def test_default_is_browse_only_and_capped(monkeypatch):
+    monkeypatch.delenv("SLAB_ALERT_MAX_FINAL_LOOKUPS", raising=False)
+    default = sa.config()["max_final_lookups"]
+    assert default == 0
+    rows = [row(str(i)) for i in range(sf.MAX_CHECKS + 5)]
+    counts, posts, calls = record(rows, max_lookups=default)
+    assert [c[0] for c in calls] == ["browse"] * sf.MAX_CHECKS == ["browse"] * 10
+    assert len(posts) == 10 and counts["final_pending"] == 15
+
+
+@pytest.mark.parametrize("paid,checked", [(2, 2), (10, 10), (99, 10)])
+def test_paid_lookups_are_capped(paid, checked):
+    _, posts, calls = record([row(str(i)) for i in range(15)], max_lookups=paid)
+    assert len(posts) == checked
+    assert [c[0] for c in calls] == ["sold", "browse"] * checked
+
+
+def test_paid_setting_above_the_cap_is_an_error(monkeypatch):
+    monkeypatch.setenv("SLAB_ALERT_MAX_FINAL_LOOKUPS", "11")
+    with pytest.raises(sa.SlabAlertError):
+        sa.config()
 
 
 def test_dry_run_and_old_server_look_up_nothing(capsys):
@@ -226,6 +240,7 @@ def scan(monkeypatch, tmp_path):
 
 
 def test_scan_logs_final_counts(scan, monkeypatch):
+    monkeypatch.setenv("SLAB_ALERT_MAX_FINAL_LOOKUPS", "10")
     monkeypatch.setattr(sf, "sold_source", lambda: lambda r: (350.0, True))
     summary, out, posts = scan()
     assert summary["final_known"] == summary["ended_below_max"] == 1
@@ -237,16 +252,27 @@ def test_scan_logs_final_counts(scan, monkeypatch):
 def test_scan_survives_a_final_price_crash(scan, monkeypatch, capsys):
     def boom(r):
         raise RuntimeError("boom")
-    monkeypatch.setattr(sf, "sold_source", lambda: boom)
+    monkeypatch.setattr(sf, "browse_source", lambda now: boom)
     summary, out, posts = scan()
     assert summary["final_known"] == 0 and posts == [] and out
     assert "final prices not recorded" in capsys.readouterr().err
     assert sa.partial_problems(summary) == []
 
 
+def test_scan_at_the_default_makes_no_paid_lookup(scan, monkeypatch):
+    def paid(r):
+        raise AssertionError("paid lookup at the default setting")
+    monkeypatch.setattr(sf, "sold_source", lambda: paid)
+    monkeypatch.setattr(sf, "browse_source", lambda now: lambda r: (350.0, True))
+    summary, _, posts = scan()
+    assert summary["final_known"] == 1 and posts[-1]["copies"][0]["final_price"] == 350.0
+
+
 def test_dry_run_scan_makes_no_lookup(scan, monkeypatch):
     def paid(r):
         raise AssertionError("paid lookup on a dry run")
+    monkeypatch.setenv("SLAB_ALERT_MAX_FINAL_LOOKUPS", "10")
     monkeypatch.setattr(sf, "sold_source", lambda: paid)
+    monkeypatch.setattr(sf, "browse_source", lambda now: paid)
     summary, _, posts = scan(dry_run=True)
     assert summary["final_pending"] == 1 and posts == []

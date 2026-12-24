@@ -25,8 +25,9 @@
         <string>/Users/hsukenooi/.nvm/versions/node/v22.22.0/bin/firecrawl</string>
         <!-- eBay budget is about 50 Browse calls a day. One run is one
              search per book (25) plus at most 20 getItem calls = 45.
-             Ended alerted auctions (BUI-1563) add at most 10 getItem calls, and
-             one paid sold-comps.com request each (SLAB_ALERT_MAX_FINAL_LOOKUPS). -->
+             Ended alerted auctions (BUI-1563) add at most 10 getItem calls.
+             They make no paid sold-comps.com request unless
+             SLAB_ALERT_MAX_FINAL_LOOKUPS is set above 0 (default 0). -->
         <key>SLAB_ALERT_MAX_BOOKS</key>
         <string>0</string>
         <key>SLAB_ALERT_MAX_ITEM_FETCHES</key>

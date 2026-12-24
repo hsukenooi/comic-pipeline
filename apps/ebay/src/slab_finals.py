@@ -7,7 +7,8 @@ out, to store what each ended auction it alerted on really sold for.
 Sources, in order, per auction:
 
 1. sold-comps.com, searched by the eBay item id (`sold_comps.fetch_sold_item`).
-   Each search is one PAID request. Only an exact item-id match counts.
+   OFF by default, because each search is one PAID request. Only an exact
+   item-id match counts.
 2. The Browse API's getItem (free), which still answers for a while after an
    auction ends. Its last bid counts only when the auction ran to its end with
    a bid and any reserve met.
@@ -18,8 +19,10 @@ run SETTLE_AFTER past its end; that is about two checks for a daily scan. When
 a source failed and the other had no price, the auction stays unchecked and the
 next scan tries again, up to GIVE_UP_AFTER.
 
-Paid requests: at most `max_lookups` auctions per scan
-(SLAB_ALERT_MAX_FINAL_LOOKUPS), and none on a dry run. A transport or HTTP
+A scan checks at most MAX_CHECKS auctions, which bounds the Browse calls; the
+rest wait for the next scan. Paid requests are opt-in:
+SLAB_ALERT_MAX_FINAL_LOOKUPS (default 0, Browse only) turns them on and lowers
+the cap to that many auctions. None run on a dry run. A transport or HTTP
 failure stops them for the rest of the scan (Browse still runs).
 
 Nothing here alerts, bids, or raises for a failed lookup.
@@ -36,6 +39,7 @@ import sold_comps
 from ebay_fetch import fetch_item_with_status, get_token, load_config, parse_item, usd_price
 
 SETTLE_AFTER = timedelta(hours=24)
+MAX_CHECKS = 10  # auctions per scan, so at most this many Browse getItem calls
 # sold-comps.com reaches back 90 days; stop well before that.
 GIVE_UP_AFTER = timedelta(days=14)
 # itemEndDate this much before the scheduled end means the seller ended it.
@@ -132,7 +136,8 @@ def record_finals(rows: list[dict], now: datetime, *, max_lookups: int, dry_run:
     `final_known` prices were found and `ended_below_max` of them were under
     the alert's max bid. An exact tie is not under it: eBay gives a tie to the
     earlier bidder. `final_pending` auctions were waiting when the scan began,
-    and `final_failed` lookups got no answer. `max_lookups` 0 uses Browse only.
+    and `final_failed` lookups got no answer. `max_lookups` 0 uses Browse only;
+    above 0 it turns paid lookups on for at most that many auctions.
     """
     counts = {"final_pending": 0, "final_known": 0, "ended_below_max": 0, "final_failed": 0}
     due = pending(rows, now)
@@ -147,7 +152,7 @@ def record_finals(rows: list[dict], now: datetime, *, max_lookups: int, dry_run:
     sold = sold or sold_source()
     browse = browse or browse_source(now)
     found = []
-    for r in due[:max_lookups] if max_lookups else due:
+    for r in due[:min(max_lookups or MAX_CHECKS, MAX_CHECKS)]:
         price, sold_answered = sold(r) if max_lookups else (None, True)
         if price is None:
             price, browse_answered = browse(r)
