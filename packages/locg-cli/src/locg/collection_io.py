@@ -541,14 +541,41 @@ def _is_established_row(row: dict[str, Any]) -> bool:
     return row.get("source") == "locg_export" or bool(row.get("pushed_to_locg_at"))
 
 
-# Local-only provenance an agent_win row carries that a LOCG export row never
-# supplies (LOCG has no idea what you paid or which eBay item it came from).
+# What was paid, when, and where. LOCG has columns for these but does not always
+# send back what it was given, so its blanks are not evidence (BUI-1619).
+_PURCHASE_FIELDS: tuple[str, ...] = ("price_paid", "date_purchased", "purchase_store")
+
+# Provenance an agent_win row carries that its LOCG export row may lack.
 _WIN_PROVENANCE_FIELDS: tuple[str, ...] = (
-    "price_paid",
-    "date_purchased",
+    *_PURCHASE_FIELDS,
     "gixen_item_id",
     "metron_id",
 )
+
+
+def _is_blank_purchase(field: str, value: Any) -> bool:
+    """True when ``value`` records nothing. A zero price counts as blank: the
+    CSV writes ``0.00`` for a win with no price and LOCG echoes it back, as a
+    number or as text."""
+    if value is None or not str(value).strip():
+        return True
+    if field != "price_paid":
+        return False
+    try:
+        return float(value) <= 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _not_yet_on_locg(row: dict[str, Any], xlsx_row: dict[str, Any]) -> bool:
+    """True when ``row`` is an owned win still waiting to be uploaded and the
+    export does not list the book as owned, so LOCG has not received it."""
+    return (
+        row.get("source") == "agent_win"
+        and row.get("pushed_to_locg_at") is None
+        and _is_owned(row)
+        and not _is_owned(xlsx_row)
+    )
 
 
 def _carry_win_provenance(
@@ -579,10 +606,7 @@ def _carry_win_provenance(
     carried: dict[str, Any] = {}
     for field in _WIN_PROVENANCE_FIELDS:
         value = dropped.get(field)
-        if value is None or value == "":
-            continue
-        existing = kept.get(field)
-        if existing is not None and existing != "":
+        if _is_blank_purchase(field, value) or not _is_blank_purchase(field, kept.get(field)):
             continue
         kept[field] = value
         carried[field] = value
@@ -997,12 +1021,44 @@ def _apply_locg_columns_held(
     downgrade; it surfaces in the audit log / ``collection status`` for review
     rather than being auto-applied. ``in_collection`` is not a user-managed
     column, so holding it does not affect behavioral-drift detection.
+
+    Two more values are held (BUI-1619). A blank price, date or store never
+    replaces a recorded one; a real value from LOCG still does. And the copy
+    count does not fall on the import that first syncs a win: the CSV uploads
+    every win as one copy, so LOCG's 1 is our own number, not a correction.
     """
     prev_in_collection = existing.get("in_collection")
     held = bool(prev_in_collection) and not bool(xlsx_row.get("in_collection"))
+    kept = {
+        field: existing[field]
+        for field in _PURCHASE_FIELDS
+        if not _is_blank_purchase(field, existing.get(field))
+        and _is_blank_purchase(field, xlsx_row.get(field))
+    }
+    # Phase 1 stamps the rows it reconciles with this import's own `now`.
+    first_sync = existing.get("pushed_to_locg_at") in (None, now)
+    count_falls = _coerce_count_cell(xlsx_row.get("in_collection")) < _coerce_count_cell(
+        prev_in_collection
+    )
 
     for col in LOCG_COLUMNS:
         existing[col] = xlsx_row[col]
+    existing.update(kept)
+    if first_sync and count_falls:
+        existing["in_collection"] = prev_in_collection
+
+    if kept:
+        summary["purchase_values_kept"] += len(kept)
+        audit_records.append({
+            "type": "purchase_values_kept",
+            "ts": now,
+            "command": "import",
+            "details": {
+                "identity": list(make_identity(existing)),
+                "full_title": existing.get("full_title"),
+                "kept": kept,
+            },
+        })
 
     if held:
         existing["in_collection"] = prev_in_collection
@@ -1274,7 +1330,7 @@ def _merge_wish_twins(
     audit_records: list[dict[str, Any]],
     summary: dict[str, Any],
     now: str,
-) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], dict[str, Any]]]]:
+) -> list[dict[str, Any]]:
     """Drop the wish row left behind when a wished book is won (BUI-1618).
 
     record-win appends the owned row and leaves the wish row alone. When the
@@ -1290,11 +1346,9 @@ def _merge_wish_twins(
 
     Runs before anything indexes ``comics``, so no phase can apply an export
     row to the wish row and turn it into a second owned one. Returns the
-    remaining rows, and each survivor paired with a copy of itself from before
-    the import, for :func:`_keep_merged_purchase`.
+    remaining rows. The survivor then goes through the import like any other row.
     """
     dropped: set[int] = set()
-    survivors: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for identity, indices in identity_collision_groups(comics).items():
         rows = [comics[i] for i in indices]
         owned = [row for row in rows if _is_owned(row)]
@@ -1309,7 +1363,6 @@ def _merge_wish_twins(
             or any(is_quarantined(row) for row in rows)
         ):
             continue
-        survivors.append((owned[0], dict(owned[0])))
         dropped.update(wishes)
         for i in wishes:
             audit_records.append({
@@ -1326,7 +1379,7 @@ def _merge_wish_twins(
             })
 
     if not dropped:
-        return comics, survivors
+        return comics
     summary["wish_twins_merged"] = len(dropped)
     names = sorted(str(comics[i].get("full_title") or "") for i in dropped)
     summary["warnings"].append(
@@ -1334,50 +1387,7 @@ def _merge_wish_twins(
         f"(BUI-1618): {_summarize_names(names)}. The full rows are recorded in "
         "import-history.jsonl (type=wish_twin_merged) if any needs restoring."
     )
-    return [row for i, row in enumerate(comics) if i not in dropped], survivors
-
-
-def _keep_merged_purchase(
-    survivors: list[tuple[dict[str, Any], dict[str, Any]]],
-    xlsx_rows: list[dict[str, Any]],
-    audit_records: list[dict[str, Any]],
-    now: str,
-) -> None:
-    """Undo what the export overwrote on :func:`_merge_wish_twins` survivors.
-
-    Runs after Phase 2, which copies every LOCG column from the export row.
-
-    * A pending win whose export row is still only a wish goes back to how it
-      was. LOCG has not received the win, so the wish row's blanks say nothing
-      about it, and marking it pushed would mean it is never uploaded.
-    * Otherwise LOCG's values stand, but a blank or zero never replaces a
-      recorded purchase, and the copy count never falls.
-    """
-    export_owned: dict[tuple, bool] = {}
-    for xr in xlsx_rows:
-        identity = make_identity(xr)
-        export_owned[identity] = export_owned.get(identity, False) or _is_owned(xr)
-
-    for row, before in survivors:
-        pending = before.get("source") == "agent_win" and before.get("pushed_to_locg_at") is None
-        if pending and export_owned.get(make_identity(row)) is False:
-            row.clear()
-            row.update(before)
-            audit_records.append({
-                "type": "merged_win_left_pending",
-                "ts": now,
-                "command": "import",
-                "details": {
-                    "identity": list(make_identity(row)),
-                    "reason": "export_lists_the_book_as_a_wish_only",
-                },
-            })
-            continue
-        for field in ("price_paid", "date_purchased", "purchase_store"):
-            if before.get(field) and row.get(field) in (None, "", 0):
-                row[field] = before[field]
-        if _coerce_count_cell(row.get("in_collection")) < _coerce_count_cell(before["in_collection"]):
-            row["in_collection"] = before["in_collection"]
+    return [row for i, row in enumerate(comics) if i not in dropped]
 
 
 def _volume_label(series_name: str) -> str:
@@ -1514,6 +1524,7 @@ def _reconcile_phase(
     partial_to_idx: dict[tuple, int],
     healed_drop: dict[int, int],
     second_copy_credits: dict[int, int],
+    left_pending: list[str],
     audit_records: list[dict[str, Any]],
     summary: dict[str, Any],
     now: str,
@@ -1769,6 +1780,14 @@ def _reconcile_phase(
             )
             continue
 
+        # BUI-1619: reconciling stamps the win as uploaded. An export that does
+        # not list the book as owned has not received it, and a wish does not
+        # say which cover was won either, so the manual flags stay too.
+        if _not_yet_on_locg(cache_row, xlsx_row):
+            if collide is None:  # An exact match reaches Phase 2, which records it.
+                _leave_win_pending(cache_row, xlsx_row, now, audit_records, left_pending)
+            continue
+
         old_identity = make_identity(cache_row)
         old_partial = _partial_identity(cache_row)
         # BUI-548: which signal (if any) authorized a widened match, recorded
@@ -1806,6 +1825,28 @@ def _reconcile_phase(
                 "corroboration": corroboration,
             },
         })
+
+
+def _leave_win_pending(
+    row: dict[str, Any],
+    xlsx_row: dict[str, Any],
+    now: str,
+    audit_records: list[dict[str, Any]],
+    left_pending: list[str],
+) -> None:
+    """Record that ``row`` was left exactly as it was (BUI-1619)."""
+    left_pending.append(str(row.get("full_title") or ""))
+    audit_records.append({
+        "type": "win_left_pending",
+        "ts": now,
+        "command": "import",
+        "details": {
+            "identity": list(make_identity(row)),
+            "export_identity": list(make_identity(xlsx_row)),
+            "gixen_item_id": row.get("gixen_item_id"),
+            "export_in_wish_list": xlsx_row.get("in_wish_list"),
+        },
+    })
 
 
 def _apply_export_row(
@@ -1940,6 +1981,7 @@ def _standard_merge_phase(
     xlsx_rows: list[dict[str, Any]],
     identity_to_idx: dict[tuple, int],
     partial_to_idx: dict[tuple, int],
+    left_pending: list[str],
     audit_records: list[dict[str, Any]],
     summary: dict[str, Any],
     now: str,
@@ -2004,6 +2046,10 @@ def _standard_merge_phase(
         if partial_to_idx.get(old_partial) == ci:
             del partial_to_idx[old_partial]
 
+        if _not_yet_on_locg(existing, xr):
+            _leave_win_pending(existing, xr, now, audit_records, left_pending)
+            continue
+
         _apply_export_row(existing, xr, now, audit_records, summary)
         summary["updated"] += 1
 
@@ -2025,7 +2071,13 @@ def _standard_merge_phase(
         row_partial = _partial_identity(xr)
         if row_partial in partial_to_idx:
             ci = partial_to_idx[row_partial]
-            if ci < pre_import_count and ci not in claimed:
+            # BUI-1619: a wish with another title is another book, not a new
+            # name for a win LOCG has not received. It inserts instead.
+            if (
+                ci < pre_import_count
+                and ci not in claimed
+                and not _not_yet_on_locg(comics[ci], xr)
+            ):
                 existing = comics[ci]
                 old_title = existing.get("full_title") or ""
                 new_title = xr.get("full_title") or ""
@@ -2447,7 +2499,8 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
     auto_healed_duplicates, second_copies_credited, null_release_date_owned,
     manual_series_flags_cleared, owned_duplicate_identities,
     identity_collisions, release_date_drift_merged, volume_label_merged,
-    volume_label_held, wish_twins_merged, warnings}.
+    volume_label_held, wish_twins_merged, purchase_values_kept,
+    wins_left_pending, warnings}.
 
     `identity_collisions` (BUI-650) is a non-blocking count of identity tuples
     held by more than one row, over ALL rows — the store noticing that its own
@@ -2530,6 +2583,11 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
         # identity. Each is a row REMOVED, so the sync's row-count arithmetic
         # subtracts it alongside `auto_healed_duplicates`.
         "wish_twins_merged": 0,
+        # BUI-1619: prices, dates and stores kept because the export was blank.
+        "purchase_values_kept": 0,
+        # BUI-1619: wins left as they were because the export does not list the
+        # book as owned. Not in `updated` or `reconciled`.
+        "wins_left_pending": 0,
         "warnings": [],
     }
 
@@ -2539,9 +2597,7 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
 
     def do_merge(payload: dict[str, Any]) -> None:
         # BUI-1618: before any index is built, since indices address `comics`.
-        comics, merged_survivors = _merge_wish_twins(
-            payload["comics"], audit_records, summary, now
-        )
+        comics = _merge_wish_twins(payload["comics"], audit_records, summary, now)
         payload["comics"] = comics
 
         # BUI-211: indices of pending agent_win rows auto-healed away (redundant
@@ -2555,6 +2611,9 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
         # see _reconcile_phase's docstring for why this is keyed by survivor,
         # not by dropped index, and why it must be applied after Phase 2.
         second_copy_credits: dict[int, int] = {}
+
+        # BUI-1619: titles of wins the export does not list as owned.
+        left_pending: list[str] = []
 
         # Full identity index: (publisher, series, full_title, release_date) → idx
         identity_to_idx: dict[tuple, int] = {}
@@ -2581,6 +2640,7 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
             partial_to_idx,
             healed_drop,
             second_copy_credits,
+            left_pending,
             audit_records,
             summary,
             now,
@@ -2591,12 +2651,20 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
             xlsx_rows,
             identity_to_idx,
             partial_to_idx,
+            left_pending,
             audit_records,
             summary,
             now,
         )
 
-        _keep_merged_purchase(merged_survivors, xlsx_rows, audit_records, now)
+        summary["wins_left_pending"] = len(left_pending)
+        if left_pending:
+            summary["warnings"].append(
+                f"{len(left_pending)} win(s) are not listed as owned in this "
+                "export, so they stay pending with their purchase details "
+                f"(BUI-1619): {_summarize_names(sorted(left_pending))}. "
+                "Upload them, then import a new export."
+            )
 
         # ----- Drop auto-healed duplicate wins (BUI-211) ----------------------
         # Filter the redundant pending agent_win rows now that all index-bearing
