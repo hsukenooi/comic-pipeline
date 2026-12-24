@@ -4607,6 +4607,78 @@ def test_record_win_lot_records_every_issue(tmp_path):
     assert result["self_collision_titles"] == []
 
 
+# --- A confirmed second cover (BUI-1615) ---
+
+IDBOL = "If Destruction Be Our Lot"
+
+
+def _record_second_cover(tmp_path, owned_title: str, *, confirmed=True, **win):
+    from locg.commands import cmd_collection_record_win
+
+    cache = make_cache(tmp_path)
+    _seed_cache(cache, [{
+        **_agent_win_row(series=f"{IDBOL} (2025 - Present)", full_title=owned_title),
+        "source": "locg_export", "gixen_item_id": "OWNED", "release_date": "2025-09-01",
+    }])
+    entry = _make_win(item_id="NEW", series=IDBOL, issue="5", year=2025, **win)
+    if confirmed is not None:
+        entry["separate_cover"] = confirmed
+    result = cmd_collection_record_win([entry], cache=cache, metron=_null_metron())
+    return cache, entry, result
+
+
+def _titles(cache) -> list[str]:
+    return [r["full_title"] for r in cache.load()["comics"]]
+
+
+@pytest.mark.parametrize("variant_text", ["Cover A", None])
+def test_record_win_confirmed_cover_a_beside_owned_cover_b(tmp_path, variant_text):
+    owned = f"{IDBOL} #5 Cover B Variant"
+    cache, entry, result = _record_second_cover(tmp_path, owned, variant_text=variant_text)
+
+    assert result["rows_inserted"] == 1
+    assert result["skipped_already_owned"] == 0
+    assert _titles(cache) == [owned, f"{IDBOL} #5"]
+    row = cache.load()["comics"][1]
+    assert row["gixen_item_id"] == "NEW"
+    assert row["needs_manual_variant"] is False
+
+    # Sending the same purchase again is a retry, not a third copy.
+    from locg.commands import cmd_collection_record_win
+    again = cmd_collection_record_win([entry], cache=cache, metron=_null_metron())
+    assert again["skipped_already_owned"] == 1
+    assert len(_titles(cache)) == 2
+
+
+@pytest.mark.parametrize("confirmed", [None, False, "true"])
+def test_record_win_unconfirmed_cover_is_still_skipped(tmp_path, confirmed):
+    owned = f"{IDBOL} #5 Cover B Variant"
+    cache, _, result = _record_second_cover(
+        tmp_path, owned, confirmed=confirmed, variant_text="Cover A",
+    )
+    assert result["skipped_already_owned"] == 1
+    assert _titles(cache) == [owned]
+
+
+def test_record_win_confirmed_cover_uses_its_name_when_the_title_is_taken(tmp_path):
+    """The owned row holds the plain title, so the new cover needs its own."""
+    cache, _, result = _record_second_cover(
+        tmp_path, f"{IDBOL} #5", variant_text="Cover B Smith",
+    )
+    assert _titles(cache) == [f"{IDBOL} #5", f"{IDBOL} #5 Cover B Smith"]
+    assert result["manual_variant_count"] == 1
+    assert cache.load()["comics"][1]["needs_manual_variant"] is True
+
+
+def test_record_win_confirmed_cover_without_a_name_is_held_not_lost(tmp_path):
+    """Nothing tells the two covers apart, so the item is held, never dropped."""
+    cache, _, result = _record_second_cover(tmp_path, f"{IDBOL} #5")
+    assert _titles(cache) == [f"{IDBOL} #5"]
+    assert result["rows_written"] == 0
+    assert result["self_collision_item_ids"] == ["NEW"]
+    assert result["self_collision_titles"] == [f"{IDBOL} #5"]
+
+
 # --- Lot price split (BUI-1616) ---
 
 def _stored_prices(cache, item_id: str) -> list[float]:

@@ -144,6 +144,15 @@ yet in the collection:
 comics-api GET '/api/comics/purchases?collection_status=pending'
 ```
 
+**A second cover of an issue already owned (BUI-1615):** recording skips it as
+already owned unless its entry says otherwise. When the user confirms they own
+both covers, add `"separate_cover": true` to the entry, plus the cover in
+`identify_data.variant_text` (such as `"Cover A"`). This works only in
+`resolved_reviews.json`; the server ignores it on Step 1's `wins`. Never set it
+from listing text alone. If the owned row already has the title this cover
+would get, the item comes back in `held_item_ids`: ask the user for the cover's
+name and send it again.
+
 Snipe wins read as `snipe_win` and come through Step 1, so they are not in
 this list. Cancelled purchases (`cancelled: true`) are excluded from the
 pending filter and are never recorded: the book never arrived. If you list

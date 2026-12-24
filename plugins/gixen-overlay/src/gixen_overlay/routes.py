@@ -3496,7 +3496,10 @@ async def api_record_win_commit(request: Request, req: RecordWinCommitRequest):
     cannot move server-side.
     """
     _ensure_collection_store()
-    merged_wins = [*req.wins, *req.resolved_reviews]
+    # BUI-1615: only an entry a person resolved may claim a separate cover, so
+    # the flag is dropped from the automatic list.
+    auto_wins = [{k: v for k, v in w.items() if k != "separate_cover"} for w in req.wins]
+    merged_wins = [*auto_wins, *req.resolved_reviews]
 
     try:
         result = await asyncio.to_thread(cmd_collection_record_win, merged_wins)
