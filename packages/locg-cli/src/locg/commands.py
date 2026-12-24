@@ -53,6 +53,7 @@ from locg.parsing import (
     split_full_title as _split_full_title,
     split_series_issue_for_ownership,
 )
+from locg.wish_details import SiteCatalog, missing_details
 
 logger = logging.getLogger("locg")
 
@@ -725,6 +726,7 @@ def _wish_writer(func: Any) -> Any:
 def _wish_list_add_to_items(
     title: str, items: list[dict[str, Any]], force: bool = False,
     year: Optional[str] = None, tier: Optional[str] = None,
+    catalog: Optional[SiteCatalog] = None, store_date: Optional[str] = None,
 ) -> dict[str, Any]:
     """In-memory core of a single wish-list add: dedup-check + append, no I/O.
 
@@ -746,6 +748,9 @@ def _wish_list_add_to_items(
     check and stop matching a vintage want against an owned modern volume.
     When absent the entry carries no ``year`` key at all — byte-for-byte the
     pre-387 schema — and every year-blind consumer behaves exactly as before.
+
+    BUI-1633: ``catalog`` and ``store_date`` (Metron's) let the entry save its
+    series and release date, each only when known with confidence.
     """
     title = (title or "").strip()
     if not title:
@@ -776,6 +781,8 @@ def _wish_list_add_to_items(
         entry["tier"] = tier
     if force:  # BUI-1624: never removed automatically when the book is bought
         entry["forced"] = True
+    if catalog is not None:
+        entry.update(missing_details(entry, catalog, store_date))
     items.append(entry)
     return {"status": "ok", "added": entry, "items": len(items)}
 
@@ -859,10 +866,21 @@ def _resolve_wish_list_path(cache: Optional[CollectionCache]) -> Path:
     return wish_list_cache_path()
 
 
+def _site_catalog(cache: Optional[CollectionCache]) -> SiteCatalog:
+    """The site's rows, or an empty catalog when the collection can't be read: a
+    wish must still save without them."""
+    try:
+        return SiteCatalog((cache or CollectionCache()).load().get("comics", []))
+    except Exception as exc:  # noqa: BLE001  # the details are optional
+        logger.warning("wish added without its series and release date: %s", exc)
+        return SiteCatalog([])
+
+
 @_wish_writer
 def cmd_wish_list_add(
     title: str, force: bool = False, year: Optional[str] = None,
     cache: Optional[CollectionCache] = None, tier: Optional[str] = None,
+    store_date: Optional[str] = None,
 ) -> dict[str, Any]:
     """Append a manual entry to the local wish-list cache.
 
@@ -911,7 +929,10 @@ def cmd_wish_list_add(
     path = _resolve_wish_list_path(cache)
     items = _read_wish_list_cache_items(path)
 
-    result = _wish_list_add_to_items(title, items, force=force, year=year, tier=tier)
+    result = _wish_list_add_to_items(
+        title, items, force=force, year=year, tier=tier,
+        catalog=_site_catalog(cache), store_date=store_date,
+    )
     if "error" in result or result.get("status") == "exists":
         return result
 
@@ -1095,7 +1116,10 @@ def cmd_wish_list_add_creator_run(
         # year-scoped, matching the numeric-range path's Step 5 behavior. Metron
         # issues with no cover_date leave `year` None → an unstamped, year-blind
         # entry (safe default).
-        to_add.append({"title": title, "number": number, "year": cover_year})
+        to_add.append({
+            "title": title, "number": number, "year": cover_year,
+            "store_date": issue.get("store_date"),
+        })
         # BUI-313: track this queued title in `existing` too, not just the
         # on-disk cache — two run issues that normalize to the SAME
         # series+issue token (e.g. Metron reporting both "1" and "001") would
@@ -1123,10 +1147,12 @@ def cmd_wish_list_add_creator_run(
         # reads/writes `wish_list_path` (the same redirected store the guard
         # above resolved), not the unguarded default.
         write_items = _read_wish_list_cache_items(wish_list_path)
+        catalog = _site_catalog(cache)
 
         for item in to_add:
             result = _wish_list_add_to_items(
-                item["title"], write_items, year=item.get("year")
+                item["title"], write_items, year=item.get("year"),
+                catalog=catalog, store_date=item.get("store_date"),
             )
             if "error" in result:
                 errors.append({"title": item["title"], "error": result["error"]})
@@ -2117,6 +2143,71 @@ def cmd_wish_list_rename_series(
         "details": {"before": before, "after": after},
     })
     return {"status": "ok", "before": before, "after": after}
+
+
+@_wish_writer
+def cmd_wish_list_fill_details(
+    store_dates: Optional[dict[str, str]] = None,
+    *,
+    dry_run: bool = True,
+    cache: Optional[CollectionCache] = None,
+) -> dict[str, Any]:
+    """Fill in the series and release date missing from existing wishes (BUI-1633).
+
+    ``store_dates`` maps a wish's exact name to Metron's store date for it. A
+    saved value is never changed, and a field that isn't certain stays blank.
+    Previews unless ``dry_run`` is False. The audit log records each entry
+    before and after.
+
+    ``filled`` lists the wishes that gain a field. ``still_missing`` lists the
+    fields each incomplete wish still lacks afterwards.
+    """
+    from collections import Counter
+
+    if _needs_explicit_store(cache):
+        return _explicit_store_required_error("locg wish-list fill-details")
+
+    store = cache or CollectionCache()
+    path = _resolve_wish_list_path(cache)
+    items = _read_wish_list_cache_items(path)
+    catalog = SiteCatalog(store.load().get("comics", []))
+    dates = store_dates or {}
+    names = Counter(item.get("name") for item in items)
+
+    filled: list[dict[str, Any]] = []
+    still_missing: list[dict[str, Any]] = []
+    complete = 0
+    for i, item in enumerate(items):
+        # A name on two wishes doesn't say which one a store date is for.
+        date_hint = dates.get(item.get("name") or "") if names[item.get("name")] == 1 else None
+        added = missing_details(item, catalog, date_hint)
+        after = {**item, **added}
+        if added:
+            filled.append({"name": item.get("name"), "added": added})
+            if not dry_run:
+                store.append_audit({
+                    "type": "wish_details_filled",
+                    "ts": _utcnow_iso(),
+                    "command": "wish-list-fill-details",
+                    "details": {"before": item, "after": after},
+                })
+                items[i] = after
+        missing = [field for field in ("series_name", "release_date") if not after.get(field)]
+        if missing:
+            still_missing.append({
+                "name": item.get("name"), "year": item.get("year"), "missing": missing,
+            })
+        else:
+            complete += 1
+    if filled and not dry_run:
+        _write_wish_list_cache(items, path)
+    return {
+        "status": "preview" if dry_run else "ok",
+        "total": len(items),
+        "complete": complete,
+        "filled": filled,
+        "still_missing": still_missing,
+    }
 
 
 @_wish_writer

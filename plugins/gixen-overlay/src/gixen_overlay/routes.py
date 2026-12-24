@@ -89,6 +89,7 @@ from gixen_overlay.models import (
     VerifyRequest,
     WishListAddRequest,
     WishRenameSeriesRequest,
+    WishFillDetailsRequest,
     WishRestoreRequest,
     WishTierRequest,
     WishListAddBatchRequest,
@@ -156,6 +157,7 @@ from locg.commands import (
     cmd_wish_list_from_cache,
     cmd_wish_list_remove,
     cmd_wish_list_remove_conflicts,
+    cmd_wish_list_fill_details,
     cmd_wish_list_rename_series,
     cmd_wish_list_restore,
     cmd_wish_list_set_tiers,
@@ -4257,7 +4259,9 @@ async def api_wish_list_add(req: WishListAddRequest):
     # year-scope this wish so a vintage want no longer re-flags against an owned
     # modern volume every audit. req.year is None for an issue with no cover date
     # → an unstamped, year-blind entry (today's behavior, unchanged).
-    result = cmd_wish_list_add(req.title, force=req.force, year=req.year, tier=req.tier)
+    result = cmd_wish_list_add(
+        req.title, force=req.force, year=req.year, tier=req.tier, store_date=req.store_date
+    )
     # BUI-489 backstop: _ensure_collection_store() above sets LOCG_DATA_DIR
     # before this call, making the guard unreachable from here — but a
     # refusal served as a 200 (or folded into the generic 422 below) would
@@ -4342,7 +4346,8 @@ async def api_wish_list_add_batch(req: WishListAddBatchRequest):
                     continue
 
         result = cmd_wish_list_add(
-            item.title, force=item.force, year=item.year, tier=item.tier
+            item.title, force=item.force, year=item.year, tier=item.tier,
+            store_date=item.store_date,
         )
         # BUI-489 backstop. Found in code review: unlike every other guarded
         # call site, the plain `"error" in result` branch below would have
@@ -4408,6 +4413,18 @@ async def api_wish_list_rename_series(req: WishRenameSeriesRequest):
     result = cmd_wish_list_rename_series(
         req.name, req.series_name, req.new_series_name, dry_run=req.dry_run
     )
+    return _status_mapped_response(result, _WISH_ENTRY_STATUS_CODES)
+
+
+@router.post("/api/comics/wish-list/fill-details")
+async def api_wish_list_fill_details(req: WishFillDetailsRequest):
+    """Fill in the series and release date missing from existing wishes (BUI-1633).
+
+    Previews unless `dry_run` is false. Never changes a saved value, and leaves a
+    field blank when it isn't certain.
+    """
+    _ensure_collection_store()
+    result = cmd_wish_list_fill_details(req.store_dates, dry_run=req.dry_run)
     return _status_mapped_response(result, _WISH_ENTRY_STATUS_CODES)
 
 
