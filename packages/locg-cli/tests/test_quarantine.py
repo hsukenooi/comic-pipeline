@@ -508,6 +508,7 @@ def _record_win_skipped(payload: dict[str, Any]) -> bool:
             "end_date_iso": "2026-08-01T00:00:00Z",
             "identify_data": {"series": "Spawn", "issue": OWNED_ISSUE},
         },
+        price=40.00,
         series_name_index={_normalize_series_key("Spawn"): "Spawn"},
         volume_candidates={},
         existing_titles=set(),

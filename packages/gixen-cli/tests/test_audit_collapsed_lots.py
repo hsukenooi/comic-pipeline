@@ -170,6 +170,8 @@ def test_apply_posts_only_missing_issues(monkeypatch):
     assert url.endswith(acl.COMMIT)
     assert [w["identify_data"]["issue"] for w in body["wins"]] == ["5"]
     assert body["wins"][0]["item_id"] == PF
+    # BUI-1616: the server needs the whole lot to give #5 only its share.
+    assert body["wins"][0]["lot_issues"] == PF_ISSUES
 
 
 def test_apply_null_year_lot_skips_unconfirmed(monkeypatch):

@@ -1281,8 +1281,11 @@ class MetronClient:
 
         "{name} ({year_began} - {end_year})" where end_year is the numeric
         year_end when present, else "Present".
+
+        BUI-1616: Metron's own name usually already ends in the start year
+        ("Vision (2016)"), so that suffix is dropped before the range is added.
         """
-        name = series_data.get("series_name", "")
+        name = _TRAILING_YEAR_RE.sub("", series_data.get("series_name") or "")
         year_began = series_data.get("series_year_began", "")
         year_end = series_data.get("series_year_end")
         end_str = str(year_end) if year_end else "Present"

@@ -38,6 +38,7 @@ from locg.collection_cache import (
     rebuild_series_name_index,
     resolve_series_for_win,
     series_year_range,
+    win_issue_key,
 )
 from locg.config import wish_list_cache_path
 from locg.models import extract_comic_detail, extract_comic_lists, extract_issue, extract_my_details, extract_series
@@ -4684,6 +4685,80 @@ def _resolve_price(raw: Any) -> Optional[float]:
         return None
 
 
+def _split_cents(total: float, count: int) -> list[float]:
+    """Split ``total`` into ``count`` amounts that add up to it to the cent.
+
+    The leftover cents go to the first amounts: 74.99 over 12 is eleven 6.25s
+    and one 6.24.
+    """
+    base, extra = divmod(round(total * 100), count)
+    return [(base + (1 if i < extra else 0)) / 100 for i in range(count)]
+
+
+def _lot_book_key(win: dict[str, Any]) -> tuple[str, str, str, str]:
+    """What makes one book of a lot distinct from another (BUI-1616)."""
+    identify = win.get("identify_data") or {}
+    return (
+        _normalize_series_key(str(identify.get("series") or "")),
+        win_issue_key(str(identify.get("issue") or "")),
+        str(identify.get("variant_text") or "").strip().lower(),
+        str(identify.get("edition") or "").strip().lower(),
+    )
+
+
+def _resolve_win_prices(wins: list[dict[str, Any]]) -> list[Optional[float]]:
+    """The price to store on each win's row, aligned with ``wins`` (BUI-1616).
+
+    A lot arrives as one entry per issue, and every entry carries the whole
+    winning bid, so storing it as is counts the price once per issue. Entries
+    sharing an ``item_id`` and one price are one lot, and the price is split
+    across its distinct books. Entries sharing an ``item_id`` at DIFFERENT
+    prices are already priced per book and stay as given.
+
+    ``lot_issues`` on an entry overrides the grouping with the lot's full issue
+    list. A caller that submits only some of a lot's issues needs it, or the
+    whole price lands on those few. An entry that was bought on its own but
+    shares an ``item_id`` with others (a multi-variation listing) passes a list
+    holding just its own issue.
+
+    The split covers every book submitted, including ones the already-owned
+    check later skips. That keeps each share the same when a batch is retried
+    after a partial failure, when the books already written read as owned.
+    """
+    prices = [_resolve_price(win.get("current_bid")) for win in wins]
+
+    lots: dict[str, list[int]] = {}
+    for i, win in enumerate(wins):
+        price = prices[i]
+        if price is None:
+            continue
+        lot_keys = [win_issue_key(str(issue)) for issue in win.get("lot_issues") or []]
+        if lot_keys:
+            lot_keys = list(dict.fromkeys(lot_keys))
+            own_key = _lot_book_key(win)[1]
+            if own_key in lot_keys:
+                prices[i] = _split_cents(price, len(lot_keys))[lot_keys.index(own_key)]
+            else:
+                logger.warning(
+                    "Win %s: issue %r is not in its lot_issues; storing the full price.",
+                    win.get("item_id"), own_key,
+                )
+            continue
+        item_id = str(win.get("item_id") or "").strip()
+        if item_id:
+            lots.setdefault(item_id, []).append(i)
+
+    for indexes in lots.values():
+        books = list(dict.fromkeys(_lot_book_key(wins[i]) for i in indexes))
+        lot_price = prices[indexes[0]]
+        if len(books) < 2 or lot_price is None or len({prices[i] for i in indexes}) > 1:
+            continue
+        shares = dict(zip(books, _split_cents(lot_price, len(books))))
+        for i in indexes:
+            prices[i] = shares[_lot_book_key(wins[i])]
+    return prices
+
+
 # BUI-426: editions LOCG nests INSIDE the parent series' full_title — "Annual"
 # and "Treasury" — are stripped out of comic-identify's extracted series text
 # (an annual's series is "Uncanny X-Men"; the qualifier survives only in the
@@ -4759,6 +4834,7 @@ def _assert_independent_series_range(
 def _build_win_row(
     win: dict[str, Any],
     *,
+    price: Optional[float],
     series_name_index: dict[str, str],
     volume_candidates: Any,
     existing_titles: set[str],
@@ -4789,6 +4865,10 @@ def _build_win_row(
         ``locg.metron``. The caller paces the batch on this.
       - "metron_attempted" / "metron_succeeded" / "manual_series" / "manual_variant" /
         "variant_detail_attempted" / "variant_matches": int deltas for this win
+
+    ``price`` is this book's share of the purchase (BUI-1616), from
+    :func:`_resolve_win_prices`, never the raw ``current_bid``: a lot's entries
+    each carry the whole lot price.
 
     ``series_publishers`` (BUI-564) is
     :func:`locg.collection_io.build_series_publishers`' series_name -> publishers
@@ -4827,7 +4907,6 @@ def _build_win_row(
     variant_text = str(identify.get("variant_text") or "").strip().lower()
     end_date = str(win.get("end_date_iso") or "").strip()
     item_id = str(win.get("item_id") or "").strip()
-    price = _resolve_price(win.get("current_bid"))
 
     # BUI-927 (U5): the certified identity, read off the WIN itself (not
     # identify_data -- it describes the physical book, not the series/issue
@@ -5450,6 +5529,9 @@ def cmd_collection_record_win(
       carried from the bids row (BUI-926). Omitted or ``certifier`` absent/
       "none" means raw, unchanged from before this ticket; ``certifier`` cgc/
       cbcs/other writes the row slabbed (see :func:`_build_win_row`).
+      lot_issues? — BUI-1616: every issue of the lot this entry belongs to,
+      for a caller that submits only some of them (see
+      :func:`_resolve_win_prices`, which splits a lot's price across its books).
 
     Resolves canonical Series Name via the R36 chain:
       1. series_name_index (high confidence, no Metron call)
@@ -5576,7 +5658,9 @@ def cmd_collection_record_win(
     # nonsense and must not become a negative sleep).
     seconds_per_request = 60.0 / requests_per_minute if requests_per_minute > 0 else 0.0
 
-    chunks = _chunked(wins, RECORD_WIN_CHUNK_SIZE)
+    # BUI-1616: over the whole batch, since a lot can span two chunks.
+    priced_wins = list(zip(wins, _resolve_win_prices(wins)))
+    chunks = _chunked(priced_wins, RECORD_WIN_CHUNK_SIZE)
 
     for chunk in chunks:
         built_rows: list[dict[str, Any]] = []
@@ -5587,7 +5671,7 @@ def cmd_collection_record_win(
         chunk_variant_detail_attempted = 0
         chunk_variant_matches = 0
 
-        for win in chunk:
+        for win, price in chunk:
             # Pace: pay for the previous win's Metron traffic before spending any
             # more. Skipped while the breaker is shut, because a shut breaker
             # spends nothing — the only wait a disabled row deserves is the
@@ -5599,6 +5683,7 @@ def cmd_collection_record_win(
             breaker_open_before = metron_disabled
             result = _build_win_row(
                 win,
+                price=price,
                 series_name_index=series_name_index,
                 volume_candidates=volume_candidates,
                 existing_titles=existing_titles,
