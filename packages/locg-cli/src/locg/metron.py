@@ -1171,7 +1171,7 @@ class MetronClient:
         ``"penciller"`` does NOT auto-include ``layouts``/``breakdowns``/etc.;
         pass those role names explicitly to widen it.
 
-        Returns ``{"issues": [{number, metron_id, cover_date}], "warnings":
+        Returns ``{"issues": [{number, metron_id, cover_date, store_date}], "warnings":
         [{number, metron_id, reason}]}`` sorted by numeric issue number, or
         ``None`` on a hard API failure. ``issues`` is the confirmed run;
         ``warnings`` flags no-credit issues for the caller to surface.
@@ -1231,6 +1231,7 @@ class MetronClient:
             detail = self.lookup_issue_detail(metron_id)
             cover = getattr(cand, "cover_date", None)
             cover_iso = cover.isoformat() if cover else None
+            store = getattr(cand, "store_date", None)
             if detail is None:
                 warnings.append({
                     "number": number,
@@ -1296,6 +1297,7 @@ class MetronClient:
                     "number": number,
                     "metron_id": metron_id,
                     "cover_date": cover_iso,
+                    "store_date": store.isoformat() if store else None,
                 })
 
         def _num_key(entry: dict[str, Any]) -> tuple[float, str]:
