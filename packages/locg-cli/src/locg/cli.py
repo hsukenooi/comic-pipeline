@@ -402,6 +402,7 @@ def create_parser() -> argparse.ArgumentParser:
     p_rem_del.add_argument("--full-title", dest="full_title", help="Exact full_title to match (with --release-date/--source)")
     p_rem_del.add_argument("--release-date", dest="release_date", help="Exact release_date to match alongside --full-title")
     p_rem_del.add_argument("--source", help="Exact source to match alongside --full-title (e.g. agent_win, locg_export)")
+    p_rem_del.add_argument("--series-name", dest="series_name", help="Exact series_name the row must also have, for two rows that differ only by volume label (BUI-1623)")
     p_rem_del.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview the op without mutating")
 
     # collection remediate-set-copies — matcher-bypassing copy-count set/adjust (BUI-427)
@@ -973,6 +974,7 @@ def main() -> None:
                     sys.exit(1)
             elif sub_cmd == "remediate-delete":
                 result = cmd_collection_remediate_delete(
+                    series_name=getattr(args, "series_name", None),
                     gixen_item_id=getattr(args, "gixen_item_id", None),
                     full_title=getattr(args, "full_title", None),
                     release_date=getattr(args, "release_date", None),

@@ -2031,6 +2031,70 @@ def cmd_wish_list_set_tiers(
     }
 
 
+def cmd_wish_list_rename_series(
+    name: str,
+    series_name: str,
+    new_series_name: str,
+    *,
+    dry_run: bool = False,
+    cache: Optional[CollectionCache] = None,
+) -> dict[str, Any]:
+    """Change ONE wish-list entry's series name, keeping every other field (BUI-1623).
+
+    For a series the site relabeled ("(Vol. 3)" to "(Vol. 2)"). Removing and
+    re-adding the wish would lose its tier. ``name`` and the current
+    ``series_name`` both match exactly, and anything but one match changes
+    nothing. The audit log records the entry before and after.
+
+    ``status`` is ``ok`` or ``preview`` (``dry_run``), else ``invalid_request``,
+    ``not_found``, ``ambiguous``, ``already_exists`` (another entry holds the
+    name under the new series), or ``explicit_store_required``.
+    """
+    name = (name or "").strip()
+    new_series_name = (new_series_name or "").strip()
+    if not name or not (series_name or "").strip() or not new_series_name:
+        return {
+            "status": "invalid_request",
+            "error": "name, series_name and new_series_name must all be non-empty",
+        }
+    if new_series_name == series_name:
+        return {
+            "status": "invalid_request",
+            "error": "new_series_name is the same as series_name",
+        }
+
+    if _needs_explicit_store(cache):
+        return _explicit_store_required_error("locg wish-list rename-series")
+
+    path = _resolve_wish_list_path(cache)
+    items = _read_wish_list_cache_items(path)
+    named = [item for item in items if item.get("name") == name]
+    matches = [item for item in named if item.get("series_name") == series_name]
+    if len(matches) != 1:
+        return _identity_match_error(list(range(len(matches))), "rename")
+    if any(item.get("series_name") == new_series_name for item in named):
+        return {
+            "status": "already_exists",
+            "error": f"'{name}' is already wished under '{new_series_name}'",
+        }
+
+    entry = matches[0]
+    before = dict(entry)
+    after = {**entry, "series_name": new_series_name}
+    if dry_run:
+        return {"status": "preview", "before": before, "after": after}
+
+    entry["series_name"] = new_series_name
+    _write_wish_list_cache(items, path)
+    (cache or CollectionCache()).append_audit({
+        "type": "wish_list_rename_series",
+        "ts": _utcnow_iso(),
+        "command": "wish-list-rename-series",
+        "details": {"before": before, "after": after},
+    })
+    return {"status": "ok", "before": before, "after": after}
+
+
 def wish_tier_for(
     series: str,
     issue: str,
@@ -6329,6 +6393,7 @@ def _stable_identity_candidates(
     full_title: Optional[str],
     release_date: Optional[str],
     source: Optional[str],
+    series_name: Optional[str] = None,
 ) -> list[int]:
     """Row indices matching a STABLE identity — never a fuzzy/masthead matcher.
 
@@ -6341,7 +6406,18 @@ def _stable_identity_candidates(
     Returns EVERY matching index (not just the first) so the caller can
     treat more than one match as an unresolvable ambiguity rather than
     silently guessing via first-match.
+
+    ``series_name`` (BUI-1623) narrows either mode to rows whose series name is
+    exactly that string, volume label included. None means any series.
     """
+    if series_name is not None:
+        return [
+            i for i in _stable_identity_candidates(
+                comics, gixen_item_id=gixen_item_id, full_title=full_title,
+                release_date=release_date, source=source,
+            )
+            if comics[i].get("series_name") == series_name
+        ]
     gixen_item_id = (gixen_item_id or "").strip() or None
     if gixen_item_id:
         return [i for i, row in enumerate(comics) if row.get("gixen_item_id") == gixen_item_id]
@@ -6397,6 +6473,7 @@ def cmd_collection_remediate_delete(
     full_title: Optional[str] = None,
     release_date: Optional[str] = None,
     source: Optional[str] = None,
+    series_name: Optional[str] = None,
     dry_run: bool = False,
     cache: Optional[CollectionCache] = None,
 ) -> dict[str, Any]:
@@ -6408,6 +6485,10 @@ def cmd_collection_remediate_delete(
     `cmd_collection_check`'s masthead-alias / X-Men-split / leading-article
     matcher, which is exactly what can't disambiguate a mis-file (the BUI-424
     case this replaces a one-off script for).
+
+    ``series_name`` (BUI-1623) additionally requires an exact series match, for
+    two rows that differ only by volume label. Omitted, any series matches; a
+    blank one is refused, so an empty variable can't silently widen the match.
 
     Same copies-owned semantics as the BUI-254 endpoint: a row with
     `in_collection > 1` is decremented; a single-copy row is removed outright.
@@ -6439,6 +6520,8 @@ def cmd_collection_remediate_delete(
     error = _validate_remediation_identity(gixen_item_id, full_title)
     if error:
         return {"status": "invalid_request", "error": error}
+    if series_name is not None and not series_name.strip():
+        return {"status": "invalid_request", "error": "series_name must be non-empty when given"}
 
     if _needs_explicit_store(cache):
         return _explicit_store_required_error(
@@ -6457,6 +6540,7 @@ def cmd_collection_remediate_delete(
         full_title=full_title,
         release_date=release_date,
         source=source,
+        series_name=series_name,
     )
     if len(candidates) != 1:
         return _identity_match_error(candidates, "remove")
@@ -6481,6 +6565,7 @@ def cmd_collection_remediate_delete(
             full_title=full_title,
             release_date=release_date,
             source=source,
+            series_name=series_name,
         )
         if len(locked_candidates) != 1:
             # Self-verify: what matched pre-lock no longer matches exactly
@@ -6514,6 +6599,7 @@ def cmd_collection_remediate_delete(
                 "full_title": full_title,
                 "release_date": release_date,
                 "source": source,
+                "series_name": series_name,
             },
             "action": outcome["action"],
             "removed": outcome["removed_row"],

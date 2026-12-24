@@ -88,6 +88,7 @@ from gixen_overlay.models import (
     LinkFmvRequest,
     VerifyRequest,
     WishListAddRequest,
+    WishRenameSeriesRequest,
     WishTierRequest,
     WishListAddBatchRequest,
     RecordWinCommitRequest,
@@ -154,6 +155,7 @@ from locg.commands import (
     cmd_wish_list_from_cache,
     cmd_wish_list_remove,
     cmd_wish_list_remove_conflicts,
+    cmd_wish_list_rename_series,
     cmd_wish_list_set_tiers,
     wish_tier_for,
 )
@@ -4024,6 +4026,7 @@ async def api_collection_remediate_delete(req: CollectionRemediateDeleteRequest)
             full_title=req.full_title,
             release_date=req.release_date,
             source=req.source,
+            series_name=req.series_name,
             dry_run=req.dry_run,
         )
     except RuntimeError as exc:
@@ -4382,6 +4385,28 @@ async def api_wish_list_set_tiers(req: WishTierRequest):
     if "error" in result:
         raise HTTPException(status_code=422, detail=result["error"])
     return result
+
+
+_WISH_RENAME_STATUS_CODES: dict[str, int] = {
+    "invalid_request": 422,
+    "not_found": 404,
+    "ambiguous": 409,
+    "already_exists": 409,
+    "explicit_store_required": 500,
+}
+
+
+@router.post("/api/comics/wish-list/rename-series")
+async def api_wish_list_rename_series(req: WishRenameSeriesRequest):
+    """Rename ONE wish-list entry's series, keeping its tier and dates (BUI-1623).
+
+    409 `already_exists` when the book is already wished under the new series.
+    """
+    _ensure_collection_store()
+    result = cmd_wish_list_rename_series(
+        req.name, req.series_name, req.new_series_name, dry_run=req.dry_run
+    )
+    return _status_mapped_response(result, _WISH_RENAME_STATUS_CODES)
 
 
 @router.delete("/api/comics/wish-list")
