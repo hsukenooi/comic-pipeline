@@ -486,8 +486,8 @@ comics-api POST /api/comics/collection/import \
 
 Surface `added` / `updated` / `reconciled` / `auto_healed_duplicates` /
 `second_copies_credited` / `release_date_drift_merged` /
-`volume_label_merged` / `volume_label_held` from the response — all
-eight are top-level summary counters already returned by the endpoint, not
+`volume_label_merged` / `volume_label_held` / `wish_twins_merged` from the
+response — all nine are top-level summary counters already returned by the endpoint, not
 something to derive:
 
 - **`auto_healed_duplicates`** — pending win rows the reconciler **deleted**
@@ -518,6 +518,9 @@ something to derive:
   that label but were kept apart, because the labels disagree or more than one
   row fits. The warning names them. Ask the operator whether each is a second
   book or a duplicate.
+- **`wish_twins_merged`** — wish rows **deleted** because exactly one owned row
+  has the same identity (BUI-1618). The owned row keeps its purchase details
+  and copy count. The full dropped row is logged as `type=wish_twin_merged`.
 
 **If `warnings` is non-empty, surface every entry too** — each is a plain
 human-readable string (not a structured object with separate fields),
@@ -539,27 +542,29 @@ Assert all of:
 - **Pending dropped:** `pending_push_count` < `PENDING_BEFORE` (the sync's whole
   point). Expect it to fall by roughly `ready_count`; the `manual_series_count`
   rows stay pending by design.
-- **Row count is fully explained, in EITHER direction (BUI-468):** exactly two
+- **Row count is fully explained, in EITHER direction (BUI-468):** exactly three
   summary counters change `row_count` during Step 5's import —
   `added` (genuine new rows, whether pushed from here or added directly in
-  the LOCG UI) and `auto_healed_duplicates` (pending win rows the reconciler
-  *deletes* as confirmed duplicates, BUI-211/BUI-462/BUI-470). Nothing else
+  the LOCG UI), `auto_healed_duplicates` (pending win rows the reconciler
+  *deletes* as confirmed duplicates, BUI-211/BUI-462/BUI-470) and
+  `wish_twins_merged` (wish rows deleted because the same book is owned,
+  BUI-1618). Nothing else
   does — `updated`/`reconciled` rewrite rows in place, and
   `second_copies_credited` increments a field on a row that already existed,
   not the row set. So compute:
 
   ```
-  EXPECTED_ROWS = ROWS_BEFORE + added - auto_healed_duplicates
+  EXPECTED_ROWS = ROWS_BEFORE + added - auto_healed_duplicates - wish_twins_merged
   ```
 
   and require `ROWS_AFTER == EXPECTED_ROWS` **exactly**. This is a two-sided
   check, not a growth-only one: a store that *shrinks* by more (or less) than
-  `auto_healed_duplicates` accounts for is just as much a hard-stop as one
+  those two deletion counters account for is just as much a hard-stop as one
   that grows unexpectedly — deleting rows from the collection must never be a
   silent success. **STOP and investigate on any mismatch** — do not claim
   success. An over-large `added` relative to `ready_count` means the
   re-import failed to reconcile and inserted duplicates; a shrink beyond
-  `auto_healed_duplicates` means rows were dropped for a reason this skill
+  the two deletion counters means rows were dropped for a reason this skill
   can't account for.
 - **No book is owned twice (BUI-548):** the Step 5 import response must carry
   `owned_duplicate_identities == 0`. **This is a separate hard-stop, and the
@@ -643,8 +648,9 @@ Exported (ready): N rows  (+ M withheld needs-manual-series — see .notes.md)
 Re-import:        added=A  updated=U  reconciled=R  auto_healed_duplicates=H  second_copies_credited=C
                   manual_series_flags_cleared=F  owned_duplicate_identities=D
                   release_date_drift_merged=X  volume_label_merged=L  volume_label_held=K
+                  wish_twins_merged=T
 Pending:          PENDING_BEFORE → PENDING_AFTER  (cleared ~N)
-Row count:        ROWS_BEFORE → ROWS_AFTER  (Δ = added - auto_healed_duplicates, verified two-sided in Step 6)
+Row count:        ROWS_BEFORE → ROWS_AFTER  (Δ = added - auto_healed_duplicates - wish_twins_merged, verified two-sided in Step 6)
 Owned twice:      D  (must be 0 — Step 6 hard-stops otherwise)
 Owned twice (cross-edition): E  (advisory only — never blocks; must not RISE)
 Identity collisions: I  (advisory only — never blocks; identity tuples held by
@@ -659,6 +665,10 @@ confirmed duplicates of an already-owned LOCG row. The reversal path is the
 server's `import-history.jsonl`, filtered to `type=auto_healed_duplicate_win`
 — each entry carries the WHOLE dropped row (not just its identity), so a
 wrong heal is fully reconstructable from that entry alone.
+
+**If `wish_twins_merged` (T above) is non-zero, say so the same way:** T wish
+row(s) were deleted because the same book is owned. Filter
+`import-history.jsonl` to `type=wish_twin_merged` for the whole dropped rows.
 
 **If `manual_series_flags_cleared` (F above) is non-zero, say so:** F pending
 rows had a stale `needs_manual_series_canonical` flag re-checked and cleared
@@ -709,7 +719,7 @@ win-records cleanup in
 | Seeing "Deleted from Collection" on upload | A win/wish row should never delete (BUI-122/BUI-200) — STOP, do not upload the rest, report it, restore the Step 1 backup if a deletion landed (`POST /api/comics/collection/restore` with `backup_path=<the value printed in Step 1>`, BUI-433) |
 | "Error: timeout" at 0% on small batches | LOCG's import backend is degraded (a `queue_import_comic` XHR shows `(canceled)`); wait and retry later — not a file problem |
 | Trusting the row-count arithmetic alone to prove the import reconciled | It structurally cannot (BUI-548). Each unreconciled duplicate is one `added` row, so the arithmetic balances exactly while books quietly become owned twice — that is precisely what happened on 2026-07-27 (`2902 + 46 - 3 = 2945`, exact, 28 books doubled). Step 6 also asserts `owned_duplicate_identities == 0` |
-| Claiming success without checking `row_count` against `added - auto_healed_duplicates` | Step 6's check is two-sided (BUI-468): `ROWS_AFTER` must equal `ROWS_BEFORE + added - auto_healed_duplicates` exactly. A large `added` means duplicates were inserted instead of reconciled; a shrink beyond `auto_healed_duplicates` means rows vanished for an unaccounted reason. Either way — STOP, investigate, restore the backup if needed (`POST /api/comics/collection/restore`) |
+| Claiming success without checking `row_count` against `added - auto_healed_duplicates - wish_twins_merged` | Step 6's check is two-sided (BUI-468): `ROWS_AFTER` must equal `ROWS_BEFORE + added - auto_healed_duplicates - wish_twins_merged` exactly. A large `added` means duplicates were inserted instead of reconciled; a shrink beyond the two deletion counters means rows vanished for an unaccounted reason. Either way — STOP, investigate, restore the backup if needed (`POST /api/comics/collection/restore`) |
 | Treating `auto_healed_duplicates`/`second_copies_credited` as buried-in-warnings trivia | Both are top-level Step 5 summary counters — report them by name in Step 7, not just via the `warnings` string (BUI-468). `auto_healed_duplicates` deletes rows; `second_copies_credited` silently increments `in_collection` on a survivor. Both are reversible via `import-history.jsonl` (`type=auto_healed_duplicate_win` / `type=second_copy_credited`) |
 | Handing the upload or export back to the user as a manual step | The agent drives both through `aside repl` (BUI-1087, BUI-1485); the user only logs in to LOCG in Aside if needed (Step 2c) |
 | A `click` on LOCG's "Yes. I'm Ready." or "Export My Comics" button | Both are plain `<button type="submit">` in a POST form; `click` is a silent no-op (BUI-1343). Use `btn.form.requestSubmit(btn)` and verify the `SUBMITTED` line or the `XLSX` file |
