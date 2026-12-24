@@ -8,6 +8,10 @@ A wish is removed only on an exact match with one bought row: same title, same
 series apart from the "(Vol. N)" label, same release date. Anything looser is
 listed for review. Loose matching once removed 114 wishes by mistake (BUI-259).
 
+One other edition counts: a newsstand copy takes the regular edition off the
+list, because the difference doesn't matter to Hsu Ken (BUI-1634). No other
+cover, variant or printing does.
+
 Off unless ``WISH_REMOVE_WHEN_BOUGHT`` is on. While off, the same matches are
 reported as ``would_remove`` and nothing is written.
 """
@@ -16,7 +20,8 @@ from __future__ import annotations
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from collections import Counter
+from datetime import date, datetime, timezone
 from typing import Any, Iterable, NamedTuple, Optional
 
 from locg.collection_cache import (
@@ -38,6 +43,11 @@ logger = logging.getLogger(__name__)
 
 SETTING = "WISH_REMOVE_WHEN_BOUGHT"
 AUDIT_TYPE = "wish_removed_bought"
+
+_NEWSSTAND = " Newsstand Edition"
+# The site often dates a newsstand copy by its cover, up to four months after the
+# regular edition went on sale.
+_NEWSSTAND_MAX_DAYS_LATER = 150
 
 
 def removal_enabled() -> bool:
@@ -92,17 +102,39 @@ def owned_snapshot(
     ))
 
 
+def _is_newsstand_copy_of(wish: dict[str, Any], row: dict[str, Any]) -> bool:
+    return (row.get("full_title") or "") == (wish.get("name") or "") + _NEWSSTAND
+
+
+def _same_release(wish: dict[str, Any], row: dict[str, Any]) -> bool:
+    if wish["release_date"] == row["release_date"]:
+        return True
+    if not _is_newsstand_copy_of(wish, row):
+        return False
+    try:
+        later = date.fromisoformat(row["release_date"]) - date.fromisoformat(wish["release_date"])
+    except ValueError:
+        return False
+    return 0 <= later.days <= _NEWSSTAND_MAX_DAYS_LATER
+
+
 def _mismatch(wish: dict[str, Any], row: dict[str, Any]) -> Optional[str]:
-    """Why ``wish`` is not exactly the bought ``row``, or None when it is."""
-    if (wish.get("name") or "") != (row.get("full_title") or ""):
+    """Why buying ``row`` doesn't settle ``wish``, or None when it does."""
+    newsstand = _is_newsstand_copy_of(wish, row)
+    if not newsstand and (wish.get("name") or "") != (row.get("full_title") or ""):
         return "title differs (another printing, cover or series name)"
     if not wish.get("release_date"):
         return "wish has no release date"
     if not wish.get("series_name"):
         return "wish has no series"
-    if not row.get("release_date") or _is_placeholder_release_date(row):
+    if (
+        not row.get("release_date")
+        or _is_placeholder_release_date(row)
+        # Its date isn't compared exactly, so wait for the site to list the book.
+        or (newsstand and not _is_established_row(row))
+    ):
         return "the bought book has no confirmed release date yet"
-    if wish["release_date"] != row["release_date"] or _series(wish) != _series(row):
+    if not _same_release(wish, row) or _series(wish) != _series(row):
         return "another volume or release date"
     publishers = {p for p in (wish.get("publisher_name"), row.get("publisher_name")) if p}
     return "publisher differs" if len(publishers) > 1 else None
@@ -152,12 +184,13 @@ def _plan(
                 exact.append(i)
             elif not owned_earlier:
                 hold(i, row, reason)
+        same_name = Counter(items[i].get("name") for i in exact)
         for i in exact:
             if items[i].get("forced"):
                 hold(i, row, "added on purpose with force")
             elif owned_earlier:
                 hold(i, row, "an edition of this issue was already owned")
-            elif len(exact) > 1:
+            elif same_name[items[i].get("name")] > 1:
                 hold(i, row, "more than one wish matches")
             else:
                 remove[i] = row
