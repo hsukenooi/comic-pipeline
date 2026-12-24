@@ -85,6 +85,13 @@ def test_refusals_count_and_are_not_scored(api):
     assert (live["tracked"], live["refused_pct"], live["scored"]["n"]) == (2, 50, 1)
 
 
+def test_a_range_from_zero_is_a_range_not_a_refusal(api):
+    _log(api, _row(low=0, high=5))
+    _final(api, price=4)
+    live = _report(api)["priced_auctions"]
+    assert (live["refused_pct"], live["scored"]["in_band_pct"]) == (0, 100)
+
+
 @pytest.mark.parametrize("low,high,hits,meets", [
     (43, 57, 5, True), (43, 57, 8, False), (30, 70, 5, False)])
 def test_target_needs_both_the_share_and_the_width(api, low, high, hits, meets):

@@ -171,7 +171,8 @@ def scored_rows(conn: sqlite3.Connection) -> tuple[list[dict], int]:
 
 
 def _has_range(r: dict) -> bool:
-    return bool(not r["flag_reason"] and r["low"] and r["high"]
+    # A cheap book's range can start at $0, so only `high` must be positive.
+    return bool(not r["flag_reason"] and r["low"] is not None and r["high"]
                 and r["source"] != "ledger-advisory")
 
 

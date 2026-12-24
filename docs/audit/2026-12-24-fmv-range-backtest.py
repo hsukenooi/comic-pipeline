@@ -424,7 +424,8 @@ def live(acc: list[dict], rows: list[dict]) -> str:
     """The switch-over rule on BUI-1642: Adjust Prices for the Seller."""
     T = []
     for r in rows:
-        if (r["final_status"] == "sold" and not r["flag_reason"] and r["low"] and r["high"]
+        if (r["final_status"] == "sold" and not r["flag_reason"] and r["low"] is not None
+                and r["high"]
                 and r["source"] != "ledger-advisory"
                 and (parse_day(r["first_priced_at"]) or CUT) >= LIVE_START):
             T.append(dict(r, d=parse_day(r["priced_at"]), y=math.log(r["price"]),
