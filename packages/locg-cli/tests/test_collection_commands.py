@@ -4607,6 +4607,138 @@ def test_record_win_lot_records_every_issue(tmp_path):
     assert result["self_collision_titles"] == []
 
 
+# --- Lot price split (BUI-1616) ---
+
+def _stored_prices(cache, item_id: str) -> list[float]:
+    return [
+        r["price_paid"] for r in cache.load()["comics"] if r.get("gixen_item_id") == item_id
+    ]
+
+
+@pytest.mark.parametrize("total, count, expected", [
+    (54.00, 12, [4.50] * 12),
+    (74.99, 12, [6.25] * 11 + [6.24]),
+    (10.00, 3, [3.34, 3.33, 3.33]),
+    (0.02, 3, [0.01, 0.01, 0.0]),
+])
+def test_split_cents_adds_up_exactly(total, count, expected):
+    from decimal import Decimal
+
+    from locg.commands import _split_cents
+
+    shares = _split_cents(total, count)
+    assert shares == expected
+    assert sum(Decimal(str(s)) for s in shares) == Decimal(str(total))
+
+
+def test_record_win_set_price_adds_up_and_series_shows_one_year_range(tmp_path):
+    """BUI-1616 Done-when: the Vision set, from Metron's name to the CSV rows."""
+    from decimal import Decimal
+
+    from locg.collection_io import _row_to_csv_dict
+    from locg.commands import cmd_collection_record_win
+    from locg.metron import MetronClient
+
+    metron = _metron_hit(publisher="Marvel Comics")
+    metron.lookup_issue.return_value = {
+        "metron_id": 999, "cover_date": "2016-01-01", "store_date": None,
+        "series_year_began": 2016, "series_year_end": 2016,
+        "series_name": "Vision (2016)", "series_id": 42,
+    }
+    metron.format_series_name.side_effect = MetronClient().format_series_name
+
+    cache = make_cache(tmp_path)
+    wins = [
+        _make_win(item_id="SET", series="Vision", issue=str(n), year=2016, current_bid="74.99 USD")
+        for n in range(1, 13)
+    ]
+    cmd_collection_record_win(wins, cache=cache, metron=metron, requests_per_minute=0)
+
+    rows = [r for r in cache.load()["comics"] if r.get("gixen_item_id") == "SET"]
+    assert {r["series_name"] for r in rows} == {"Vision (2016 - 2016)"}
+    assert [r["full_title"] for r in rows] == [f"Vision #{n}" for n in range(1, 13)]
+    exported = [Decimal(str(_row_to_csv_dict(r)["Price Paid"])) for r in rows]
+    assert len(exported) == 12
+    assert sum(exported) == Decimal("74.99")
+
+
+def test_record_win_splits_a_lot_that_spans_two_chunks(tmp_path):
+    from locg.commands import RECORD_WIN_CHUNK_SIZE, cmd_collection_record_win
+
+    count = RECORD_WIN_CHUNK_SIZE + 5
+    cache = make_cache(tmp_path)
+    wins = [
+        _make_win(item_id="LOT", series="X-Men", issue=str(n), current_bid=60.00)
+        for n in range(1, count + 1)
+    ]
+    cmd_collection_record_win(wins, cache=cache, metron=_null_metron())
+
+    assert _stored_prices(cache, "LOT") == [2.00] * count
+
+
+def test_record_win_lot_share_is_unchanged_by_an_already_owned_issue(tmp_path):
+    """A skipped issue keeps its share, so retrying a half-written lot does not
+    pile the whole price on the issues still to write."""
+    from locg.commands import cmd_collection_record_win
+
+    cache = make_cache(tmp_path)
+    lot = [
+        _make_win(item_id="LOT", series="Spawn", issue=str(n), current_bid=30.00)
+        for n in (1, 2, 3)
+    ]
+    cmd_collection_record_win(
+        [_make_win(item_id="OLD", series="Spawn", issue="2", current_bid=5.00)],
+        cache=cache, metron=_null_metron(),
+    )
+    result = cmd_collection_record_win(lot, cache=cache, metron=_null_metron())
+
+    assert result["skipped_already_owned"] == 1
+    assert _stored_prices(cache, "LOT") == [10.00, 10.00]
+
+
+def test_record_win_repeated_entry_is_not_counted_as_a_second_book(tmp_path):
+    from locg.commands import cmd_collection_record_win
+
+    cache = make_cache(tmp_path)
+    cmd_collection_record_win(
+        [_make_win(item_id="DUPE"), _make_win(item_id="DUPE")],
+        cache=cache, metron=_null_metron(),
+    )
+    assert _stored_prices(cache, "DUPE") == [42.00]
+
+
+def test_record_win_keeps_prices_already_given_per_book(tmp_path):
+    """Different prices on one item ID are per-book prices, not a lot total."""
+    from locg.commands import cmd_collection_record_win
+
+    cache = make_cache(tmp_path)
+    cmd_collection_record_win(
+        [
+            _make_win(item_id="VAR", issue="300", current_bid=5.00),
+            _make_win(item_id="VAR", issue="301", current_bid=6.00),
+        ],
+        cache=cache, metron=_null_metron(),
+    )
+    assert _stored_prices(cache, "VAR") == [5.00, 6.00]
+
+
+def test_record_win_lot_issues_sets_the_split(tmp_path):
+    """One issue of a 3-issue lot takes a third. A list of one opts out."""
+    from locg.commands import cmd_collection_record_win
+
+    cache = make_cache(tmp_path)
+    cmd_collection_record_win(
+        [
+            {**_make_win(item_id="LOT", issue="2", current_bid=10.00), "lot_issues": ["1", "2", "3"]},
+            {**_make_win(item_id="VAR", issue="300", current_bid=5.00), "lot_issues": ["300"]},
+            {**_make_win(item_id="VAR", issue="301", current_bid=5.00), "lot_issues": ["301"]},
+        ],
+        cache=cache, metron=_null_metron(),
+    )
+    assert _stored_prices(cache, "LOT") == [3.33]
+    assert _stored_prices(cache, "VAR") == [5.00, 5.00]
+
+
 # --- Monotonic seq ---
 
 def test_record_win_same_timestamp_gets_distinct_seq(tmp_path):

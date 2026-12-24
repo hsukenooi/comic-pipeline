@@ -76,6 +76,22 @@ def test_format_series_name_ongoing():
     assert result == "Spawn (1992 - Present)"
 
 
+@pytest.mark.parametrize("name, began, end, expected", [
+    ("Vision (2016)", 2016, 2016, "Vision (2016 - 2016)"),
+    ("Batman and Robin: Year One (2024)", 2024, 2025, "Batman and Robin: Year One (2024 - 2025)"),
+    ("Spawn (1992)", 1992, None, "Spawn (1992 - Present)"),
+    # Only a trailing parenthesised year is decoration.
+    ("Spider-Man 2099", 1992, 1996, "Spider-Man 2099 (1992 - 1996)"),
+])
+def test_format_series_name_drops_metrons_own_year(name, began, end, expected):
+    """BUI-1616: Metron's name already ends in the start year."""
+    assert MetronClient().format_series_name({
+        "series_name": name,
+        "series_year_began": began,
+        "series_year_end": end,
+    }) == expected
+
+
 # ---------------------------------------------------------------------------
 # lookup_issue — happy paths
 # ---------------------------------------------------------------------------

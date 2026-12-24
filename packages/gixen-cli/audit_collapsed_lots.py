@@ -336,7 +336,11 @@ def build_apply_entries(
         for issue in lot["missing"]:
             if null_year and issue not in confirmed:
                 continue
-            entries.append(_build_win_entry(win, identity, issue=issue))
+            entry = _build_win_entry(win, identity, issue=issue)
+            # BUI-1616: only the missing issues are posted, so name the whole
+            # lot or the server splits the lot price across just these.
+            entry["lot_issues"] = list(lot["constituents"])
+            entries.append(entry)
     return entries, notes
 
 

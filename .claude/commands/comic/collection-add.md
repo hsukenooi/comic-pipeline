@@ -124,6 +124,10 @@ included, so no need to re-fetch the snipe list). Build each resolved entry
 in Step 1's `wins` shape (reuse `item_id`/`current_bid`/`end_date_iso` from
 the `needs_review` row, add the user-supplied `identify_data`) and write the
 full list to `<scratch-dir>/resolved_reviews.json` as `{"wins": [...]}`.
+**For a lot or set, write one entry per issue, each with the full price
+paid.** The server splits it across the entries that share an `item_id` and
+price, to the cent (BUI-1616); do not divide it yourself. If you submit only
+some of a lot's issues, add `"lot_issues": ["1", "2", ...]` naming all of them.
 **Always write the file, even if empty** (`{"wins": []}`) — Step 3 expects
 it to exist. **If the `needs_review` row also carries `grade`/`certifier`/
 `cert_number` (BUI-927), reuse those on the resolved entry too** — a
@@ -151,7 +155,9 @@ data-loss trigger. For each one the user confirms is a comic to keep, get
 confirmed by the user) and append it to `resolved_reviews.json` in Step 1's
 `wins` shape: `item_id`, `current_bid` as `"<price> USD"`, `end_date_iso` as
 the purchase's `purchased_at`, plus `identify_data` and any slab
-`grade`/`certifier`/`cert_number`. Step 3 records it and marks the item id
+`grade`/`certifier`/`cert_number`. If separate order lines share one `item_id`
+and price, each book was bought on its own: give each entry `lot_issues` with
+only its own issue, so the price is not split. Step 3 records it and marks the item id
 seen, which flips its `collection_status` to `recorded`.
 
 For a purchase that is not a comic to record (supplies, a book you resold),
