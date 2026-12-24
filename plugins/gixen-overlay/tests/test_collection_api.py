@@ -721,6 +721,29 @@ def test_record_win_commit_skipped_already_owned_is_still_marked_seen(client, of
     assert "115500010003" in seen
 
 
+@pytest.mark.parametrize("key, written", [("wins", 0), ("resolved_reviews", 1)])
+def test_record_win_commit_separate_cover_needs_a_resolved_entry(
+    client, offline_metron, key, written
+):
+    """BUI-1615: the flag records a second cover only on a person-resolved
+    entry. On an automatic win it is ignored and the owned skip stands."""
+    _reseed_with_index(client.store, _ASM_INDEX)
+    win = {
+        "item_id": "115500010004",
+        "current_bid": "20.00",
+        "end_date_iso": "2026-06-04T18:00:00Z",
+        "identify_data": {
+            "series": "Amazing Spider-Man", "issue": "300", "year": "1988",
+            "variant_text": "Cover B Smith",
+        },
+        "separate_cover": True,
+    }
+    r = client.post("/api/comics/collection/record-win/commit", json={key: [win]})
+    assert r.status_code == 200, r.text
+    assert r.json()["rows_written"] == written
+    assert r.json()["skipped_already_owned"] == 1 - written
+
+
 def test_record_win_commit_empty_payload_returns_zero_and_status_scalars(client):
     """Nothing new to record (both lists empty or omitted) still returns the
     scalar shape — including the fresh status fields — with zero counts and

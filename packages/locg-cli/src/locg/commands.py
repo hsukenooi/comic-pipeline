@@ -4685,6 +4685,10 @@ def _resolve_price(raw: Any) -> Optional[float]:
         return None
 
 
+#: Cover text naming the standard cover: "Cover A", "cvr a Smith" (BUI-1615).
+_COVER_A_RE = re.compile(r"(?:cover|cvr)\s+a\b", re.IGNORECASE)
+
+
 def _split_cents(total: float, count: int) -> list[float]:
     """Split ``total`` into ``count`` amounts that add up to it to the cent.
 
@@ -4855,6 +4859,9 @@ def _build_win_row(
       - "skipped": bool — True if the win matched an already-owned row (BUI-34/BUI-267)
       - "skip_detail": dict | None — present when skipped
       - "row": dict | None — the built collection row, present when not skipped
+      - "cover_title_conflict": bool — BUI-1615, present when not skipped: a
+        ``separate_cover`` win whose title an owned cover already has. The
+        caller must hold it, not write it.
       - "metron_disabled": bool — updated metron_disabled flag to thread into the next call
       - "metron_credential_error": bool — the breaker tripped on missing credentials.
         BUI-465: the caller needs the CAUSE, not just the flag. A credential error is
@@ -5028,14 +5035,24 @@ def _build_win_row(
         _normalize_series_key(canonical_series),
         normalize_issue_key(issue_num),
     ), []) if issue_num else []
+    # BUI-1615: a person confirmed this entry is a different cover from the one
+    # owned, so a same-issue row does not make it a duplicate. A row from this
+    # same purchase still does: that is a retry, not another cover.
+    separate_cover = win.get("separate_cover") is True
+    owned_cover_suffixes: set[str] = set()
     matched_owned_row: Optional[dict[str, Any]] = None
     if owned_candidates:
         win_year = _coerce_year(year_raw)
         for candidate_row in owned_candidates:
             candidate_suffix = _owned_row_variant_suffix(candidate_row.get("full_title") or "")
-            if _dedup_era_compatible(win_year, candidate_row) and _dedup_variant_compatible(
-                variant_text, candidate_suffix
-            ):
+            if not _dedup_era_compatible(win_year, candidate_row):
+                continue
+            if separate_cover:
+                if item_id and candidate_row.get("gixen_item_id") == item_id:
+                    matched_owned_row = candidate_row
+                    break
+                owned_cover_suffixes.add((candidate_suffix or "").lower())
+            elif _dedup_variant_compatible(variant_text, candidate_suffix):
                 matched_owned_row = candidate_row
                 break
     if matched_owned_row is not None:
@@ -5296,6 +5313,9 @@ def _build_win_row(
             if matched_variant:
                 full_title = f"{base_title} {matched_variant}"
                 variant_matches += 1
+            elif separate_cover and _COVER_A_RE.match(variant_text):
+                # BUI-1615: LOCG files cover A under the plain issue title.
+                full_title = base_title
             elif base_title in existing_titles:
                 # Base issue already owned — attach to the canonical entry.
                 full_title = base_title
@@ -5305,6 +5325,21 @@ def _build_win_row(
                 manual_variant += 1
     else:
         full_title = base_title
+
+    # BUI-1615: two covers must not share a title, or the store reads them as
+    # one book. When the owned row already has this title, use the cover text
+    # as given and flag it for a manual title. With no cover text there is
+    # nothing to tell the books apart, so the caller holds the item.
+    cover_title_conflict = False
+    if (_owned_row_variant_suffix(full_title) or "").lower() in owned_cover_suffixes:
+        cover_text = str(identify.get("variant_text") or "").strip()
+        if cover_text and cover_text.lower() not in owned_cover_suffixes:
+            full_title = f"{base_title} {cover_text}"
+            if not needs_manual_variant:
+                needs_manual_variant = True
+                manual_variant += 1
+        else:
+            cover_title_conflict = True
 
     # release_date: the one trustworthy Metron date, or nothing.
     #
@@ -5426,6 +5461,7 @@ def _build_win_row(
     return {
         "skipped": False,
         "skip_detail": None,
+        "cover_title_conflict": cover_title_conflict,
         "row": row,
         "metron_disabled": metron_disabled,
         "metron_credential_error": metron_credential_error,
@@ -5532,6 +5568,9 @@ def cmd_collection_record_win(
       lot_issues? — BUI-1616: every issue of the lot this entry belongs to,
       for a caller that submits only some of them (see
       :func:`_resolve_win_prices`, which splits a lot's price across its books).
+      separate_cover? — BUI-1615: ``True`` only when a person confirmed this is
+      a different cover from the one owned. It is recorded as its own row
+      instead of being skipped as already owned.
 
     Resolves canonical Series Name via the R36 chain:
       1. series_name_index (high confidence, no Metron call)
@@ -5743,6 +5782,12 @@ def cmd_collection_record_win(
                 skipped_already_owned += 1
                 skipped_already_owned_titles.append(result["skip_detail"]["win"])
                 skipped_already_owned_detail.append(result["skip_detail"])
+                continue
+
+            if result["cover_title_conflict"]:
+                # Held like a self-collision: reported, and never marked seen.
+                self_collision_titles.append(result["row"]["full_title"])
+                self_collision_item_ids.append(result["row"]["gixen_item_id"] or "")
                 continue
 
             built_rows.append(result["row"])
