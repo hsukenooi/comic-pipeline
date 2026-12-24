@@ -7,7 +7,7 @@ The overlay wraps locg-cli's existing collection/wish-list functions (the matche
 
 ### Wishes for bought books (BUI-1624)
 `record-win/commit` and `import` each return `wish_cleanup`, covering only books that became owned in that call:
-- `would_remove`: exact matches (same title, same series apart from `(Vol. N)`, same release date), while the setting is off. A newsstand copy also matches the regular edition's wish, once the site lists the copy (BUI-1634). No other variant or printing does.
+- `would_remove`: exact matches (same title, same series apart from `(Vol. N)`, same release date), while the setting is off. A newsstand copy also matches the regular edition's wish, once the site lists the copy (BUI-1634). No other variant or printing does. A wish with a series but no release date matches on title and series (BUI-1647), and goes to `review` instead when its cover year is missing or doesn't fit, the site currently lists that title and series under more than one date, or the site hasn't listed the bought copy yet. A wish holding a date the site has since replaced matches the new date.
 - `removed`: the same matches, removed, while it is on.
 - `review`: looser matches, each with a `reason`. Never removed.
 - `error`: the cleanup failed. The purchase or import itself is still saved.

@@ -25,6 +25,7 @@ BOUGHT = {
 }
 
 NEWSSTAND = {"full_title": "Batman #227 Newsstand Edition"}
+UNDATED = {"release_date": None, "year": "1971"}
 
 
 @pytest.fixture
@@ -91,7 +92,19 @@ def test_while_off_it_only_reports(store, monkeypatch, value):
 
 
 @pytest.mark.parametrize("wish,row,reason", [
-    ({"release_date": None}, {}, "no release date"),
+    ({"release_date": None}, {}, "no release date or cover year"),
+    (UNDATED, {"release_date": "1972-01-01"}, "cover year doesn't fit"),
+    (UNDATED, {"release_date": "1969-10-01"}, "cover year doesn't fit"),
+    (UNDATED, {"release_date": None}, "no confirmed"),
+    # A placeholder date, on a win already uploaded to the site.
+    (UNDATED, {"release_date": "1971-01-01", "source": "agent_win", "metron_id": None,
+               "pushed_to_locg_at": "2026-12-24"}, "no confirmed"),
+    (UNDATED, {"source": "agent_win"}, "no confirmed"),
+    ({**UNDATED, "series_name": None}, {}, "no series"),
+    ({**UNDATED, "series_name": "Batman (2011 - 2016)"}, {}, "another volume"),
+    ({**UNDATED, "name": "Batman #227 2nd Printing"}, {}, "title differs"),
+    ({**UNDATED, "publisher_name": "Panini"}, {}, "publisher differs"),
+    ({**UNDATED, "forced": True}, {}, "on purpose"),
     ({"series_name": None}, {}, "no series"),
     ({"name": "Batman #227 2nd Printing"}, {}, "title differs"),
     ({}, {"full_title": "Batman #227 Direct Edition"}, "title differs"),
@@ -132,6 +145,54 @@ def test_a_newsstand_copy_settles_the_regular_edition(store, released):
     assert result["removed"] == [WISH, newsstand]
     assert _wishes() == [reprint]
     assert commands.cmd_wish_list_restore("Batman #227")["restored"] == WISH
+
+
+@pytest.mark.parametrize("bought", [
+    {}, {"release_date": "1971-02-01"}, NEWSSTAND, {**NEWSSTAND, "release_date": "1971-02-01"},
+])
+def test_a_wish_without_a_date_is_settled_by_title_and_series(store, bought):
+    wish = {k: v for k, v in WISH.items() if k != "release_date"} | {"year": "1971"}
+    _wish(store, wish, OTHER)
+    assert _buy({**BOUGHT, **bought})["removed"] == [wish]
+    assert _wishes() == [OTHER]
+    assert commands.cmd_wish_list_restore("Batman #227")["restored"] == wish
+
+
+@pytest.mark.parametrize("bought", [{}, NEWSSTAND])
+@pytest.mark.parametrize("extra", [{}, {"quarantined": {"reason": "wrong edition"}}])
+def test_a_second_site_date_holds_a_wish_without_one(store, bought, extra):
+    wish = {**WISH, **UNDATED}
+    _wish(store, wish)
+    first = {**BOUGHT, "in_collection": 0}
+    second = {**first, "release_date": "1971-02-01", **extra}
+    result = _buy({**BOUGHT, **bought}, owned=[first, second])
+    assert result["removed"] == []
+    assert "more than one" in result["review"][0]["reason"]
+    assert _wishes() == [wish]
+
+
+OLD = {**BOUGHT, "release_date": "1970-10-22", "in_collection": 0,
+       "last_seen_in_export_at": "2026-07-19"}
+NOW = {"last_seen_in_export_at": "2026-12-24"}
+
+
+@pytest.mark.parametrize("wish", [{"release_date": "1970-10-22"}, UNDATED])
+def test_a_date_the_site_replaced_is_the_same_book(store, wish):
+    _wish(store, {**WISH, **wish})
+    assert _buy({**BOUGHT, **NOW}, owned=[OLD])["removed"] == [{**WISH, **wish}]
+
+
+@pytest.mark.parametrize("old,wish", [
+    ({}, {"release_date": "1970-10-08"}),  # never a date the site gave
+    ({"last_seen_in_export_at": "2026-12-24"}, {"release_date": "1970-10-22"}),  # still listed
+    ({"release_date": "1975-01-01"}, {"release_date": "1975-01-01"}),  # too far to be a move
+    ({"series_name": "Batman (2011 - 2016)"}, {"release_date": "1970-10-22"}),
+])
+def test_any_other_second_date_is_held(store, old, wish):
+    _wish(store, {**WISH, **wish})
+    result = _buy({**BOUGHT, **NOW}, owned=[{**OLD, **old}])
+    assert result["removed"] == []
+    assert "release date" in result["review"][0]["reason"]
 
 
 def test_two_equal_wishes_are_both_kept(store):

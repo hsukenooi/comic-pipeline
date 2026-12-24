@@ -8,6 +8,11 @@ A wish is removed only on an exact match with one bought row: same title, same
 series apart from the "(Vol. N)" label, same release date. Anything looser is
 listed for review. Loose matching once removed 114 wishes by mistake (BUI-259).
 
+A wish with no release date matches on title and series alone, which Hsu Ken
+approved (BUI-1647), but only when nothing suggests another book: its cover year
+fits, and the site lists that title and series under a single date. A date the
+site has since replaced counts as the same book, on either side.
+
 One other edition counts: a newsstand copy takes the regular edition off the
 list, because the difference doesn't matter to Hsu Ken (BUI-1634). No other
 cover, variant or printing does.
@@ -36,8 +41,10 @@ from locg.collection_io import (
     _is_established_row,
     _is_owned,
     _is_placeholder_release_date,
+    _release_dates_compatible_either_way,
 )
 from locg.parsing import normalize_issue_key, split_series_issue_for_ownership
+from locg.wish_details import _on_sale_year_fits
 
 logger = logging.getLogger(__name__)
 
@@ -118,24 +125,69 @@ def _same_release(wish: dict[str, Any], row: dict[str, Any]) -> bool:
     return 0 <= later.days <= _NEWSSTAND_MAX_DAYS_LATER
 
 
-def _mismatch(wish: dict[str, Any], row: dict[str, Any]) -> Optional[str]:
+class SiteDates(NamedTuple):
+    """The site's release dates for each (title, series): the ones its latest
+    export listed, and older ones it has since dropped."""
+
+    current: dict[tuple[str, str], set[str]]
+    dropped: dict[tuple[str, str], set[str]]
+
+
+def _site_dates(comics: Iterable[dict[str, Any]]) -> SiteDates:
+    """The site sometimes moves a release date, and an import before BUI-554 then
+    kept the old row beside the new one. Quarantined rows count, because a second
+    date is a reason to hold back."""
+    rows = [r for r in comics if r.get("source") == "locg_export" and r.get("release_date")]
+    latest = max((r.get("last_seen_in_export_at") or "" for r in rows), default="")
+    dates = SiteDates({}, {})
+    for row in rows:
+        listed = (row.get("last_seen_in_export_at") or "") == latest
+        key = (row.get("full_title") or "", _series(row))
+        (dates.current if listed else dates.dropped).setdefault(key, set()).add(
+            row["release_date"])
+    return dates
+
+
+def _site_moved_the_date(wish: dict[str, Any], row: dict[str, Any], dates: SiteDates) -> bool:
+    """True when ``wish`` holds a date the site has replaced with ``row``'s."""
+    key = (wish["name"], _series(wish))
+    return (
+        row.get("full_title") == wish["name"]
+        and wish["release_date"] in dates.dropped.get(key, ())
+        and dates.current.get(key) == {row["release_date"]}
+        and _release_dates_compatible_either_way(wish, row)
+    )
+
+
+def _mismatch(
+    wish: dict[str, Any], row: dict[str, Any], dates: SiteDates
+) -> Optional[str]:
     """Why buying ``row`` doesn't settle ``wish``, or None when it does."""
+    undated = not wish.get("release_date")
     newsstand = _is_newsstand_copy_of(wish, row)
     if not newsstand and (wish.get("name") or "") != (row.get("full_title") or ""):
         return "title differs (another printing, cover or series name)"
-    if not wish.get("release_date"):
-        return "wish has no release date"
     if not wish.get("series_name"):
         return "wish has no series"
+    if undated and not wish.get("year"):
+        return "wish has no release date or cover year"
     if (
         not row.get("release_date")
         or _is_placeholder_release_date(row)
         # Its date isn't compared exactly, so wait for the site to list the book.
-        or (newsstand and not _is_established_row(row))
+        or ((newsstand or undated) and not _is_established_row(row))
     ):
         return "the bought book has no confirmed release date yet"
-    if not _same_release(wish, row) or _series(wish) != _series(row):
+    if _series(wish) != _series(row) or not (
+        undated or _same_release(wish, row) or _site_moved_the_date(wish, row, dates)
+    ):
         return "another volume or release date"
+    if undated:
+        if not _on_sale_year_fits(row["release_date"], wish["year"]):
+            return "wish has no release date, and its cover year doesn't fit"
+        titles = {wish["name"], row["full_title"]}
+        if any(len(dates.current.get((title, _series(row)), ())) > 1 for title in titles):
+            return "wish has no release date, and the site lists more than one"
     publishers = {p for p in (wish.get("publisher_name"), row.get("publisher_name")) if p}
     return "publisher differs" if len(publishers) > 1 else None
 
@@ -153,11 +205,12 @@ def _same_issue(wish: dict[str, Any], row: dict[str, Any]) -> bool:
 
 
 def _plan(
-    items: list[dict[str, Any]], before: OwnedSnapshot, comics: Iterable[dict[str, Any]]
+    items: list[dict[str, Any]], before: OwnedSnapshot, comics: list[dict[str, Any]]
 ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
     """``({wish index: bought row}, review list)``."""
     remove: dict[int, dict[str, Any]] = {}
     review: dict[int, dict[str, Any]] = {}
+    dates = _site_dates(comics)
 
     def hold(i: int, row: dict[str, Any], reason: str) -> None:
         review.setdefault(i, {
@@ -179,7 +232,7 @@ def _plan(
         for i, wish in enumerate(items):
             if not _same_issue(wish, row):
                 continue
-            reason = _mismatch(wish, row)
+            reason = _mismatch(wish, row, dates)
             if reason is None:
                 exact.append(i)
             elif not owned_earlier:
