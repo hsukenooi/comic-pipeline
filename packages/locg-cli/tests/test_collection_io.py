@@ -5455,3 +5455,211 @@ def test_copy_count_only_falls_on_a_book_locg_already_had(tmp_path, synced, copi
         stored["pushed_to_locg_at"] = "2026-12-21T00:00:00.000000Z"
     rows, _ = _import_over(tmp_path, [stored], [{**_GL, "in_collection": 1}])
     assert rows[0]["in_collection"] == copies
+
+
+# ---------------------------------------------------------------------------
+# BUI-1620: a newsstand copy logged on LOCG as the regular edition
+# ---------------------------------------------------------------------------
+
+_AVENGERS = {
+    "publisher": "Marvel Comics", "series": "The Avengers (1963 - 1996)",
+    "full_title": "The Avengers #181", "release_date": "1978-12-12",
+}
+_AVENGERS_BOUGHT = {"price_paid": 12.27, "date_purchased": "2026-12-19"}
+_NEWSSTAND = "The Avengers #181 Newsstand Edition"
+
+
+def _entry(**overrides: Any) -> dict[str, Any]:
+    book = {**_AVENGERS, **overrides}
+    return {
+        "publisher_name": book["publisher"], "series_name": book["series"],
+        "full_title": book["full_title"], "release_date": book["release_date"],
+    }
+
+
+def _newsstand(linked: bool = True, **overrides: Any) -> dict[str, Any]:
+    row = {
+        **make_agent_win_row(**{
+            **_AVENGERS, "full_title": _NEWSSTAND, "release_date": "1979-03-01",
+        }, gixen_item_id="336892983841"),
+        **_AVENGERS_BOUGHT, "purchase_store": "eBay",
+    }
+    if linked:
+        row["site_listing"] = _entry()
+    return {**row, **overrides}
+
+
+def _regular(**overrides: Any) -> dict[str, Any]:
+    return {**_make_export_row(**_AVENGERS, in_collection=1, in_wish_list=0), **overrides}
+
+
+_EXPORTED = {**_AVENGERS, **_AVENGERS_BOUGHT, "in_collection": 1}
+
+
+def test_linked_newsstand_copy_takes_the_regular_entry(tmp_path):
+    from locg.collection_io import import_xlsx
+
+    rows, result = _import_over(tmp_path, [_newsstand()], [_EXPORTED])
+    assert (result["added"], result["updated"], result["site_listings_matched"]) == (0, 1, 1)
+    assert result["same_purchase_editions"] == 0
+    [row] = rows
+    assert row["full_title"] == _NEWSSTAND
+    assert row["release_date"] == "1979-03-01", "our own identity, not the entry's"
+    assert row["in_collection"] == 1
+    assert row["price_paid"] == 12.27
+    assert row["pushed_to_locg_at"]
+    assert row["site_listing"] == _entry()
+
+    # A later sync finds the same row again.
+    cache = make_cache(tmp_path)
+    again = import_xlsx(tmp_path / "export.xlsx", cache)
+    assert (again["added"], again["site_listings_matched"]) == (0, 1)
+    [later] = cache.load()["comics"]
+    assert (later["full_title"], later["in_collection"]) == (_NEWSSTAND, 1)
+
+
+def test_without_a_link_the_entry_is_a_second_book_and_says_so(tmp_path):
+    rows, result = _import_over(tmp_path, [_newsstand(linked=False)], [_EXPORTED])
+    assert result["added"] == 1
+    assert rows[0] == _newsstand(linked=False)
+    assert result["same_purchase_editions"] == 1
+    assert any("BUI-1620" in w and _NEWSSTAND in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("change", [
+    {"price_paid": 40.0}, {"date_purchased": "2026-11-01"}, {"price_paid": None},
+    {"full_title": "The Avengers #182"}, {"series": "The New Avengers (2004 - 2010)"},
+])
+def test_a_different_purchase_is_not_reported_as_the_same_one(tmp_path, change):
+    _, result = _import_over(
+        tmp_path, [_newsstand(linked=False)], [{**_EXPORTED, **change}]
+    )
+    assert result["added"] == 1
+    assert result["same_purchase_editions"] == 0
+
+
+@pytest.mark.parametrize("stored, export, reason", [
+    # Both editions are owned, so the entry belongs to the regular copy.
+    ([_newsstand(), _regular()], [_EXPORTED], "another owned row is the entry"),
+    ([_newsstand(), _newsstand(gixen_item_id="2", release_date="1979-03-02")],
+     [_EXPORTED], "two rows claim the entry"),
+    ([_newsstand()],
+     [_EXPORTED, {**_EXPORTED, "full_title": _NEWSSTAND, "release_date": "1979-03-01"}],
+     "LOCG lists our edition itself"),
+])
+def test_link_steps_aside_when_the_entry_has_another_owner(tmp_path, stored, export, reason):
+    rows, result = _import_over(tmp_path, stored, export)
+    assert result["site_listings_matched"] == 0, reason
+    assert any("the link was not used" in w for w in result["warnings"])
+    titles = [r["full_title"] for r in rows]
+    assert titles.count("The Avengers #181") == 1
+    assert _NEWSSTAND in titles
+
+
+def test_link_works_beside_an_unowned_wish_for_the_entry(tmp_path):
+    wish = _regular(in_collection=0, in_wish_list=1)
+    rows, result = _import_over(tmp_path, [wish, _newsstand()], [_EXPORTED])
+    assert result["site_listings_matched"] == 1
+    assert [r["full_title"] for r in rows if r["in_collection"]] == [_NEWSSTAND]
+
+
+def test_linked_win_stays_pending_until_the_entry_is_owned(tmp_path):
+    rows, result = _import_over(
+        tmp_path, [_newsstand()], [{**_AVENGERS, "in_collection": 0, "in_wish_list": 1}]
+    )
+    assert rows == [_newsstand()]
+    assert result["wins_left_pending"] == 1
+
+
+@pytest.mark.parametrize("pushed, warned", [(None, False), ("2026-12-24T07:00:00.000000Z", True)])
+def test_a_synced_link_whose_entry_vanished_is_reported(tmp_path, pushed, warned):
+    """LOCG may have renamed the entry. Before the upload it is just absent."""
+    renamed = {**_EXPORTED, "series": "The Avengers (Vol. 1) (1963 - 1996)"}
+    _, result = _import_over(tmp_path, [_newsstand(pushed_to_locg_at=pushed)], [renamed])
+    assert any("link the row again" in w for w in result["warnings"]) is warned
+    assert result["same_purchase_editions"] == 1, "never a silent second copy"
+
+
+def test_csv_sends_a_linked_row_under_the_entry(tmp_path):
+    import csv
+
+    from locg.collection_io import generate_csv
+
+    out = tmp_path / "out.csv"
+    generate_csv([_newsstand(), _newsstand(linked=False)], out)
+    linked, plain = list(csv.DictReader(out.open()))
+    assert linked["Full Title"] == "The Avengers #181"
+    assert linked["Series Name"] == _AVENGERS["series"]
+    assert linked["Release Date"] == "1978-12-12"
+    assert linked["Price Paid"] == "12.27"
+    assert plain["Full Title"] == _NEWSSTAND
+
+
+def test_re_recording_a_win_keeps_its_link(tmp_path):
+    cache = make_cache(tmp_path)
+    cache.write_wins([_newsstand()])
+    cache.write_wins([_newsstand(linked=False, price_paid=13.0)])
+    [row] = cache.load()["comics"]
+    assert row["price_paid"] == 13.0
+    assert row["site_listing"] == _entry()
+
+
+# --- setting the link -------------------------------------------------------
+
+def _set_link(cache, **overrides: Any) -> dict[str, Any]:
+    from locg.commands import cmd_collection_set_site_listing
+
+    return cmd_collection_set_site_listing(**{
+        **_entry(full_title=_NEWSSTAND, release_date="1979-03-01"),
+        "listed_as": {k: v for k, v in _entry().items() if k != "publisher_name"},
+        "reason": "LOCG has no newsstand entry", "by": "tester", "cache": cache,
+        **overrides,
+    })
+
+
+def _store_of(tmp_path, *rows):
+    cache = make_cache(tmp_path)
+
+    def seed(payload):
+        payload["comics"] = [dict(r) for r in rows]
+
+    cache.apply(seed, command="seed")
+    return cache
+
+
+def test_set_replace_and_remove_a_link(tmp_path):
+    cache = _store_of(tmp_path, _newsstand(linked=False))
+    assert _set_link(cache)["status"] == "ok"
+    [row] = cache.load()["comics"]
+    listing = row["site_listing"]
+    assert {k: listing[k] for k in _entry()} == _entry(), "publisher defaults to the row's"
+    assert listing["by"] == "tester" and listing["reason"] and listing["at"]
+
+    moved = _entry(series="The Avengers (Vol. 1) (1963 - 1996)")
+    result = _set_link(cache, listed_as=moved)
+    assert result["previous"] == listing
+    assert result["row"]["site_listing"]["series_name"] == moved["series_name"]
+
+    assert _set_link(cache, listed_as=None)["status"] == "ok"
+    assert cache.load()["comics"] == [_newsstand(linked=False)]
+    assert _set_link(cache, listed_as=None)["status"] == "not_linked"
+    assert sum(r["type"] == "collection_site_listing" for r in _audit_records(tmp_path)) == 3
+
+
+@pytest.mark.parametrize("rows, overrides, status", [
+    ([_newsstand(linked=False)], {"full_title": "The Avengers #999"}, "not_found"),
+    ([_newsstand(linked=False)] * 2, {}, "ambiguous"),
+    ([_newsstand(linked=False, in_collection=0)], {}, "not_owned"),
+    ([_newsstand(linked=False), _regular()], {}, "listing_taken"),
+    ([_newsstand(linked=False), _newsstand(release_date="1979-03-02")], {}, "listing_taken"),
+    ([_newsstand(linked=False)], {"reason": " "}, "invalid_request"),
+    ([_newsstand(linked=False)], {"listed_as": _entry(release_date="")}, "invalid_request"),
+    ([_newsstand(linked=False)], {"listed_as": _entry(release_date="Dec 1978")}, "invalid_request"),
+    ([_newsstand(linked=False)],
+     {"listed_as": _entry(full_title=_NEWSSTAND, release_date="1979-03-01")}, "invalid_request"),
+])
+def test_a_refused_link_changes_nothing(tmp_path, rows, overrides, status):
+    cache = _store_of(tmp_path, *rows)
+    before = cache.path.read_bytes()
+    assert _set_link(cache, **overrides)["status"] == status
+    assert cache.path.read_bytes() == before

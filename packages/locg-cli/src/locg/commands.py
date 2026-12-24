@@ -20,6 +20,7 @@ from locg._atomic import atomic_write_json
 from locg.cache import IDCache, make_key
 from locg.client import AuthRequired, LOCGClient
 from locg.collection_cache import (
+    IDENTITY_FIELDS,
     CollectionCache,
     _coerce_year,
     _identity_folds,
@@ -38,6 +39,7 @@ from locg.collection_cache import (
     rebuild_series_name_index,
     resolve_series_for_win,
     series_year_range,
+    site_listing,
     win_issue_key,
 )
 from locg.config import wish_list_cache_path
@@ -8111,6 +8113,122 @@ def cmd_collection_unquarantine(
         "removed": outcome["removed"],
         "audit": record,
     }
+
+
+def cmd_collection_set_site_listing(
+    *,
+    publisher_name: Optional[str] = None,
+    series_name: Optional[str] = None,
+    full_title: Optional[str] = None,
+    release_date: Optional[str] = None,
+    listed_as: Optional[dict[str, Any]] = None,
+    reason: str = "",
+    by: str = "",
+    cache: Optional[CollectionCache] = None,
+) -> dict[str, Any]:
+    """Link ONE owned row to the LOCG entry it is logged under (BUI-1620).
+
+    See :func:`locg.collection_cache.site_listing` for what the link means. The
+    row is named by its four-field identity, as in
+    :func:`cmd_collection_quarantine`. ``listed_as`` holds the entry's
+    ``series_name``, ``full_title`` and ``release_date`` as LOCG spells them;
+    ``publisher_name`` defaults to the row's own. ``listed_as=None`` removes
+    the link. Setting a link again replaces it, which is how to follow an entry
+    LOCG renamed. The previous link is in the audit record.
+
+    Refuses when another owned row already is that entry, or is linked to it:
+    one LOCG entry cannot stand for two rows.
+
+    Statuses: ``ok``, ``invalid_request``, ``explicit_store_required``,
+    ``not_found``, ``ambiguous``, ``not_owned``, ``listing_taken``, ``not_linked``.
+    """
+    from locg.collection_io import _is_owned
+
+    def _invalid(error: str) -> dict[str, Any]:
+        return {"status": "invalid_request", "error": error}
+
+    if not (full_title or "").strip():
+        return _invalid("full_title is required to name the row to link")
+    if not (reason or "").strip() or not (by or "").strip():
+        return _invalid("reason and by are required: the link must say who set it and why")
+    entry = {
+        field: str((listed_as or {}).get(field) or "").strip() for field in IDENTITY_FIELDS
+    }
+    if listed_as is not None:
+        blank = [f for f in ("series_name", "full_title", "release_date") if not entry[f]]
+        if blank:
+            return _invalid(f"listed_as needs {', '.join(blank)}, as LOCG spells it")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", entry["release_date"]):
+            return _invalid("listed_as.release_date must be YYYY-MM-DD")
+
+    if _needs_explicit_store(cache):
+        return _explicit_store_required_error("POST /api/comics/collection/site-listing")
+    if cache is None:
+        cache = CollectionCache()
+
+    identity = _quarantine_identity(publisher_name, series_name, full_title, release_date)
+    identity_echo = _quarantine_identity_echo(
+        publisher_name, series_name, full_title, release_date
+    )
+    ts = _utcnow_iso()
+
+    def _link(comics: list[dict[str, Any]]) -> dict[str, Any]:
+        """Apply the change to ``comics``, or return a refusal and change nothing."""
+        candidates = _quarantine_identity_candidates(comics, identity)
+        if len(candidates) != 1:
+            return _quarantine_match_error(candidates, "link")
+        row = comics[candidates[0]]
+        previous = site_listing(row)
+        if listed_as is None:
+            if previous is None:
+                return {"status": "not_linked", "error": "row has no site listing to remove"}
+            del row["site_listing"]
+        else:
+            if not _is_owned(row):
+                return {"status": "not_owned", "error": "only an owned row can be linked"}
+            listing = {**entry, "publisher_name": entry["publisher_name"] or row.get("publisher_name")}
+            target = make_identity(listing)
+            if target == identity:
+                return _invalid("listed_as is the row's own title; no link is needed")
+            for other in comics:
+                if other is row:
+                    continue
+                is_entry = _is_owned(other) and make_identity(other) == target
+                other_link = site_listing(other)
+                if is_entry or (other_link and make_identity(other_link) == target):
+                    return {
+                        "status": "listing_taken",
+                        "error": "another row already is that LOCG entry, or is linked to it",
+                        "taken_by": _row_summary(other),
+                    }
+            row["site_listing"] = {**listing, "at": ts, "by": by.strip(), "reason": reason.strip()}
+        return {"status": "ok", "row": dict(row), "previous": previous}
+
+    # Checked on a copy first, so a refusal never rotates a backup or rewrites
+    # the store. Checked again under the lock, where the answer is final.
+    outcome = _link([dict(row) for row in cache.load().get("comics", [])])
+    if outcome["status"] == "ok":
+        cache.apply(
+            lambda payload: outcome.update(_link(payload.get("comics", []))),
+            command="collection-site-listing",
+        )
+    if outcome["status"] != "ok":
+        return {"identity": identity_echo, **outcome}
+
+    record = {
+        "type": "collection_site_listing",
+        "ts": ts,
+        "command": "collection-site-listing",
+        "details": {
+            "identity": identity_echo,
+            "site_listing": outcome["row"].get("site_listing"),
+            "previous": outcome["previous"],
+            "reason": reason.strip(),
+            "by": by.strip(),
+        },
+    }
+    cache.append_audit(record)
+    return {"identity": identity_echo, **outcome, "audit": record}
 
 
 def _authority_check_cross_volume_ambiguities(
