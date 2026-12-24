@@ -9,8 +9,11 @@ CollectionCache.apply (flock + .bak rotation + audit trail).
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from locg.collection_cache import CollectionCache
 from locg.commands import (
@@ -476,3 +479,68 @@ def test_set_copies_self_verify_catches_race_going_negative(tmp_path):
 
     assert result["status"] == "invalid_request"
     assert _rows(cache)[0]["in_collection"] == 0  # the race's write stands; ours refused
+
+
+# ---------------------------------------------------------------------------
+# BUI-1623: two rows that differ only by series_name
+# ---------------------------------------------------------------------------
+
+THOR_V3 = "The Mighty Thor (Vol. 3) (2015 - 2018)"
+THOR_V2 = "The Mighty Thor (Vol. 2) (2015 - 2018)"
+THOR_ID = {
+    "full_title": "The Mighty Thor #1", "release_date": "2015-11-18", "source": "locg_export",
+}
+
+
+def _thor_rows():
+    return [
+        _row(series_name=series, gixen_item_id=None, in_collection=0, **THOR_ID)
+        for series in (THOR_V3, THOR_V2)
+    ]
+
+
+def test_series_name_picks_one_of_two_rows_and_audits_it(tmp_path):
+    cache = make_cache(tmp_path)
+    _seed(cache, _thor_rows())
+    assert cmd_collection_remediate_delete(**THOR_ID, cache=cache)["count"] == 2
+
+    preview = cmd_collection_remediate_delete(
+        **THOR_ID, series_name=THOR_V3, dry_run=True, cache=cache)
+    assert (preview["status"], preview["row"]["series_name"]) == ("preview", THOR_V3)
+    assert len(_rows(cache)) == 2
+
+    result = cmd_collection_remediate_delete(**THOR_ID, series_name=THOR_V3, cache=cache)
+    assert result["action"] == "removed"
+    assert [r["series_name"] for r in _rows(cache)] == [THOR_V2]
+    record = json.loads(cache.audit_path.read_text().splitlines()[-1])
+    assert record["details"]["removed"] == _thor_rows()[0]
+    assert record["details"]["identity"]["series_name"] == THOR_V3
+
+
+@pytest.mark.parametrize("series_name,status", [
+    ("The Mighty Thor (Vol. 4) (2015 - 2018)", "not_found"),
+    ("The Mighty Thor", "not_found"),
+    ("the mighty thor (vol. 3) (2015 - 2018)", "not_found"),
+    ("", "invalid_request"),
+    ("  ", "invalid_request"),
+])
+def test_inexact_series_name_deletes_nothing(tmp_path, series_name, status):
+    cache = make_cache(tmp_path)
+    _seed(cache, _thor_rows())
+    result = cmd_collection_remediate_delete(**THOR_ID, series_name=series_name, cache=cache)
+    assert result["status"] == status
+    assert _rows(cache) == _thor_rows()
+
+
+def test_series_name_still_refuses_two_identical_rows(tmp_path):
+    cache = make_cache(tmp_path)
+    _seed(cache, [_thor_rows()[0], _thor_rows()[0]])
+    result = cmd_collection_remediate_delete(**THOR_ID, series_name=THOR_V3, cache=cache)
+    assert (result["status"], len(_rows(cache))) == ("ambiguous", 2)
+
+
+def test_series_name_also_narrows_gixen_item_id(tmp_path):
+    cache = make_cache(tmp_path)
+    _seed(cache, [_row(series_name="A", gixen_item_id="7"), _row(series_name="B", gixen_item_id="7")])
+    assert cmd_collection_remediate_delete(gixen_item_id="7", series_name="B", cache=cache)["status"] == "ok"
+    assert [r["series_name"] for r in _rows(cache)] == ["A"]

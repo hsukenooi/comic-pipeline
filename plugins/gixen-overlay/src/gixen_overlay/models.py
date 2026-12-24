@@ -437,6 +437,18 @@ class WishTierRequest(BaseModel):
     items: list[WishTierUpdate] = Field(min_length=1)
 
 
+class WishRenameSeriesRequest(BaseModel):
+    """POST /api/comics/wish-list/rename-series (BUI-1623).
+
+    ``name`` and ``series_name`` (the current series) match exactly.
+    """
+
+    name: str
+    series_name: str
+    new_series_name: str
+    dry_run: bool = False
+
+
 class WishListAddRequest(BaseModel):
     """POST /api/comics/wish-list — append one issue to the wish-list (BUI-92).
 
@@ -661,6 +673,10 @@ class CollectionRemediateDeleteRequest(BaseModel):
         BUI-424 "duplicate-twin" case, where a buggy win row and a clean
         re-resolution share the same ``full_title`` + ``release_date``.
 
+    ``series_name`` (BUI-1623) optionally narrows either identity to rows with
+    exactly that series, volume label included, for two rows that differ only
+    there. Omitted, any series matches.
+
     Same copies-owned semantics as BUI-254: a row with ``in_collection > 1``
     is decremented, a single-copy row is removed outright. ``dry_run=true``
     previews the exact op without mutating.
@@ -670,6 +686,7 @@ class CollectionRemediateDeleteRequest(BaseModel):
     full_title: str | None = None
     release_date: str | None = None
     source: str | None = None
+    series_name: str | None = None
     dry_run: bool = False
 
 
