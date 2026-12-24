@@ -75,7 +75,7 @@ _GRADE_ABBREVS = (
     r"NM[\-\+]?|VF[\-\+]?|FN[\-\+]?|VG[\-\+]?|GD[\-\+]?|FR[\-\+]?|PR[\-\+]?"
     r"|Near Mint[\-\+]?|Very Fine[\-\+]?|Fine[\-\+]?"
     r"|NM/M|NM/MT|FN/VF|VG/FN|GD/VG|FR/GD"
-    r"|FVF|VF/NM|Gem"
+    r"|FVF|GVG|VF/NM|Gem"
     r"|[0-9]{1,2}\.[0-9]"
 )
 

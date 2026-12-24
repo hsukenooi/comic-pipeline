@@ -44,6 +44,7 @@ from comic_identity import (  # noqa: F401 — BUI-253 Step 1: re-exported for c
     series_volume,
     series_year_range,
     should_reject,
+    volume_check,
 )
 from condition_defects import (  # BUI-968: extends BUI-919's standing rule here
     format_defect_cell,
@@ -55,6 +56,7 @@ from ebay_fetch import (
     atomic_write_json,
     extract_grade,
     get_condition_texts,
+    get_item_aspects,
     get_token,
     load_config,
     load_seller_aliases,
@@ -244,7 +246,10 @@ def prepare_wish_items(wish_list):
         # "The Amazing Spider-Man (Vol. 1) (1963 - 1998)") and release year
         # for era-gate disambiguation.  _series_name may be None for ~9% of
         # local-only items that were added without a Metron round-trip.
-        release_date = item.get("release_date") or ""
+        # BUI-1621: rows added here carry only `year`, the per-issue cover
+        # year. release_date wins: an exported row's `year` can be stale
+        # (Avengers Vol. 8 #1, released 2018, says 1963).
+        release_date = str(item.get("release_date") or item.get("year") or "")
         out.append({
             "id": item.get("id"),
             "name": name,
@@ -1242,6 +1247,41 @@ def apply_condition_defect_gate(matches, token, base_url):
     return clean, dropped
 
 
+def apply_volume_gate(matches, token, base_url):
+    """Settle each match's volume: drop a clear mismatch, note an unclear one.
+
+    BUI-1621: the title alone settles most matches. For the rest this reads
+    eBay's Publication Year (one getItem call each, disk-cached 7 days), so it
+    runs last, on the smallest set. A failed fetch keeps the match.
+
+    Returns `(kept, filtered)`. Every kept match gains `volume_note`: None when
+    confirmed, else what is unclear. `filtered` entries have the same shape as
+    verify_with_claude's and are printed the same way.
+    """
+    kept = []
+    filtered = []
+    for cand in matches:
+        wish = (cand.get("title") or "", cand.get("_series_name"), cand.get("_release_year"))
+        verdict, note = volume_check(*wish)
+        if verdict == "unclear" and (wish[1] or wish[2]):
+            aspects = get_item_aspects(cand["item_id"], token, base_url)
+            verdict, note = volume_check(*wish, aspects=aspects)
+        if verdict == "mismatch":
+            filtered.append({
+                "item_id": cand["item_id"],
+                "title": cand.get("title"),
+                "wish_name": cand.get("wish_name"),
+                "reason": note,
+            })
+        else:
+            kept.append({**cand, "volume_note": note})
+    if filtered:
+        print(f"Filtered {len(filtered)} wrong-volume match(es):", file=sys.stderr)
+        for f in filtered:
+            print(f"  - {f['title']}  ↮  {f['wish_name']}  — {f['reason']}", file=sys.stderr)
+    return kept, filtered
+
+
 # ─── Output ───────────────────────────────────────────────────────────────────
 
 def _strip_private(rows):
@@ -1279,6 +1319,7 @@ def print_matches(matches, seller_label=None):
         ("Price", "current_price", 9),
         ("Ends", "end_date", 12),
         ("URL", "listing_url", 45),
+        ("Note", "volume_note", 60),
     ]
 
     header = "  ".join(h.ljust(w) for h, _, w in cols)
@@ -1541,6 +1582,8 @@ def _scan_one_seller_impl(seller_arg, username, token, base_url, wish_items,
     # visibility.
     if matches:
         matches, defect_dropped = apply_condition_defect_gate(matches, token, base_url)
+        matches, wrong_volume = apply_volume_gate(matches, token, base_url)
+        filtered = [*filtered, *wrong_volume]
     else:
         defect_dropped = []
 

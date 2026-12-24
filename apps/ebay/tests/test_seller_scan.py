@@ -5386,7 +5386,7 @@ class TestMainCandidateLoopGateChain:
         deterministically)."""
         wish_items = self._wish_items()
         candidates = self._run_scan_loop_body(
-            [("1", "Spectacular Spider-Man #15 VF Marvel 1979")], wish_items
+            [("1", "Spectacular Spider-Man #15 VF Marvel")], wish_items
         )
         assert len(candidates) == 1
 
@@ -5395,7 +5395,7 @@ class TestMainCandidateLoopGateChain:
         _series_name so verify_with_claude's era hint activates (BUI-245 fix)."""
         wish_items = self._wish_items()
         candidates = self._run_scan_loop_body(
-            [("1", "Spectacular Spider-Man #15 VF Marvel 1979")], wish_items
+            [("1", "Spectacular Spider-Man #15 VF Marvel")], wish_items
         )
         assert candidates[0]["_series_name"] == "The Amazing Spider-Man (Vol. 1) (1963 - 1998)"
 
@@ -5406,7 +5406,7 @@ class TestMainCandidateLoopGateChain:
         it from the final matches — the BUI-245 false positive is gone."""
         wish_items = self._wish_items()
         candidates = self._run_scan_loop_body(
-            [("1", "Spectacular Spider-Man #15 VF Marvel 1979")], wish_items
+            [("1", "Spectacular Spider-Man #15 VF Marvel")], wish_items
         )
 
         prompts_seen = []
