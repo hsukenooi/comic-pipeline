@@ -449,6 +449,13 @@ class WishRenameSeriesRequest(BaseModel):
     dry_run: bool = False
 
 
+class WishRestoreRequest(BaseModel):
+    """POST /api/comics/wish-list/restore (BUI-1624)."""
+
+    name: str
+    series_name: str | None = None
+
+
 class WishListAddRequest(BaseModel):
     """POST /api/comics/wish-list — append one issue to the wish-list (BUI-92).
 

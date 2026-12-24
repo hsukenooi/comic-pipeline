@@ -1,0 +1,232 @@
+"""Take a book off the wish list when it is bought (BUI-1624).
+
+record-win and the import each call :func:`owned_snapshot` before they write and
+:func:`retire_bought_wishes` after. Only books that became owned in between are
+considered, so wishes for books owned earlier are never swept.
+
+A wish is removed only on an exact match with one bought row: same title, same
+series apart from the "(Vol. N)" label, same release date. Anything looser is
+listed for review. Loose matching once removed 114 wishes by mistake (BUI-259).
+
+Off unless ``WISH_REMOVE_WHEN_BOUGHT`` is on. While off, the same matches are
+reported as ``would_remove`` and nothing is written.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from datetime import datetime, timezone
+from typing import Any, Iterable, NamedTuple, Optional
+
+from locg.collection_cache import (
+    CollectionCache,
+    _normalize_series_key,
+    identity_series_key,
+    is_quarantined,
+    owned_match_keys,
+)
+from locg.collection_io import (
+    _VOL_ANNOTATION_RE,
+    _is_established_row,
+    _is_owned,
+    _is_placeholder_release_date,
+)
+from locg.parsing import normalize_issue_key, split_series_issue_for_ownership
+
+logger = logging.getLogger(__name__)
+
+SETTING = "WISH_REMOVE_WHEN_BOUGHT"
+AUDIT_TYPE = "wish_removed_bought"
+
+
+def removal_enabled() -> bool:
+    """Read the setting fresh. Anything but a clear yes means off."""
+    return os.environ.get(SETTING, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _series(row: dict[str, Any]) -> str:
+    """The series as the identity key spells it, without its volume label. The
+    start year stays, so two volumes of one title remain different."""
+    folded = identity_series_key(row.get("series_name") or "")
+    return " ".join(_VOL_ANNOTATION_RE.sub(" ", folded).split())
+
+
+def _issue(title: str) -> tuple[str, Optional[str]]:
+    series, issue = split_series_issue_for_ownership(title or "")
+    return series.strip(), normalize_issue_key(issue) if issue else None
+
+
+class OwnedSnapshot(NamedTuple):
+    """What was owned before a write, under the keys a rename can't hide."""
+
+    confirmed_only: bool
+    keys: frozenset[tuple[str, ...]]
+
+
+def _owned_keys(row: dict[str, Any]) -> list[tuple[str, ...]]:
+    """Keys that each say "this is the same book". An import can rewrite a
+    row's title, series or date, but one of these survives any single change."""
+    title, series = row.get("full_title") or "", _series(row)
+    released, issue = row.get("release_date") or "", _issue(row.get("full_title") or "")[1] or ""
+    keys = [("title+series", title, series)]
+    if released:
+        keys += [("title+date", title, released), ("series+date", series, released, issue)]
+    return keys
+
+
+def _counts_as_owned(row: dict[str, Any], confirmed_only: bool) -> bool:
+    return _is_owned(row) and (not confirmed_only or _is_established_row(row))
+
+
+def owned_snapshot(
+    comics: Iterable[dict[str, Any]], *, confirmed_only: bool = False
+) -> OwnedSnapshot:
+    """``confirmed_only`` leaves out wins the site hasn't listed yet. The import
+    uses it: a win gets its real release date only when the export confirms it,
+    so that is the first moment an exact match is possible.
+    """
+    return OwnedSnapshot(confirmed_only, frozenset(
+        key for row in comics if _counts_as_owned(row, confirmed_only)
+        for key in _owned_keys(row)
+    ))
+
+
+def _mismatch(wish: dict[str, Any], row: dict[str, Any]) -> Optional[str]:
+    """Why ``wish`` is not exactly the bought ``row``, or None when it is."""
+    if (wish.get("name") or "") != (row.get("full_title") or ""):
+        return "title differs (another printing, cover or series name)"
+    if not wish.get("release_date"):
+        return "wish has no release date"
+    if not wish.get("series_name"):
+        return "wish has no series"
+    if not row.get("release_date") or _is_placeholder_release_date(row):
+        return "the bought book has no confirmed release date yet"
+    if wish["release_date"] != row["release_date"] or _series(wish) != _series(row):
+        return "another volume or release date"
+    publishers = {p for p in (wish.get("publisher_name"), row.get("publisher_name")) if p}
+    return "publisher differs" if len(publishers) > 1 else None
+
+
+def _same_issue(wish: dict[str, Any], row: dict[str, Any]) -> bool:
+    """Loose test for the review list: same issue number in the same series,
+    whatever the volume, printing or cover."""
+    wish_series, wish_issue = _issue(wish.get("name") or "")
+    row_series, row_issue = _issue(row.get("full_title") or "")
+    if wish_issue is None or row_issue is None:
+        return (wish.get("name") or "").lower() == (row.get("full_title") or "").lower()
+    return wish_issue == row_issue and (
+        _normalize_series_key(wish_series) in owned_match_keys(row_series, row_issue)
+    )
+
+
+def _plan(
+    items: list[dict[str, Any]], before: OwnedSnapshot, comics: Iterable[dict[str, Any]]
+) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
+    """``({wish index: bought row}, review list)``."""
+    remove: dict[int, dict[str, Any]] = {}
+    review: dict[int, dict[str, Any]] = {}
+
+    def hold(i: int, row: dict[str, Any], reason: str) -> None:
+        review.setdefault(i, {
+            "wish": items[i].get("name"),
+            "series_name": items[i].get("series_name"),
+            "release_date": items[i].get("release_date"),
+            "bought": row.get("full_title"),
+            "reason": reason,
+        })
+
+    for row in comics:
+        if not _counts_as_owned(row, before.confirmed_only) or is_quarantined(row):
+            continue
+        keys = _owned_keys(row)
+        if all(key in before.keys for key in keys):
+            continue
+        owned_earlier = any(key in before.keys for key in keys)
+        exact = []
+        for i, wish in enumerate(items):
+            if not _same_issue(wish, row):
+                continue
+            reason = _mismatch(wish, row)
+            if reason is None:
+                exact.append(i)
+            elif not owned_earlier:
+                hold(i, row, reason)
+        for i in exact:
+            if items[i].get("forced"):
+                hold(i, row, "added on purpose with force")
+            elif owned_earlier:
+                hold(i, row, "an edition of this issue was already owned")
+            elif len(exact) > 1:
+                hold(i, row, "more than one wish matches")
+            else:
+                remove[i] = row
+    return remove, [entry for i, entry in review.items() if i not in remove]
+
+
+def retire_bought_wishes(
+    before: OwnedSnapshot, cache: CollectionCache, *, trigger: str
+) -> dict[str, Any]:
+    """Remove, or while the setting is off only report, the wishes just bought.
+
+    Returns ``{enabled, removed, would_remove, review}``; the first two lists
+    hold whole wish entries. Never raises: the purchase is already recorded, so
+    a problem here is returned as ``error`` instead of failing it.
+    """
+    from locg.commands import (
+        WISH_WRITE_LOCK,
+        _read_wish_list_cache_items,
+        _resolve_wish_list_path,
+        _write_wish_list_cache,
+    )
+
+    result: dict[str, Any] = {
+        "enabled": removal_enabled(), "removed": [], "would_remove": [], "review": [],
+    }
+    try:
+        path = _resolve_wish_list_path(cache)
+        with WISH_WRITE_LOCK:
+            items = _read_wish_list_cache_items(path)
+            remove, result["review"] = _plan(items, before, cache.load().get("comics", []))
+            wishes = [items[i] for i in remove]
+            if not result["enabled"]:
+                result["would_remove"] = wishes
+            elif wishes:
+                # Logged before the write, so no wish can vanish unrecorded.
+                for i, row in remove.items():
+                    cache.append_audit({
+                        "type": AUDIT_TYPE,
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "command": trigger,
+                        "details": {
+                            "wish": items[i],
+                            "bought": {
+                                field: row.get(field) for field in
+                                ("full_title", "series_name", "release_date", "gixen_item_id")
+                            },
+                        },
+                    })
+                _write_wish_list_cache(
+                    [item for i, item in enumerate(items) if i not in remove], path)
+                result["removed"] = wishes
+    except Exception as exc:  # noqa: BLE001  # the purchase is already on disk
+        logger.exception("wish cleanup after %s failed", trigger)
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
+def last_removed_wishes(cache: CollectionCache, name: str) -> list[dict[str, Any]]:
+    """The latest logged entry per series for wishes removed under ``name``."""
+    latest: dict[Any, dict[str, Any]] = {}
+    if cache.audit_path.exists():
+        for line in cache.audit_path.read_text().splitlines():
+            if AUDIT_TYPE not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            wish = (record.get("details") or {}).get("wish") or {}
+            if record.get("type") == AUDIT_TYPE and wish.get("name") == name:
+                latest[wish.get("series_name")] = wish
+    return list(latest.values())

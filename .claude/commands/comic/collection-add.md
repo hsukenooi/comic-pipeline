@@ -233,7 +233,7 @@ if [ "${code:-000}" -ge 200 ] && [ "${code:-000}" -lt 300 ]; then
   # tokens on a large batch; it stays on disk if you need it). An
   # unparseable/truncated 200 body is NOT success — exit non-zero.
   python3 -c "import json; d=json.load(open('$SCRATCH/commit_response.json')); \
-    print(json.dumps({k: d.get(k) for k in ['rows_written','skipped_already_owned','manual_variant_count','manual_series_count','metron_lookups_succeeded','marked_seen','held_item_ids','self_collision_titles','pending_push_count','oldest_pending_days']}))" \
+    print(json.dumps({k: d.get(k) for k in ['rows_written','skipped_already_owned','manual_variant_count','manual_series_count','metron_lookups_succeeded','marked_seen','held_item_ids','self_collision_titles','pending_push_count','oldest_pending_days','wish_cleanup']}))" \
     || { echo "record-win/commit returned HTTP $code but the body could not be parsed — see $SCRATCH/commit_response.json; do NOT assume success."; exit 1; }
 elif [ "${code:-000}" = "000" ]; then
   # No HTTP response at all — could be "never connected" OR "connection cut
@@ -395,13 +395,20 @@ Pending push total: N rows; oldest pending = X days.
 
 Escalate the pending-push message when `oldest_pending_days > 21` or `pending_push_count > 25`.
 
+Then report `wish_cleanup` from Step 3's response (BUI-1624), skipping empty lists:
+
+- `removed`: wishes taken off the wish list because the book was just recorded. Name each one.
+- `would_remove`: automatic removal is switched off, so nothing was removed. Name each one as "Still on the wish list, now owned".
+- `review`: list `wish`, `bought` and `reason`. Never remove these without Hsu Ken's decision.
+- `error`: say the wish list was not checked. The wins are still recorded.
+
 Then check for reversed wins (BUI-1348). eBay can reverse a Gixen WON after this skill recorded it (a tie goes to the earlier bidder, BUI-1346), so the book reads owned when it isn't:
 
 ```bash
 comics-api GET /api/comics/collection/reversed-wins
 ```
 
-When `count > 0`, list each entry's `item_id`, `ebay_title`, and every `collection_rows` entry under **Reversed wins to review**. Never remove a row here: Hsu Ken decides, then removes it with `POST /api/comics/collection/remediate/delete` by `full_title` + `release_date` + `source` (dry run first). An entry with no `collection_rows` may have been absorbed into a `locg_export` row, so check that one by title. Once Hsu Ken has handled an entry (removed the row, or confirmed it was absorbed and already fixed), dismiss it with `comics-api POST /api/comics/collection/reversed-wins/dismiss` and body `{"item_ids": [...]}`. Never dismiss without his decision.
+When `count > 0`, list each entry's `item_id`, `ebay_title`, and every `collection_rows` entry under **Reversed wins to review**. Never remove a row here: Hsu Ken decides, then removes it with `POST /api/comics/collection/remediate/delete` by `full_title` + `release_date` + `source` (dry run first). An entry with no `collection_rows` may have been absorbed into a `locg_export` row, so check that one by title. Once Hsu Ken has handled an entry (removed the row, or confirmed it was absorbed and already fixed), dismiss it with `comics-api POST /api/comics/collection/reversed-wins/dismiss` and body `{"item_ids": [...]}`. Never dismiss without his decision. If the reversed book's wish was removed as bought, put it back with `comics-api POST /api/comics/wish-list/restore` and body `{"name": "..."}` (BUI-1624).
 
 ## Common Mistakes
 

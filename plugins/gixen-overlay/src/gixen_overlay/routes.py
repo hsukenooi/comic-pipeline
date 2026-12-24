@@ -89,6 +89,7 @@ from gixen_overlay.models import (
     VerifyRequest,
     WishListAddRequest,
     WishRenameSeriesRequest,
+    WishRestoreRequest,
     WishTierRequest,
     WishListAddBatchRequest,
     RecordWinCommitRequest,
@@ -156,6 +157,7 @@ from locg.commands import (
     cmd_wish_list_remove,
     cmd_wish_list_remove_conflicts,
     cmd_wish_list_rename_series,
+    cmd_wish_list_restore,
     cmd_wish_list_set_tiers,
     wish_tier_for,
 )
@@ -4387,7 +4389,7 @@ async def api_wish_list_set_tiers(req: WishTierRequest):
     return result
 
 
-_WISH_RENAME_STATUS_CODES: dict[str, int] = {
+_WISH_ENTRY_STATUS_CODES: dict[str, int] = {
     "invalid_request": 422,
     "not_found": 404,
     "ambiguous": 409,
@@ -4406,7 +4408,20 @@ async def api_wish_list_rename_series(req: WishRenameSeriesRequest):
     result = cmd_wish_list_rename_series(
         req.name, req.series_name, req.new_series_name, dry_run=req.dry_run
     )
-    return _status_mapped_response(result, _WISH_RENAME_STATUS_CODES)
+    return _status_mapped_response(result, _WISH_ENTRY_STATUS_CODES)
+
+
+@router.post("/api/comics/wish-list/restore")
+async def api_wish_list_restore(req: WishRestoreRequest):
+    """Put back ONE wish that was removed because the book was bought (BUI-1624),
+    from its audit log entry, tier and dates included.
+
+    409 `ambiguous` when the name was removed from two series: pass
+    `series_name`.
+    """
+    _ensure_collection_store()
+    result = cmd_wish_list_restore(req.name, req.series_name)
+    return _status_mapped_response(result, _WISH_ENTRY_STATUS_CODES)
 
 
 @router.delete("/api/comics/wish-list")

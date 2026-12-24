@@ -1,6 +1,7 @@
 """Command implementations for locg CLI."""
 from __future__ import annotations
 
+import functools
 import getpass
 import json
 import logging
@@ -8,6 +9,7 @@ import math
 import os
 import re
 import stat
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -705,6 +707,21 @@ WISH_TIERS = ("fill_in", "want", "must_have")
 WISH_TIER_DEFAULT = "fill_in"
 
 
+# BUI-1624: record-win runs in a worker thread on the comics server, so its wish
+# cleanup can overlap a wish edit on the main thread. Each writer reads the file,
+# changes it and writes it all back, so one of the two edits would be lost.
+WISH_WRITE_LOCK = threading.RLock()
+
+
+def _wish_writer(func: Any) -> Any:
+    """Hold :data:`WISH_WRITE_LOCK` for the whole read-change-write."""
+    @functools.wraps(func)
+    def locked(*args: Any, **kwargs: Any) -> Any:
+        with WISH_WRITE_LOCK:
+            return func(*args, **kwargs)
+    return locked
+
+
 def _wish_list_add_to_items(
     title: str, items: list[dict[str, Any]], force: bool = False,
     year: Optional[str] = None, tier: Optional[str] = None,
@@ -757,6 +774,8 @@ def _wish_list_add_to_items(
         entry["year"] = year
     if tier:  # BUI-1497: absent means WISH_TIER_DEFAULT
         entry["tier"] = tier
+    if force:  # BUI-1624: never removed automatically when the book is bought
+        entry["forced"] = True
     items.append(entry)
     return {"status": "ok", "added": entry, "items": len(items)}
 
@@ -840,6 +859,7 @@ def _resolve_wish_list_path(cache: Optional[CollectionCache]) -> Path:
     return wish_list_cache_path()
 
 
+@_wish_writer
 def cmd_wish_list_add(
     title: str, force: bool = False, year: Optional[str] = None,
     cache: Optional[CollectionCache] = None, tier: Optional[str] = None,
@@ -1400,6 +1420,7 @@ def cmd_resolve_year_lookup(series: str, issue: str) -> dict[str, Any]:
     }
 
 
+@_wish_writer
 def cmd_wish_list_remove(title: str, cache: Optional[CollectionCache] = None) -> dict[str, Any]:
     """Remove the first matching entry from the local wish-list cache.
 
@@ -1889,6 +1910,7 @@ def cmd_wish_list_remove_conflicts(names: Optional[list[str]] = None) -> dict[st
     }
 
 
+@_wish_writer
 def cmd_wish_list_set_year(
     name: str, year: str, cache: Optional[CollectionCache] = None
 ) -> dict[str, Any]:
@@ -1971,6 +1993,7 @@ def cmd_wish_list_set_year(
     }
 
 
+@_wish_writer
 def cmd_wish_list_set_tiers(
     updates: list[dict[str, Any]], cache: Optional[CollectionCache] = None
 ) -> dict[str, Any]:
@@ -2031,6 +2054,7 @@ def cmd_wish_list_set_tiers(
     }
 
 
+@_wish_writer
 def cmd_wish_list_rename_series(
     name: str,
     series_name: str,
@@ -2093,6 +2117,50 @@ def cmd_wish_list_rename_series(
         "details": {"before": before, "after": after},
     })
     return {"status": "ok", "before": before, "after": after}
+
+
+@_wish_writer
+def cmd_wish_list_restore(
+    name: str, series_name: Optional[str] = None, cache: Optional[CollectionCache] = None
+) -> dict[str, Any]:
+    """Put back a wish that was removed because the book was bought (BUI-1624).
+
+    Restores the logged entry whole, tier included. ``series_name`` is needed
+    only when wishes for two series were removed under one name. ``status`` is
+    ``ok``, ``invalid_request``, ``not_found``, ``ambiguous``,
+    ``already_exists`` or ``explicit_store_required``.
+    """
+    from locg.bought_wishes import last_removed_wishes
+
+    name = (name or "").strip()
+    if not name:
+        return {"status": "invalid_request", "error": "name must be non-empty"}
+    if _needs_explicit_store(cache):
+        return _explicit_store_required_error("locg wish-list restore")
+
+    path = _resolve_wish_list_path(cache)
+    store = cache or CollectionCache()
+    matches = [
+        wish for wish in last_removed_wishes(store, name)
+        if series_name is None or wish.get("series_name") == series_name
+    ]
+    if len(matches) != 1:
+        return _identity_match_error(list(range(len(matches))), "restore")
+    wish = matches[0]
+    items = _read_wish_list_cache_items(path)
+    if any(
+        item.get("name") == name and item.get("series_name") == wish.get("series_name")
+        for item in items
+    ):
+        return {"status": "already_exists", "error": f"'{name}' is already on the wish list"}
+    _write_wish_list_cache([*items, wish], path)
+    store.append_audit({
+        "type": "wish_restored",
+        "ts": _utcnow_iso(),
+        "command": "wish-list-restore",
+        "details": {"wish": wish},
+    })
+    return {"status": "ok", "restored": wish}
 
 
 def wish_tier_for(
@@ -2845,6 +2913,7 @@ def cmd_collection_import(
     destructive wrong-store outcome in this module.
     """
     from pathlib import Path as _Path
+    from locg.bought_wishes import owned_snapshot, retire_bought_wishes
     from locg.collection_io import import_xlsx
 
     # Argument validation first: a bad path is a caller error that is true of
@@ -2861,8 +2930,14 @@ def cmd_collection_import(
         cache = CollectionCache()
     # Pre-flight load triggers crash detection (migration_in_progress guard)
     # before we start parsing the xlsx. Raises RuntimeError on corrupt state.
-    cache.load()
-    return import_xlsx(path, cache)
+    payload = cache.load()
+    before = owned_snapshot(payload.get("comics", []), confirmed_only=True)
+    summary = import_xlsx(path, cache)
+    # BUI-1624: on a first import every book looks new, so there is nothing to
+    # compare with and no wish is touched.
+    if payload.get("last_full_import") is not None:
+        summary["wish_cleanup"] = retire_bought_wishes(before, cache, trigger="import")
+    return summary
 
 
 def _cache_age_days(last_full_import: Optional[str]) -> Optional[int]:
@@ -5698,6 +5773,7 @@ def cmd_collection_record_win(
         _normalize_series_key,
         build_volume_candidates,
     )
+    from locg.bought_wishes import owned_snapshot, retire_bought_wishes
     from locg.collection_io import build_series_publishers
     from locg.metron import MetronClient
 
@@ -5718,6 +5794,7 @@ def cmd_collection_record_win(
         metron = MetronClient()
 
     payload = cache.load()
+    owned_before = owned_snapshot(payload.get("comics", []))
     series_name_index: dict[str, str] = payload.get("series_name_index", {})
     # BUI-199: a one-to-one series_name_index collapses every volume of a series
     # onto whichever one was indexed last. Build the full per-key volume map so a
@@ -5941,6 +6018,9 @@ def cmd_collection_record_win(
         "metron_requests_spent": metron_requests_spent,
         "metron_unavailable_rows": metron_unavailable_rows,
         "partial_failure": partial_failure,
+        # BUI-1624: wishes for the books just recorded. Runs after a partial
+        # failure too, since a retry sees the committed books as already owned.
+        "wish_cleanup": retire_bought_wishes(owned_before, cache, trigger="record-win"),
     }
 
 
