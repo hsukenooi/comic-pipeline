@@ -457,6 +457,25 @@ def make_identity(row: dict[str, Any]) -> tuple[str, str, str, str]:
     )
 
 
+#: The four fields that name a book, in :func:`make_identity` order.
+IDENTITY_FIELDS: tuple[str, ...] = (
+    "publisher_name", "series_name", "full_title", "release_date",
+)
+
+
+def site_listing(row: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The LOCG entry ``row`` is logged under, when that is another edition (BUI-1620).
+
+    LOCG has no entry for some editions, so the book is logged there as a
+    different one: Avengers #181's newsstand copy as the regular edition. A
+    person sets ``site_listing`` on that one row. It is never inferred, because
+    someone can own both editions. It holds :data:`IDENTITY_FIELDS` as LOCG
+    spells them, so ``make_identity`` works on it directly.
+    """
+    listing = row.get("site_listing")
+    return listing if isinstance(listing, dict) and listing.get("full_title") else None
+
+
 def identity_collision_groups(
     comics: Optional[Iterable[dict[str, Any]]],
 ) -> dict[tuple[str, str, str, str], list[int]]:
@@ -1667,6 +1686,11 @@ class CollectionCache:
                     collision_item_ids.append(str(row.get("gixen_item_id") or ""))
                     continue
                 if target is not None:
+                    # A re-recorded win is the same book, so it keeps the link
+                    # a person set on it (BUI-1620).
+                    before = payload["comics"][target]
+                    if site_listing(before) and before.get("full_title") == row.get("full_title"):
+                        row = {**row, "site_listing": before["site_listing"]}
                     payload["comics"][target] = row
                     overwritten += 1
                 else:

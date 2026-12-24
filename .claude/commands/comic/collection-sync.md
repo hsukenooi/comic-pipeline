@@ -371,6 +371,20 @@ file. A `queue_import_comic` request that never completes (the script prints
 `SUBMITTED` but every row stays "Pending") and a slow page load — both mean LOCG's import backend is degraded. Wait and retry
 later; nothing to fix on our end.
 
+**"Not Found" for an edition LOCG has no entry for** (a newsstand copy, say): if
+the operator wants it logged as another edition, link the row to that entry. The
+upload file then uses the entry's title, and the import matches it back.
+Copy the entry's series, title and date exactly from a LOCG export. Send
+`"listed_as": null` to remove a link.
+
+```bash
+comics-api POST /api/comics/collection/site-listing \
+  -H 'Content-Type: application/json' \
+  -d '{"publisher_name": "...", "series_name": "...", "full_title": "... Newsstand Edition",
+       "release_date": "YYYY-MM-DD", "reason": "...", "by": "...",
+       "listed_as": {"series_name": "...", "full_title": "...", "release_date": "YYYY-MM-DD"}}'
+```
+
 **"Not Found" rows** usually mean the series name or release date doesn't match
 LOCG's. Look the book up (`/search?keyword=...`, then the comic page's
 "RELEASED" line and publisher), fix the row to LOCG's series and date, and
@@ -487,8 +501,9 @@ comics-api POST /api/comics/collection/import \
 Surface `added` / `updated` / `reconciled` / `auto_healed_duplicates` /
 `second_copies_credited` / `release_date_drift_merged` /
 `volume_label_merged` / `volume_label_held` / `wish_twins_merged` /
-`purchase_values_kept` / `wins_left_pending` from the response — all eleven are
-top-level summary counters already returned by the endpoint, not something to
+`purchase_values_kept` / `wins_left_pending` /
+`site_listings_matched` / `same_purchase_editions` from the response — all
+thirteen are top-level summary counters already returned by the endpoint, not something to
 derive:
 
 - **`auto_healed_duplicates`** — pending win rows the reconciler **deleted**
@@ -528,6 +543,13 @@ derive:
 - **`wins_left_pending`** — wins the export does not list as owned, so LOCG has
   not received them (BUI-1619). Nothing on them changed. After an upload this
   should be 0; if not, name them from the warning and check the upload.
+- **`site_listings_matched`** — export rows applied to a row linked to them
+  because LOCG has no entry for that edition (BUI-1620). Our title stays.
+  Logged as `type=site_listing_matched`.
+- **`same_purchase_editions`** — owned rows this import added that have the same
+  price and purchase date as another edition already owned (BUI-1620).
+  Advisory. Ask the operator whether each is a second book. If it is one book,
+  link it as below.
 
 **If `warnings` is non-empty, surface every entry too** — each is a plain
 human-readable string (not a structured object with separate fields),
@@ -656,6 +678,7 @@ Re-import:        added=A  updated=U  reconciled=R  auto_healed_duplicates=H  se
                   manual_series_flags_cleared=F  owned_duplicate_identities=D
                   release_date_drift_merged=X  volume_label_merged=L  volume_label_held=K
                   wish_twins_merged=T  purchase_values_kept=V  wins_left_pending=N
+                  site_listings_matched=S  same_purchase_editions=P
 Pending:          PENDING_BEFORE → PENDING_AFTER  (cleared ~N)
 Row count:        ROWS_BEFORE → ROWS_AFTER  (Δ = added - auto_healed_duplicates - wish_twins_merged, verified two-sided in Step 6)
 Owned twice:      D  (must be 0 — Step 6 hard-stops otherwise)

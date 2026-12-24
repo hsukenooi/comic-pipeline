@@ -21,6 +21,7 @@ from locg.config import wish_list_cache_path
 from locg.parsing import trailing_issue_token
 
 from locg.collection_cache import (
+    IDENTITY_FIELDS,
     LOCG_BOOLEAN_COLUMNS,
     LOCG_COLUMNS,
     USER_MANAGED_COLUMNS,
@@ -39,6 +40,7 @@ from locg.collection_cache import (
     rebuild_series_name_index,
     resolve_series_for_win,
     series_year_range,
+    site_listing,
     verified_copy_bytes,
 )
 from locg.parsing import normalize_issue_key, split_series_issue_for_ownership
@@ -1390,6 +1392,105 @@ def _merge_wish_twins(
     return [row for i, row in enumerate(comics) if i not in dropped]
 
 
+def _apply_site_listings(
+    comics: list[dict[str, Any]],
+    xlsx_rows: list[dict[str, Any]],
+    audit_records: list[dict[str, Any]],
+    summary: dict[str, Any],
+    now: str,
+) -> list[dict[str, Any]]:
+    """Point each linked export row at the store row it stands for (BUI-1620).
+
+    Returns the export rows, with a linked one renamed to its store row's own
+    publisher, series, title and date. Everything after this then treats the
+    pair as an ordinary exact match, so our edition survives and every other
+    import rule applies to it unchanged.
+
+    The link steps aside, with a warning, when the export row has a better
+    owner: another owned row holds that identity (both editions are owned now),
+    two rows claim it, or LOCG lists our edition under its own title after all.
+    It also warns when a synced row's entry is missing, because LOCG may have
+    renamed it, and the next import would then add it as a second book.
+    """
+    linked = [row for row in comics if site_listing(row)]
+    if not linked:
+        return xlsx_rows
+
+    exported = {make_identity(xr) for xr in xlsx_rows}
+    owned = {make_identity(row) for row in comics if _is_owned(row)}
+    claims: dict[tuple, list[dict[str, Any]]] = {}
+    for row in linked:
+        claims.setdefault(make_identity(row["site_listing"]), []).append(row)
+
+    targets: dict[tuple, dict[str, Any]] = {}
+    held: list[str] = []
+    missing: list[str] = []
+    for identity, rows in claims.items():
+        names = [str(row.get("full_title") or "") for row in rows]
+        if identity not in exported:
+            missing += [
+                name for name, row in zip(names, rows)
+                if row.get("pushed_to_locg_at") and make_identity(row) not in exported
+            ]
+        elif len(rows) > 1 or identity in owned or make_identity(rows[0]) in exported:
+            held += names
+        else:
+            targets[identity] = rows[0]
+
+    if held:
+        summary["warnings"].append(
+            f"{len(held)} row(s) are linked to a LOCG entry that another row also "
+            f"matches, so the link was not used (BUI-1620): "
+            f"{_summarize_names(sorted(held))}. Remove the link if both books are owned."
+        )
+    if missing:
+        summary["warnings"].append(
+            f"{len(missing)} row(s) are linked to a LOCG entry this export does not "
+            f"have (BUI-1620): {_summarize_names(sorted(missing))}. If LOCG renamed "
+            "the entry, link the row again before trusting this import."
+        )
+
+    out: list[dict[str, Any]] = []
+    for xr in xlsx_rows:
+        row = targets.get(make_identity(xr))
+        if row is not None:
+            summary["site_listings_matched"] += 1
+            audit_records.append({
+                "type": "site_listing_matched",
+                "ts": now,
+                "command": "import",
+                "details": {
+                    "identity": list(make_identity(row)),
+                    "listed_as": list(make_identity(xr)),
+                },
+            })
+            xr = {**xr, **{field: row.get(field) for field in IDENTITY_FIELDS}}
+        out.append(xr)
+    return out
+
+
+_ISSUE_IN_TITLE_RE = re.compile(r"#\s*(\S+)")
+
+
+def _same_purchase_other_edition(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """One series and issue, two titles, one price and purchase date (BUI-1620).
+
+    The price is compared first because it rules out most pairs cheaply.
+    """
+    if not _price_equal(a.get("price_paid"), b.get("price_paid")):
+        return False
+    title_a, title_b = a.get("full_title") or "", b.get("full_title") or ""
+    issue_a, issue_b = _ISSUE_IN_TITLE_RE.search(title_a), _ISSUE_IN_TITLE_RE.search(title_b)
+    bought = str(a.get("date_purchased") or "")[:10]
+    return bool(
+        title_a != title_b
+        and issue_a and issue_b
+        and normalize_issue_key(issue_a.group(1)) == normalize_issue_key(issue_b.group(1))
+        and _series_normalized_matches(a.get("series_name") or "", b.get("series_name") or "")
+        and bought and bought == str(b.get("date_purchased") or "")[:10]
+    )
+
+
 def _volume_label(series_name: str) -> str:
     """The ``(Vol. N)`` label, normalized for comparison, or ``""`` for none."""
     match = _VOL_ANNOTATION_RE.search(series_name or "")
@@ -2500,7 +2601,7 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
     manual_series_flags_cleared, owned_duplicate_identities,
     identity_collisions, release_date_drift_merged, volume_label_merged,
     volume_label_held, wish_twins_merged, purchase_values_kept,
-    wins_left_pending, warnings}.
+    wins_left_pending, site_listings_matched, same_purchase_editions, warnings}.
 
     `identity_collisions` (BUI-650) is a non-blocking count of identity tuples
     held by more than one row, over ALL rows — the store noticing that its own
@@ -2515,7 +2616,7 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
     wish-list conflicts audit.
     """
     # Validate and parse outside the lock — bad files abort cleanly
-    xlsx_rows = parse_xlsx(path)
+    parsed_rows = parse_xlsx(path)
     now = _utcnow_iso()
 
     summary: dict[str, Any] = {
@@ -2588,6 +2689,12 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
         # BUI-1619: wins left as they were because the export does not list the
         # book as owned. Not in `updated` or `reconciled`.
         "wins_left_pending": 0,
+        # BUI-1620: export rows applied to the store row linked to them. Each is
+        # also in `updated`, never in `added`.
+        "site_listings_matched": 0,
+        # BUI-1620: owned rows this import added that look like another edition
+        # of a book already owned, from the same purchase. Advisory.
+        "same_purchase_editions": 0,
         "warnings": [],
     }
 
@@ -2599,6 +2706,7 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
         # BUI-1618: before any index is built, since indices address `comics`.
         comics = _merge_wish_twins(payload["comics"], audit_records, summary, now)
         payload["comics"] = comics
+        xlsx_rows = _apply_site_listings(comics, parsed_rows, audit_records, summary, now)
 
         # BUI-211: indices of pending agent_win rows auto-healed away (redundant
         # duplicates of an established owned row). We cannot delete from `comics`
@@ -2892,6 +3000,35 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
                 "owned_duplicate_identities hard stop cannot see these. Do NOT "
                 "fix by deleting the local row — LOCG re-emits it, and clearing "
                 "the ownership runs the BUI-122 In Collection=0 data-loss path."
+            )
+
+        # ----- One purchase filed as two editions: ADVISORY (BUI-1620) ---------
+        # LOCG has no entry for some editions, so a person logs the book under
+        # another one, and the export then adds it as a second book. The checks
+        # above compare titles, so they cannot see it. Advisory, because one lot
+        # can hold both editions at one price each.
+        # Grouped by purchase date first: comparing every added row with every
+        # owned one is millions of pairs on a first import.
+        bought_on: dict[str, list[dict[str, Any]]] = {}
+        for row in comics:
+            if _is_owned(row) and row.get("date_purchased"):
+                bought_on.setdefault(str(row["date_purchased"])[:10], []).append(row)
+        editions = sorted(
+            f"{row.get('full_title')} / {other.get('full_title')}"
+            for same_day in bought_on.values()
+            for row in same_day
+            if row.get("source") == "locg_export" and row.get("local_added_at") == now
+            for other in same_day
+            if other is not row and _same_purchase_other_edition(row, other)
+        )
+        summary["same_purchase_editions"] = len(editions)
+        if editions:
+            summary["warnings"].append(
+                f"{len(editions)} book(s) added by this import have the same price "
+                "and purchase date as another edition you own (BUI-1620): "
+                f"{_summarize_names(editions)}. If it is one book, delete the added "
+                "row and link the other one to its LOCG entry (POST "
+                "/api/comics/collection/site-listing)."
             )
 
         # ----- Identity collisions: the key has stopped being a key (BUI-650) --
@@ -3242,14 +3379,21 @@ def _is_placeholder_release_date(row: dict[str, Any]) -> bool:
 
 
 def _row_to_csv_dict(row: dict[str, Any], in_wish_list: bool = False) -> dict[str, str | int]:
-    """Map a cache row to the 21-column LOCG CSV recipe (R21–R31)."""
+    """Map a cache row to the 21-column LOCG CSV recipe (R21–R31).
+
+    A row with a :func:`site_listing` goes out under LOCG's entry (BUI-1620).
+    LOCG answers "Not Found" to our own title for it.
+    """
+    listing = None if in_wish_list else site_listing(row)
     # BUI-199 Cause 2: omit the Release Date for placeholder-dated agent_win rows
     # so LOCG matches by title+series instead of rejecting a wrong exact date.
-    release_date = "" if _is_placeholder_release_date(row) else (row.get("release_date") or "")
+    named = listing or row
+    placeholder = listing is None and _is_placeholder_release_date(row)
+    release_date = "" if placeholder else (named.get("release_date") or "")
     return {
-        "Publisher Name": row.get("publisher_name") or "",
-        "Series Name": row.get("series_name") or "",
-        "Full Title": row.get("full_title") or "",
+        "Publisher Name": named.get("publisher_name") or "",
+        "Series Name": named.get("series_name") or "",
+        "Full Title": named.get("full_title") or "",
         "Release Date": release_date,
         "In Collection": 0 if in_wish_list else 1,
         "In Wish List": 1 if in_wish_list else 0,

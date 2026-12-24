@@ -780,6 +780,28 @@ class CollectionQuarantineRequest(_QuarantineIdentityRequest):
         return v
 
 
+class SiteListingEntry(BaseModel):
+    """A site entry, spelled as the site spells it (BUI-1620)."""
+
+    series_name: str
+    full_title: str
+    release_date: str
+    publisher_name: str | None = None
+
+
+class CollectionSiteListingRequest(_QuarantineIdentityRequest):
+    """POST /api/comics/collection/site-listing (BUI-1620).
+
+    Names one row by its identity, and the site entry it is logged under.
+    ``listed_as`` is required but may be null, which removes the link, so
+    leaving it out by mistake can never remove one.
+    """
+
+    listed_as: SiteListingEntry | None
+    reason: str
+    by: str
+
+
 class CompItem(BaseModel):
     """One comp within a `POST /api/comics/comps` batch (BUI-656).
 

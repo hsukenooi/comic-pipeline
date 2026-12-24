@@ -96,6 +96,7 @@ from gixen_overlay.models import (
     CollectionRemediateDeleteRequest,
     CollectionRemediateSetCopiesRequest,
     CollectionQuarantineRequest,
+    CollectionSiteListingRequest,
     CollectionUnquarantineRequest,
     SellerScanSeenRequest,
     CollectionCheckBatchRequest,
@@ -139,6 +140,7 @@ from locg.commands import (
     cmd_collection_export,
     cmd_collection_import,
     cmd_collection_quarantine,
+    cmd_collection_set_site_listing,
     cmd_collection_record_win,
     cmd_collection_record_win_era_evidence,
     cmd_collection_remediate_delete,
@@ -4115,6 +4117,42 @@ async def api_collection_unquarantine(req: CollectionUnquarantineRequest):
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=f"collection store unavailable: {exc}") from exc
     return _quarantine_response(result)
+
+
+_SITE_LISTING_STATUS_CODES: dict[str, int] = {
+    "invalid_request": 422,
+    "not_found": 404,
+    "ambiguous": 409,
+    "not_owned": 409,
+    "listing_taken": 409,
+    "not_linked": 409,
+    "explicit_store_required": 500,
+}
+
+
+@router.post("/api/comics/collection/site-listing")
+async def api_collection_site_listing(req: CollectionSiteListingRequest):
+    """Link ONE owned row to the site entry it is logged under (BUI-1620).
+
+    For an edition the site has no entry for. The import then matches that
+    entry to this row and keeps the row's own title, and the upload file uses
+    the entry's title. `listed_as: null` removes the link. 409 `listing_taken`
+    when another row already is, or is linked to, that entry.
+    """
+    _ensure_collection_store()
+    try:
+        result = cmd_collection_set_site_listing(
+            publisher_name=req.publisher_name,
+            series_name=req.series_name,
+            full_title=req.full_title,
+            release_date=req.release_date,
+            listed_as=req.listed_as.model_dump() if req.listed_as else None,
+            reason=req.reason,
+            by=req.by,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=f"collection store unavailable: {exc}") from exc
+    return _status_mapped_response(result, _SITE_LISTING_STATUS_CODES)
 
 
 @router.post("/api/comics/wish-list")
