@@ -81,6 +81,7 @@ from seller_scan import (
     should_reject,  # BUI-245: shared deterministic reject chain
     title_certification_fields,  # BUI-932: certifier/grade/label_hint parsing
     verify_with_claude,
+    _cached_wish_name,
 )
 
 
@@ -561,7 +562,7 @@ def apply_verdict_cache(matches: list, db_path: Path) -> tuple[list, list, list]
     cached_false: list = []
     uncached: list = []
     for m in matches:
-        v = verdict_get(_title_key(m["title"]), m["wish_name"], db_path=db_path)
+        v = verdict_get(_title_key(m["title"]), _cached_wish_name(m), db_path=db_path)
         if v is True:
             cached_genuine.append(m)
         elif v is False:
@@ -733,7 +734,7 @@ def _verify_uncached_matches(uncached: list, db_path: Path) -> tuple[list, list,
         for m in pristine_direct:
             key = _verdict_key(m)
             if key not in persisted_pristine:
-                verdict_put(key[0], m["wish_name"], True, db_path=db_path)
+                verdict_put(key[0], _cached_wish_name(m), True, db_path=db_path)
                 persisted_pristine.add(key)
 
     if needs_verify:
@@ -787,7 +788,7 @@ def _verify_uncached_matches(uncached: list, db_path: Path) -> tuple[list, list,
             if key in dropped_keys:
                 continue
             if key not in persisted:
-                verdict_put(key[0], m["wish_name"], key in genuine_keys, db_path=db_path)
+                verdict_put(key[0], _cached_wish_name(m), key in genuine_keys, db_path=db_path)
                 persisted.add(key)
         if dropped:
             # Loud signal: unattended scheduled runs must not silently lose a

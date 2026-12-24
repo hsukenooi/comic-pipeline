@@ -45,6 +45,7 @@ from comic_identity import (  # noqa: F401 — BUI-253 Step 1: re-exported for c
     series_year_range,
     should_reject,
     volume_check,
+    classic_xmen_title,
 )
 from condition_defects import (  # BUI-968: extends BUI-919's standing rule here
     format_defect_cell,
@@ -509,6 +510,19 @@ def _rejected_cache_entry_age_sec(iso_ts: str, now: float) -> float:
     return age if age >= 0 else float("inf")
 
 
+def _cached_wish_name(cand: dict) -> str:
+    """The wish name a verdict on *cand* is cached under.
+
+    BUI-1625: an early X-Men listing titled "Uncanny X-Men" gets its own name,
+    so rejections saved before the model was shown the right series no longer
+    match. Used by wishlist-sellers' verdict cache too.
+    """
+    name = cand["wish_name"]
+    classic = classic_xmen_title(
+        cand.get("title") or "", name, cand.get("_series_name"), cand.get("_release_year"))
+    return f"{name}{_REJECTED_CACHE_KEY_SEP}x-men" if classic else name
+
+
 def _load_rejected_cache() -> dict[str, str]:
     """Return {pair_key: iso_timestamp} of recently model-rejected candidates.
 
@@ -718,8 +732,11 @@ def _build_verification_prompt(chunk, edition_words, foreign_examples, later_pri
     """
     pairs_parts = []
     for idx, cand in enumerate(chunk, 1):
+        shown_title = classic_xmen_title(
+            cand["title"], cand["wish_name"], cand.get("_series_name"), cand.get("_release_year")
+        ) or cand["title"]
         pair_text = (
-            f'{idx}. Listing: "{cand["title"]}"\n'
+            f'{idx}. Listing: "{shown_title}"\n'
             f'   Wish item: "{cand["wish_name"]}"'
         )
         sn = cand.get("_series_name")
@@ -1040,7 +1057,7 @@ def verify_with_claude(matches, *, use_rejected_cache=False, stats=None):
         if (
             item_id is not None
             and wish_name is not None
-            and _rejected_cache_key(item_id, wish_name) in rejected_cache
+            and _rejected_cache_key(item_id, _cached_wish_name(cand)) in rejected_cache
         ):
             skipped += 1
             continue
@@ -1123,12 +1140,12 @@ def verify_with_claude(matches, *, use_rejected_cache=False, stats=None):
     # those must resurface on the very next run, not be treated as a rejection.
     if use_rejected_cache and filtered:
         now_iso = datetime.now(timezone.utc).isoformat()
+        rejected_pairs = {(f.get("item_id"), f.get("wish_name")) for f in filtered}
         new_entries: dict[str, str] = {}
-        for f in filtered:
-            item_id = f.get("item_id")
-            wish_name = f.get("wish_name")
-            if item_id is not None and wish_name is not None:
-                new_entries[_rejected_cache_key(item_id, wish_name)] = now_iso
+        for cand in to_verify:
+            pair = (cand.get("item_id"), cand.get("wish_name"))
+            if None not in pair and pair in rejected_pairs:
+                new_entries[_rejected_cache_key(pair[0], _cached_wish_name(cand))] = now_iso
         # BUI-307: merge under the lock (re-reading on-disk state) instead of
         # writing back this call's start-of-run `rejected_cache` snapshot — a
         # concurrent worker may have added entries since we loaded, and a plain
@@ -1262,10 +1279,11 @@ def apply_volume_gate(matches, token, base_url):
     filtered = []
     for cand in matches:
         wish = (cand.get("title") or "", cand.get("_series_name"), cand.get("_release_year"))
-        verdict, note = volume_check(*wish)
+        name = cand.get("wish_name")
+        verdict, note = volume_check(*wish, wish_name=name)
         if verdict == "unclear" and (wish[1] or wish[2]):
             aspects = get_item_aspects(cand["item_id"], token, base_url)
-            verdict, note = volume_check(*wish, aspects=aspects)
+            verdict, note = volume_check(*wish, aspects=aspects or {}, wish_name=name)
         if verdict == "mismatch":
             filtered.append({
                 "item_id": cand["item_id"],

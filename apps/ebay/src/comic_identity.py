@@ -1030,16 +1030,85 @@ def stated_volume_mismatch(
     return not (rng and any(abs(y - rng[0]) <= 1 for y in stated))
 
 
+# ─── Early X-Men sold as "Uncanny X-Men" (BUI-1625) ──────────────────────────
+# One series, renamed at #142 (1981) with its numbering kept. Sellers use the
+# later name for the early issues too, and the AI check read it as another
+# series.
+_UNCANNY_RE = re.compile(r"\b(?:the\s+)?uncanny\s+(x[\s-]?men)\b", re.IGNORECASE)
+_XMEN_WISH_RE = re.compile(
+    r"^(the\s+)?x[\s-]?men(\s+(?:king[\s-]size\s+)?annual)?\s*#(\d+)$", re.IGNORECASE
+)
+_XMEN_LAST_ISSUE, _XMEN_LAST_ANNUAL, _XMEN_RENAMED = 141, 5, 1981
+_LATER_VOLUME_RE = re.compile(r"\bv(?:ol(?:ume)?)?\.?\s*(?:[2-9]|1\d)\b", re.IGNORECASE)
+
+
+def classic_xmen_title(
+    title: str,
+    wish_name: str,
+    series_name: "str | None" = None,
+    release_year: "str | None" = None,
+) -> "str | None":
+    """*title* with "Uncanny X-Men" written as "X-Men", or None.
+
+    Only when the wish is an issue or annual from before the rename and the
+    listing states no later year or volume.
+    """
+    wish = _XMEN_WISH_RE.match((wish_name or "").strip())
+    if not wish or not _UNCANNY_RE.search(title or ""):
+        return None
+    the, annual, number = wish.groups()
+    if not 1 <= int(number) <= (_XMEN_LAST_ANNUAL if annual else _XMEN_LAST_ISSUE):
+        return None
+
+    years = _cover_years(title)
+    if _LATER_VOLUME_RE.search(title) or (years and min(years) > _XMEN_RENAMED + 1):
+        return None
+    wish_year = _parse_year(release_year)
+    if wish_year is None and series_name:
+        wish_year = (series_year_range(series_name) or (None,))[0]
+    # An undated "X-Men #5" could be the 1991 series, unless the listing's own
+    # year says otherwise.
+    classic = wish_year <= _XMEN_RENAMED if wish_year is not None else bool(the or years)
+    return _UNCANNY_RE.sub(r"\1", title) if classic else None
+
+
+# Issue numbers only one volume of a series ever reached: (first, last issue,
+# first, last year). The lower bounds sit above the longest relaunch (Daredevil
+# 119, Amazing Spider-Man 93, Avengers 84, Fantastic Four 70, Strange Tales 19);
+# the upper ones sit below #500, where relaunches took the old numbering back.
+_SINGLE_VOLUME_ISSUES = {
+    "amazing spider man": (120, 441, 1973, 1998),
+    "avengers": (120, 402, 1974, 1996),
+    "daredevil": (125, 380, 1975, 1998),
+    "fantastic four": (120, 416, 1972, 1996),
+    "strange tales": (100, 188, 1962, 1976),
+}
+
+
+def _single_volume_issue(wish_name: "str | None", title_years: "list[int]") -> bool:
+    """True when the issue number alone settles which volume a listing is."""
+    m = re.match(r"^(?:the\s+)?(.+?)\s*#(\d+)$", (wish_name or "").strip().lower())
+    entry = _SINGLE_VOLUME_ISSUES.get(re.sub(r"[^a-z]+", " ", m.group(1)).strip()) if m else None
+    if entry is None:
+        return False
+    first, last, from_year, to_year = entry
+    return first <= int(m.group(2)) <= last and all(
+        from_year - 1 <= y <= to_year + 1 for y in title_years
+    )
+
+
 def volume_check(
     title: str,
     series_name: "str | None" = None,
     release_year: "str | None" = None,
     aspects: "dict | None" = None,
+    wish_name: "str | None" = None,
 ) -> "tuple[str, str | None]":
     """How well a listing's volume is known: ``(verdict, note)``.
 
     For a listing should_reject() already kept. Verdicts:
-      - "confirmed": the title, or eBay's Publication Year, agrees with the wish.
+      - "confirmed": the title, or eBay's Publication Year, agrees with the wish,
+        or only one volume ever reached *wish_name*'s issue number.
       - "mismatch": Publication Year falls outside the wished series. A year
         before the wish is only "unclear" when the series range is unknown,
         because sellers often enter the year the volume began.
@@ -1067,6 +1136,8 @@ def volume_check(
         return "confirmed", None
 
     if wish_year is None and rng is None:
+        if _single_volume_issue(wish_name, title_years):
+            return "confirmed", None
         return "unclear", "volume not confirmed: wish-list row has no year"
     wish_text = str(wish_year) if wish_year is not None else series_name
 
@@ -1083,6 +1154,10 @@ def volume_check(
         return "unclear", f"year unclear: eBay says {published}, wish is {wish_text}"
     if title_years:
         return "unclear", f"year unclear: title says {title_years[0]}, wish is {wish_text}"
+    # Only once eBay's own year has been looked up, since that can still show
+    # a mismatch.
+    if aspects is not None and _single_volume_issue(wish_name, title_years):
+        return "confirmed", None
     return "unclear", f"year not confirmed: listing gives none, wish is {wish_text}"
 
 
