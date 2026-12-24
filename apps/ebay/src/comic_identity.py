@@ -1073,13 +1073,13 @@ def classic_xmen_title(
 
 
 # Issue numbers only one volume of a series ever reached: (first, last issue,
-# first, last year). The lower bounds sit above the longest relaunch (Daredevil
-# 119, Amazing Spider-Man 93, Avengers 84, Fantastic Four 70, Strange Tales 19);
+# first, last year). The lower bounds sit above the longest other volume
+# (Golden Age Daredevil 134, Amazing Spider-Man 93, Avengers 84, Fantastic Four 70, Strange Tales 19);
 # the upper ones sit below #500, where relaunches took the old numbering back.
 _SINGLE_VOLUME_ISSUES = {
     "amazing spider man": (120, 441, 1973, 1998),
     "avengers": (120, 402, 1974, 1996),
-    "daredevil": (125, 380, 1975, 1998),
+    "daredevil": (135, 380, 1976, 1998),
     "fantastic four": (120, 416, 1972, 1996),
     "strange tales": (100, 188, 1962, 1976),
 }
