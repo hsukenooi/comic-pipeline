@@ -130,15 +130,17 @@ def _over(item: dict, now: datetime) -> bool:
     return first is not None and first + LONGEST_AUCTION <= now
 
 
-def pending_priced_items(conn: sqlite3.Connection, now: datetime | None = None) -> list[dict]:
+def pending_priced_items(conn: sqlite3.Connection, now: datetime | None = None,
+                         running: bool = False) -> list[dict]:
     """Unsettled listings the collector can act on, oldest first: those whose
-    auction is over (`over`), and those whose end time is unknown."""
+    auction is over (`over`), and those whose end time is unknown. `running`
+    adds auctions still open, whose current bid is worth saving (BUI-1646)."""
     now = now or datetime.now(timezone.utc)
     out = []
     for row in conn.execute("SELECT * FROM priced_auction_items WHERE final_status IS NULL "
                             "ORDER BY COALESCE(end_date, first_priced_at)"):
         item = {**dict(row), "over": _over(dict(row), now)}
-        if item["over"] or item["end_date"] is None:
+        if running or item["over"] or item["end_date"] is None:
             out.append(item)
     return out
 

@@ -1,6 +1,7 @@
 """BUI-1638: the free final-price collector. Every lookup is mocked."""
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -104,3 +105,34 @@ def test_ended_listings_come_first_and_the_scan_is_bounded(monkeypatch):
 
 def test_nothing_pending_needs_no_credentials():
     assert pf.collect(lambda p: {"items": []}, None, NOW)["priced_pending"] == 0
+
+
+def _collect(browse, archive):
+    return pf.collect(lambda p: {"items": [row(over=False, end=-20.0)]}, lambda p, b: None, NOW,
+                      browse=lambda i: browse, bids=None, archive=archive)
+
+
+def test_a_running_auctions_details_are_saved_each_scan(tmp_path):
+    out = tmp_path / "new" / "listings.jsonl"
+    for price in ("10.00", "25.00"):
+        _collect((item(price=price, end=-20.0), 200), out)
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [r["item"]["currentBidPrice"]["value"] for r in rows] == ["10.00", "25.00"]
+    assert (rows[0]["item_id"], rows[0]["seen_at"]) == (ID, NOW.isoformat())
+
+
+def test_an_unwritable_archive_costs_only_the_archive(tmp_path, capsys):
+    counts = _collect((item(end=-20.0), 200), tmp_path)  # a folder, not a file
+    assert counts["priced_failed"] == 0 and "not saved" in capsys.readouterr().err
+
+
+def test_a_failed_lookup_saves_no_details(tmp_path):
+    _collect((None, 404), tmp_path / "x.jsonl")
+    assert not (tmp_path / "x.jsonl").exists()
+
+
+def test_unknown_end_times_come_before_running_auctions(monkeypatch):
+    monkeypatch.setattr(pf, "MAX_CHECKS", 1)
+    _, (got,), _ = run([row("222222222222", over=False, end=-20.0), row(over=False, end=None)],
+                       browse=(item(end=-20.0), 200))
+    assert got["item_id"] == ID

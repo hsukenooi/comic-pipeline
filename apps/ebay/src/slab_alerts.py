@@ -779,7 +779,8 @@ def _priced_finals(base: str, now: datetime) -> dict[str, int]:
     """Step 12. Like `_finals`, it may never fail the scan."""
     try:
         return priced_finals.collect(lambda path: _get(base, path),
-                                     lambda path, body: _post(base, path, body), now)
+                                     lambda path, body: _post(base, path, body), now,
+                                     archive=_state_file().with_name("priced-listings.jsonl"))
     except (Exception, SystemExit) as e:  # noqa: BLE001 - load_config exits on no creds
         print(f"warning: priced auctions not checked: {type(e).__name__}: {e}",
               file=sys.stderr)
