@@ -927,12 +927,53 @@ def run(*, batch_path: str | None, out_path: str | None,
         persisted=sum(1 for r in fresh_fmvs.values() if r.get("fmv_id") is not None),
     )
 
+    _record_priced_auctions(server_url, final, run_id)
+
     if brief:
         _print_brief(final)
 
     if out_path:
         _write_json(out_path, final)
     return final
+
+
+# Sources where the run failed before it could price the book: not a refusal.
+_NOT_PRICED_SOURCES = frozenset({"error", "skipped_lookup_error", "skipped_rejected",
+                                 SOURCE_SCHEMA_MISMATCH, SOURCE_LISTING_TITLE})
+
+
+def _record_priced_auctions(server_url: str, rows: list[dict], run_id: str) -> None:
+    """BUI-1638: log the range shown for each listing, so the comics server can
+    score it against the final price even when no bid follows. Best-effort: a
+    failure warns and changes nothing else. A Buy It Now listing has no final
+    bid to score and is left out, and a probe writes nothing."""
+    if _PROBE_MODE:
+        return
+    auctions = []
+    for r in rows:
+        inp, fmv = r.get("input") or {}, r.get("fmv") or {}
+        item_id = str(inp.get("item_id") or "").strip()
+        if (not re.fullmatch(r"\d{6,20}", item_id) or inp.get("listing_type") == "BIN"
+                or r.get("source") in _NOT_PRICED_SOURCES):
+            continue
+        b = _brief_row(r)
+        end = str(inp.get("end_date") or "")
+        auctions.append({
+            "item_id": item_id, "run_id": run_id,
+            "comic_id": b["comic_id"], "fmv_id": b["fmv_id"],
+            "grade": _coerce_grade(inp.get("grade")),
+            "certifier": _book_certifier(inp), "label": _book_label(inp),
+            "low": b["fmv_low"], "high": b["fmv_high"], "median": b["median"],
+            "comps": fmv.get("n"), "confidence": b["confidence"],
+            "flag_reason": b["flag_reason"], "source": b["source"],
+            "seller": inp.get("seller"), "listing_type": inp.get("listing_type"),
+            "end_date": end if re.match(r"\d{4}-\d\d-\d\dT", end) else None,
+        })
+    if auctions and _post_json(f"{server_url}/api/comics/priced-auctions",
+                               {"auctions": auctions}, what="priced-auction log",
+                               hard_fail=False) is None:
+        click.echo("Warning: this run's ranges were not logged for the accuracy "
+                   "report (BUI-1638). Prices are unaffected.", err=True)
 
 
 def _ping_fmv_heartbeat(server_url: str, *, persisted: int) -> None:
@@ -5093,7 +5134,8 @@ def _input_summary(book: dict) -> dict:
     return {k: book.get(k) for k in
             ("item_id", "title", "issue", "year", "publisher", "variant",
              "grade", "grade_confidence", "locg_id", "locg_variant_id", "notes",
-             "certifier", "label", "page_quality", "listing_type", "wish_tier")
+             "certifier", "label", "page_quality", "listing_type", "wish_tier",
+             "seller", "end_date")
             if book.get(k) is not None}
 
 

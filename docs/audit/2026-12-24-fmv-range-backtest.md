@@ -1,6 +1,6 @@
 # FMV range backtest: how narrow can half-right ranges get? (BUI-1636, BUI-1637)
 
-**Date:** 2026-12-24. **Source:** `docs/audit/2026-12-24-fmv-range-backtest.py` (`snapshot`, `limit`, `ideas`, `holdout`). Live DB opened read-only, no provider calls, no writes. **Target:** 50% of auctions in range (45% to 55%) at a median width of 30% or less.
+**Date:** 2026-12-24. **Source:** `docs/audit/2026-12-24-fmv-range-backtest.py` (`snapshot`, `limit`, `ideas`, `holdout`, `split`, `live`). Live DB opened read-only, no provider calls, no writes. **Target:** 50% of auctions in range (45% to 55%) at a median width of 30% or less.
 
 **Answer:** one change passes, a learned correction on top of today's range. It keeps about 55% of auctions in range while the median width falls from 67% to 45% on past auctions, and from 51% to 42% on held-back ones. 30% across every book sits at the edge of what the sales allow. It looks reachable first on books above $100.
 
@@ -19,6 +19,23 @@ Two sales of the same book at the same stated grade differ on their own. Half th
 | Ledger auctions $100 and up | 55 | 37% [25-53] |
 
 Our auctions are tighter because five sellers supply most of them. 29 groups can't say whether 30% is just inside or just outside the limit. The ledger mixes sellers and grading habits, so its limit is the looser one.
+
+## What the remaining error is made of (BUI-1636, development set)
+
+`split` divides the variance of today's midpoint error. "Width" is what would catch 50% of auctions around today's midpoint.
+
+| Cause | All 578 auctions | 126 auctions with a range middle of $50 and up |
+|---|---|---|
+| Today | 45% width | 41% width |
+| Too few comps | 27% [19-39] | 28% [17-54] |
+| Grade, seller against photo | 7% [3-11] | 8% [4-17] |
+| Auction luck and copy differences | 66% [52-75] | 64% [33-77] |
+| **Width with both fixed** | **37%** | **33%** |
+
+- **More comps is the bigger lever, and it runs out early.** On books of $50 and up, the width is 48% with 0 to 3 graded comps near the grade (55 auctions) and 33% with 4 to 7 (38), then 39% with 8 or more (33). Those groups are small.
+- **Grade is the smaller lever.** Seller and photo grades differ by 0.76 on average (standard deviation, 51 books). The split assumes each side causes half of that. If the seller caused all of it, the share would double.
+- **Two methods agree on the floor.** Fixing both causes leaves 33% on $50 and up, and our repeat auctions gave 34%.
+- **Limits of the estimate:** the comps share uses only books with three or more comps, so it is low for thinner ones. The luck share also holds any error the other two rows miss.
 
 ## Method
 
@@ -56,4 +73,14 @@ The gap is -0.040 [-0.174, +0.127]: not worse, which is the rule, but too few au
 - **The pass is narrow.** The interval ends at -0.002 after about 10 scored variants and roughly 30 exploratory ones, so some of the gain may be luck. The live test decides.
 - **Seller concentration.** The gain is clear for comics4less (209 auctions) and unproven for everyone else (247).
 - **Books over $50** catch only 43% (96 auctions), below the 45% floor.
+- **The held-back set is used up.** Judge new ideas on auctions that end after 2026-12-24.
 - **Not tested:** the current bid near the close (BUI-1646). We don't store bid snapshots.
+
+## The live decision (BUI-1642)
+
+`live` compares the frozen candidate with the range `comic-fmv` showed, on raw auctions first priced from 2026-12-25 on, bid on or not (BUI-1638). It looks once, at the first 200 scored auctions by end date, or later if needed to reach 5 sellers and 80 auctions outside the largest seller.
+
+- **Ship** if all four hold: the mean Winkler score, capped at 3 per auction, falls by at least 0.03. Its 95% interval, resampled by book, excludes zero. It also falls outside the largest seller. At least 45% of auctions land in range.
+- **Drop** otherwise.
+
+The capped mean replaces the median here because it is steadier: on the development set the same gain needs about 185 auctions for an 80% chance of detection, against about 1,040 with the median. The choice was made on development data, before any live auction.

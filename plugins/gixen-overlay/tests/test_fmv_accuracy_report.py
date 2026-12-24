@@ -873,6 +873,7 @@ def test_new_slices_are_additive_existing_keys_unchanged():
     assert set(report) == {
         "days", "overall", "by_month", "band_source_counts",
         "in_force_source_counts", "by_width_bucket", "by_prepost_bui528",
+        "target", "priced_auctions",  # BUI-1638
     }
     assert set(report["overall"]) == {
         "n", "share_within_10pct", "share_within_20pct", "mdape_pct",
