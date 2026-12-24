@@ -158,6 +158,17 @@ Step 5 (omit it if the user genuinely wants multiple copies). The rules for safe
 grouping are owned by `snipe-add.md` § Bid groups — this step only surfaces the
 candidates.
 
+### Standard over newsstand (standing rule, BUI-1622)
+
+Hsu Ken prefers standard editions: "The latter costs more and to me the distinction isn't important" (2026-12-24). A listing that doesn't say "Newsstand" counts as standard. Apply this at Step 4, once grades and prices are known:
+
+- **Both Editions Listed** – When the grades are within 0.5 of each other, recommend the standard copy and mark the newsstand copy `backup` in Notes.
+- **Newsstand Cheaper** – At a similar grade, recommend the newsstand copy when its price plus shipping is lower. For an auction, use the current bid and say it can still change.
+- **Newsstand Only** – Keep the listing and treat it like any other. Never drop a book for being a newsstand copy.
+- **No Premium** – Never raise a max bid because a copy is newsstand. When both editions are listed at a similar grade, the newsstand copy's max bid is never above the standard copy's. Lower it if `comic-fmv` returns more, and record that as a `change`.
+
+This only sets the recommendation. The user still picks at the Step 4 gate, and the bid-group rule above still applies. A Gixen group bids in end-time order, not by preference, so if the newsstand copy ends first, tell the user it could win before the standard copy is tried.
+
 ---
 
 ## Step 2.5: Grade Ungraded Comics (conditional)
@@ -281,6 +292,8 @@ The CLI returns `max_bid` per row. On a raw row in the VERY HIGH, HIGH, or MEDIU
 ```
 
 Clean-number rounding: $5 step below $50, $10 step from $50–$200, $25 step above $200.
+
+**Two editions of one book:** apply Step 2's § Standard over newsstand before showing the table.
 
 **Refused books: one table, one approval (BUI-1569).** Put every row with a `proposal` in a second table, straight off the brief lines, and ask about all of them at once. Never ask about refused books one at a time.
 
