@@ -7,6 +7,7 @@ import pytest
 
 from locg.bought_wishes import owned_snapshot, retire_bought_wishes
 from locg.collection_cache import CollectionCache
+from locg.collection_io import wish_rows_for_export
 from locg.commands import (
     cmd_wish_list_add,
     cmd_wish_list_fill_details,
@@ -150,6 +151,17 @@ def test_fill_previews_then_writes_only_blank_fields(store):
     log = [json.loads(x) for x in (path / "import-history.jsonl").read_text().splitlines()]
     assert [r["details"]["before"] for r in log] == [asm, void, old]
     assert cmd_wish_list_fill_details(dates)["filled"] == []
+
+
+def test_filling_a_wish_with_no_source_keeps_it_in_the_upload(store):
+    void = {"name": "Void Rivals #2", "year": "2023"}
+    asm = {"name": "The Amazing Spider-Man #28", "year": "1965", "series_name": ASM1}
+    store(void, asm)
+    before = [w["full_title"] for w in wish_rows_for_export({"comics": ROWS})]
+    cmd_wish_list_fill_details(dry_run=False)
+    assert [w["source"] for w in cmd_wish_list_from_cache()] == ["local", "export"]
+    after = [w["full_title"] for w in wish_rows_for_export({"comics": ROWS})]
+    assert before == after == ["Void Rivals #2"]
 
 
 def test_a_store_date_for_a_name_on_two_wishes_is_ignored(store):

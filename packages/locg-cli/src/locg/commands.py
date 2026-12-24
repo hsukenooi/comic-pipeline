@@ -2164,6 +2164,8 @@ def cmd_wish_list_fill_details(
     """
     from collections import Counter
 
+    from locg.collection_io import _wish_source
+
     if _needs_explicit_store(cache):
         return _explicit_store_required_error("locg wish-list fill-details")
 
@@ -2183,6 +2185,9 @@ def cmd_wish_list_fill_details(
         added = missing_details(item, catalog, date_hint)
         after = {**item, **added}
         if added:
+            # Without a source, gaining a series would make a local wish read as
+            # the site's own, and the upload would stop including it.
+            after["source"] = _wish_source(item)
             filled.append({"name": item.get("name"), "added": added})
             if not dry_run:
                 store.append_audit({
