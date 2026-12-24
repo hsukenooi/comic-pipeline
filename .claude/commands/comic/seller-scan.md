@@ -219,6 +219,8 @@ Full rationale for why a second verifier is redundant, and why false positives l
 
 A listing is dropped when it clearly belongs to another volume: the title states a publication year ("Marvel 2018", "Comic 1984") or masthead ("Marvel Super-Heroes Secret Wars") that does not fit the wish-list row, or names a modern cover artist's variant for a pre-1990 wish. When the title does not settle the year, the scan reads eBay's Publication Year (one cached call) and drops a clear conflict. Those drops appear in `sellers[*].filtered` with the reason.
 
+**Some issue numbers settle it.** Only one volume of Amazing Spider-Man, Avengers, Daredevil, Fantastic Four and Strange Tales reached certain numbers, so those get no note (BUI-1625). Relaunches from #500 up are not covered.
+
 **Unclear is kept, with a note.** Each match carries `volume_note`, also the table's Note column: `null` when the year is confirmed, else a line such as `year not confirmed: listing gives none, wish is 1963`. Show the note next to the match so the user can look at the cover before bidding.
 
 ## Condition-defect gate (BUI-919/BUI-968/BUI-1496)
