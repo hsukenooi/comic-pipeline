@@ -238,6 +238,27 @@ _HEDGE_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: A store's grading policy, listing defects in general and not on this copy
+#: (BUI-1621): "Assigned grades take into account defects such as chips, tears,
+#: water damage" and "Significant defects such as missing staples, detached
+#: covers ... will be noted in the listing". Both halves are required, so
+#: "has defects such as water damage" still fires. A defect is skipped only
+#: when it sits inside the listed part, so one stated before it still counts.
+_POLICY_LIST_RES = (
+    re.compile(
+        r"\binto\s+(?:account|consideration)\s+(?:\w+\s+){0,3}?"
+        r"(?:defects|flaws|issues)\s+(?:such\s+as|like|including)\b(?P<list>[^.;!?\n]*)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:defects|flaws|issues)\s+(?:such\s+as|like|including)\b(?P<list>[^.;!?\n]*?)"
+        r"\bwill\s+(?:always\s+)?be\s+(?:noted|described|disclosed|mentioned|listed)\b",
+        re.IGNORECASE,
+    ),
+)
+_THIS_COPY_RE = re.compile(
+    r"\b(?:this|the)\s+(?:book|copy|comic|issue|one)\b", re.IGNORECASE)
+
 #: A negated list that runs past a comma: "No restoration, tape or missing
 #: pieces". The sentence opens with a negator and lists with "or".
 _SENTENCE_RE = re.compile(r"[^.;!?\n]+")
@@ -368,11 +389,22 @@ def _in_negated_list(text, start):
     return False
 
 
+def _in_policy_list(text, start):
+    """True when ``start`` is inside a grading policy's list of defects."""
+    return any(
+        m.start("list") <= start < m.end("list")
+        and not _THIS_COPY_RE.search(m.group("list"))
+        for pattern in _POLICY_LIST_RES
+        for m in pattern.finditer(text)
+    )
+
+
 def _new_code_skipped(text, clause, start, end):
     """The extra BUI-1496 precision guards for ``tape`` and ``missing_piece``."""
     sentence = next((m.group(0) for m in _SENTENCE_RE.finditer(text)
                      if m.start() <= start < m.end()), clause)
-    return (_is_negated(text, start, end) or _in_negated_list(text, start)
+    return (_is_negated(text, start, end) or _in_policy_list(text, start)
+            or _in_negated_list(text, start)
             or bool(_HEDGE_RE.search(sentence)))
 
 
@@ -440,7 +472,7 @@ def _findings(text):
         for code, pattern in ((MOISTURE, _MOISTURE_RE), (RUST, _RUST_RE)):
             for match in pattern.finditer(clause):
                 start, end = span_start + match.start(), span_start + match.end()
-                if _is_negated(text, start, end):
+                if _is_negated(text, start, end) or _in_policy_list(text, start):
                     continue
                 if code is RUST and _RUST_COLOUR_RE.match(text[end:end + 12]):
                     continue
@@ -462,7 +494,8 @@ def _findings(text):
             break
 
         for match in _COVER_DETACHED_RE.finditer(clause):
-            if _is_negated(text, span_start + match.start(), span_start + match.end()):
+            if (_is_negated(text, span_start + match.start(), span_start + match.end())
+                    or _in_policy_list(text, span_start + match.start())):
                 continue
             hits[LOOSE_STAPLE].append(_phrase(clause, match.start(), match.end()))
             break
@@ -470,7 +503,8 @@ def _findings(text):
         if not _STAPLE_RE.search(clause):
             continue
         for match in _STAPLE_DEFECT_RE.finditer(clause):
-            if _is_negated(text, span_start + match.start(), span_start + match.end()):
+            if (_is_negated(text, span_start + match.start(), span_start + match.end())
+                    or _in_policy_list(text, span_start + match.start())):
                 continue
             hits[LOOSE_STAPLE].append(_phrase(clause, match.start(), match.end()))
             break

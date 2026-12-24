@@ -70,6 +70,8 @@ def _no_condition_defect_network_calls(monkeypatch):
     after this fixture runs.
     """
     monkeypatch.setattr(seller_scan, "get_condition_texts", lambda *a, **k: (None, None))
+    # BUI-1621: apply_volume_gate()'s Publication Year lookup, same reasoning.
+    monkeypatch.setattr(seller_scan, "get_item_aspects", lambda *a, **k: None)
 
 
 @pytest.fixture(autouse=True)

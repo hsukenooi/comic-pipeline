@@ -55,6 +55,7 @@ from comic_identity_year import (  # noqa: F401 — re-exported for callers
     _MIN_PLAUSIBLE_YEAR,
     _PROMO_REPRINT_MARKERS,
     _title_paren_years,
+    _title_cover_date_years,
     _TREASURY_RE,
     confident_cover_year,
 )
@@ -474,6 +475,8 @@ _REPRINT_MARKERS: frozenset[str] = frozenset({
     # ledger-matches.json for the measurement.
     "fascimile",  # BUI-1009: transposed-letter misspelling (2 corpus hits:
     # a Detective Comics #400 and an ASM #300 listing, both FOIL facsimiles).
+    "wizard ace",  # BUI-1621: Wizard's "Ace Edition" mail-away reprints of
+    "ace edition",  # key first issues ("Daredevil # 1 Wizard Ace Edition")
     "true believers",
     "marvel tales",
     "epic collection",
@@ -837,6 +840,8 @@ def should_reject(
       7. _second_print_reject   — later printing / non-first-print (BUI-244).
       8. modern_variant_mismatch — later-era variant cover of the wished
                               book, relative to the wish era (BUI-1201).
+      9. stated_volume_mismatch — an unparenthesized publication year or a
+                              masthead that names another volume (BUI-1621).
 
     *series_name* and *release_year* are optional — pass them whenever the
     caller has a decorated LOCG series name / per-issue release year so the
@@ -862,6 +867,8 @@ def should_reject(
         return True
     if modern_variant_mismatch(title, series_name, release_year):
         return True
+    if stated_volume_mismatch(title, series_name, release_year):
+        return True
     return False
 
 
@@ -880,6 +887,10 @@ def should_reject(
 #      (ratio "1:25", "incentive", "LGY") reject, and only for a wish whose
 #      era ends before 1990.
 #
+#   3. With no year, "<modern cover artist or brand> variant" for the same
+#      pre-1990 wishes (BUI-1621): "Avengers #1 Skottie Young variant" cannot
+#      be the 1963 book, whichever relaunch it is.
+#
 # A later year WITHOUT a variant token is not enough ("Hulk #181 1st
 # Wolverine, Logan movie 2017" is the real book); slab_deals keeps that
 # broader year check as a slab-only extra. FAIL-OPEN: no wish era (no
@@ -892,6 +903,15 @@ _POST_1990_VARIANT_RE = re.compile(
     r"\bincentive\b|\blgy\b|(?<![\d.])1:\d{2,4}\b", re.IGNORECASE,
 )
 _MODERN_VARIANT_ERA = 1990
+# Cover artists and brands whose variants all postdate 1990. An unlisted name
+# is not dropped; seller-scan shows it with a "year not confirmed" note.
+_MODERN_VARIANT_NAME_RE = re.compile(
+    r"\b(?:skottie\s+young|artgerm(?:\s+lau)?|checchetto|tedesco|garcin|nakayama"
+    r"|castellini|yardin|andrews|alex\s+ross|hitch|cheung|stegman|chew"
+    r"|momoko|dell['\u2019]?otto|marvel\s+studios|disney)"
+    r"\s+(?:virgin\s+)?variant\b",
+    re.IGNORECASE,
+)
 _PRICE_RE = re.compile(r"\$\s*[\d,]+(?:\.\d+)?")
 _NON_COVER_YEAR_RE = re.compile(
     r"\b(?:pressed|graded|cgc|cbcs|pgx|slabbed|signed|cleaned)\s+\d{4}\b"
@@ -935,7 +955,135 @@ def modern_variant_mismatch(
     years = _all_title_years(_NON_COVER_YEAR_RE.sub(" ", _PRICE_RE.sub(" ", title)))
     if years:
         return min(years) > upper
-    return upper <= _MODERN_VARIANT_ERA and bool(_POST_1990_VARIANT_RE.search(title))
+    return upper <= _MODERN_VARIANT_ERA and bool(
+        _POST_1990_VARIANT_RE.search(title) or _MODERN_VARIANT_NAME_RE.search(title)
+    )
+
+
+# ─── Stated volume and year (BUI-1621) ───────────────────────────────────────
+# A bare year in a title is usually too ambiguous to reject on, but one written
+# right beside the publisher or the word "comic" ("Comic 1984", "Marvel 1990",
+# "DC1978") states when the book came out. A span ("Marvel 1963-1998") is not
+# a cover date.
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+_PUBLISHED_YEAR_RE = re.compile(
+    rf"\b(?:marvel|dc|image|comics?)[\s,]*(?:{_MONTH}\s+)?((?:19|20)\d\d)\b(?!\s*[-/\u2013]\s*\d)"
+    r"|(?<![-/\u2013\d])\b((?:19|20)\d\d)\s+(?:marvel|dc|image|comics?)\b",
+    re.IGNORECASE,
+)
+
+# Mastheads a wish-list name shares with a later series: (title pattern, first
+# year, last year). "Marvel Super-Heroes Secret Wars" is only the 1984 series;
+# the 2015 one is plain "Secret Wars".
+_MASTHEAD_ERAS = (
+    (re.compile(r"\bsuper[\s-]?hero(?:es)?[\s:-]+secret\s+wars\b", re.IGNORECASE), 1984, 1985),
+)
+
+_AGE_YEARS = (
+    (re.compile(r"\bgolden\s+age\b", re.IGNORECASE), 1938, 1956),
+    (re.compile(r"\bsilver\s+age\b", re.IGNORECASE), 1956, 1970),
+    (re.compile(r"\bbronze\s+age\b", re.IGNORECASE), 1970, 1985),
+)
+
+
+def _parse_year(value) -> "int | None":
+    """*value* as a plausible cover year, or None."""
+    try:
+        year = int(str(value).strip())
+    except (ValueError, TypeError):
+        return None
+    return year if _is_plausible_year(year) else None
+
+
+def _cover_years(title: str) -> "list[int]":
+    """Every year in *title* that could be its cover date."""
+    clean = _NON_COVER_YEAR_RE.sub(" ", _PRICE_RE.sub(" ", title or ""))
+    years = _all_title_years(clean) + _title_cover_date_years(clean)
+    # "DC1978": no word boundary, so _all_title_years misses it.
+    years += [int(a or b) for a, b in _PUBLISHED_YEAR_RE.findall(clean)]
+    return years
+
+
+def stated_volume_mismatch(
+    title: str,
+    series_name: "str | None" = None,
+    release_year: "str | None" = None,
+) -> bool:
+    """True when *title* states a masthead or publication year that belongs to
+    another volume than the wished issue. Needs the wish's own issue year;
+    anything less clear is kept and noted by volume_check().
+    """
+    wish_year = _parse_year(release_year)
+    if wish_year is None:
+        return False
+    for pattern, first, last in _MASTHEAD_ERAS:
+        if pattern.search(title or "") and not first - 1 <= wish_year <= last + 1:
+            return True
+
+    clean = _NON_COVER_YEAR_RE.sub(" ", _PRICE_RE.sub(" ", title or ""))
+    stated = [int(a or b) for a, b in _PUBLISHED_YEAR_RE.findall(clean)]
+    if not stated or any(abs(y - wish_year) <= 2 for y in _cover_years(title)):
+        return False
+    # Sellers also write the year the volume began ("Fantastic Four #100
+    # Marvel 1961"), which says nothing against the issue.
+    rng = series_year_range(series_name) if series_name else None
+    return not (rng and any(abs(y - rng[0]) <= 1 for y in stated))
+
+
+def volume_check(
+    title: str,
+    series_name: "str | None" = None,
+    release_year: "str | None" = None,
+    aspects: "dict | None" = None,
+) -> "tuple[str, str | None]":
+    """How well a listing's volume is known: ``(verdict, note)``.
+
+    For a listing should_reject() already kept. Verdicts:
+      - "confirmed": the title, or eBay's Publication Year, agrees with the wish.
+      - "mismatch": Publication Year falls outside the wished series. A year
+        before the wish is only "unclear" when the series range is unknown,
+        because sellers often enter the year the volume began.
+      - "unclear": nothing settles it. The caller keeps the listing and shows
+        *note*, since a missed book costs more than an extra line.
+    """
+    wish_year = _parse_year(release_year)
+    rng = series_year_range(series_name) if series_name else None
+
+    def agrees(year):
+        if wish_year is not None:
+            return abs(year - wish_year) <= 1
+        return rng is not None and rng[0] - 1 <= year <= rng[1] + 1
+
+    title_vol = _title_volume(title)
+    if title_vol is not None and title_vol == series_volume(series_name or ""):
+        return "confirmed", None
+    title_years = _cover_years(title)
+    if any(agrees(y) for y in title_years):
+        return "confirmed", None
+    if wish_year is not None and any(
+        pattern.search(title or "") and first <= wish_year <= last
+        for pattern, first, last in _AGE_YEARS
+    ):
+        return "confirmed", None
+
+    if wish_year is None and rng is None:
+        return "unclear", "volume not confirmed: wish-list row has no year"
+    wish_text = str(wish_year) if wish_year is not None else series_name
+
+    published = _parse_year((aspects or {}).get("Publication Year"))
+    if published is not None:
+        if agrees(published):
+            return "confirmed", None
+        if rng is not None:
+            outside = not rng[0] - 1 <= published <= rng[1] + 1
+        else:
+            outside = published > wish_year + 2
+        if outside:
+            return "mismatch", f"eBay lists it as published {published}, wish is {wish_text}"
+        return "unclear", f"year unclear: eBay says {published}, wish is {wish_text}"
+    if title_years:
+        return "unclear", f"year unclear: title says {title_years[0]}, wish is {wish_text}"
+    return "unclear", f"year not confirmed: listing gives none, wish is {wish_text}"
 
 
 # ─── FMV comp-exclusion (BUI-269) ────────────────────────────────────────────

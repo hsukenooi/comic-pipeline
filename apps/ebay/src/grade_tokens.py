@@ -121,6 +121,7 @@ _LETTER_PATTERNS = [
     (re.compile(r'\bvg[/\\-]f\b', re.I), 5.0),  # VG/F — corpus titles pair it with an explicit "5.0"
     (re.compile(r'\bg[/\\-]vg\b', re.I), 3.0),  # G/VG, G-VG — "G" as shorthand for Good
     (re.compile(r'\bgd[/\\-]vg\b', re.I), 3.0),
+    (re.compile(r'\bgvg\b', re.I), 3.0),  # GVG, unseparated G/VG (BUI-1621), like FVF above
     (re.compile(r'\bfr[/\\]gd\b', re.I), 1.5),
 
     # Tier 1b — the same slash combos SPELLED OUT. These must sit in Tier 1

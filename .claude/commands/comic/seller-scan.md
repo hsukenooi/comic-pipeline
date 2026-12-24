@@ -215,6 +215,12 @@ A candidate that was **never verified** (timeout/transport failure) is not the s
 
 Full rationale for why a second verifier is redundant, and why false positives leak at this specific seam: `docs/solutions/workflow-issues/seller-scan-verification-batching-seen-tracking-rationale.md`.
 
+## Volume check (BUI-1621)
+
+A listing is dropped when it clearly belongs to another volume: the title states a publication year ("Marvel 2018", "Comic 1984") or masthead ("Marvel Super-Heroes Secret Wars") that does not fit the wish-list row, or names a modern cover artist's variant for a pre-1990 wish. When the title does not settle the year, the scan reads eBay's Publication Year (one cached call) and drops a clear conflict. Those drops appear in `sellers[*].filtered` with the reason.
+
+**Unclear is kept, with a note.** Each match carries `volume_note`, also the table's Note column: `null` when the year is confirmed, else a line such as `year not confirmed: listing gives none, wish is 1963`. Show the note next to the match so the user can look at the cover before bidding.
+
 ## Condition-defect gate (BUI-919/BUI-968/BUI-1496)
 
 Hsu Ken's standing buy rule (2026-09-16): never carry a comic to purchase whose seller-disclosed condition text names **moisture damage**, **rust**, or a **loose/detached staple** — at any price and any stated grade. BUI-1496 (2026-12-10) adds **tape** and a **missing piece** (edge chipping is not one), and a **grade floor**: a slab grade, or a grade in the title, of 3.5 or lower is dropped as `grade_floor`. A title with no grade is kept. `/comic:buy` Step 1.5 already enforces this on the identify table; BUI-968 extends the same rule here so a defective listing never reaches `/comic:buy` in the first place.
@@ -224,6 +230,8 @@ The gate runs on the **final verified matches only** (after the Claude pass abov
 **No silent drops here either:** every drop prints to stderr as `Dropped N listing(s) on the condition-defect rule (BUI-919):`, one line per drop naming the listing, the wish item, and the seller's own phrase — and is returned inline per-seller in `--json` as `sellers[*].defect_dropped`. Present it to the user alongside the match table, the same way `filtered` is presented above. **The rule itself is not negotiable, but a misread of the text is** — a title-sourced `rust` hit on a character or story name reads very differently from a `condition_description` note reading "rusty staple" (each entry's `condition_defects[*].source` says which).
 
 A dropped listing is **never marked seen** — like a never-verified candidate, it resurfaces on every re-scan so it stays visible if the seller edits the listing or the drop turns out to be a misread. It does **not** count toward `incomplete` or the exit code: it's a completed verdict, not a failed verification.
+
+A store's general grading policy ("grades take into account defects such as chips, tears, water damage") is not a finding (BUI-1621). A defect stated about the copy itself still drops it, even beside a boilerplate line saying the staples are attached.
 
 Plain "staining", "foxing", and "tanning" are **not** triggers, and neither is a spine split — those are `/comic:grade` calls. Most listings carry no seller-written condition note at all, so a blank/absent `defect_dropped` entry is not proof a listing is clean; the classifier also scans the title and the full item description (BUI-1471), but structural damage visible only in photos is still a job for `/comic:grade`.
 
