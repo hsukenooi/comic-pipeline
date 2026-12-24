@@ -2298,3 +2298,102 @@ def test_degraded_does_not_leak_into_next_lookup_1341():
     session.issues_list.side_effect = None
     assert client.lookup_issue("Fantastic Four", "2", 1963) is not None
     assert client.degraded is False
+
+
+# ---------------------------------------------------------------------------
+# A failed login or call is reported, never read as "no match" (BUI-1614)
+# ---------------------------------------------------------------------------
+
+def test_mokkari_accepts_a_username_and_password():
+    """mokkari 5.0 dropped this login. An installed version that lacks it
+    breaks every Metron command, so the pin must keep it out."""
+    import inspect
+
+    import mokkari
+
+    inspect.signature(mokkari.api).bind("u", "p", user_agent="locg-cli-test")
+
+
+def _reject_login(monkeypatch):
+    """mokkari 5's signature: a token, then keyword-only arguments."""
+    import mokkari
+
+    def api(api_token, *, user_agent=None):
+        raise AssertionError("unreachable: the call itself must fail")
+
+    monkeypatch.setenv("METRON_USERNAME", "u")
+    monkeypatch.setenv("METRON_PASSWORD", "p")
+    monkeypatch.setattr(mokkari, "api", api)
+
+
+def test_login_failure_raises_with_the_real_error(monkeypatch):
+    _reject_login(monkeypatch)
+    with pytest.raises(MetronCredentialError, match="Metron login failed: TypeError"):
+        MetronClient().lookup_issue("Fantastic Four", "81", 1968)
+
+
+def test_resolve_year_reports_a_login_failure(monkeypatch):
+    from locg.commands import cmd_resolve_year_lookup
+
+    _reject_login(monkeypatch)
+    result = cmd_resolve_year_lookup("Fantastic Four", "81")
+    assert "Metron login failed: TypeError" in result["error"]
+    assert "Could not unambiguously resolve" not in result["error"]
+    assert result["reason"] == "credentials"
+
+
+def _failing_client(monkeypatch, exc):
+    client, session = _make_client_with_session()
+    session.series_list.side_effect = exc
+    session.creators_list.side_effect = exc
+    monkeypatch.setattr("locg.metron.MetronClient", lambda: client)
+    return client
+
+
+def test_failed_calls_report_the_real_error(monkeypatch):
+    from locg.commands import cmd_creator_run_lookup, cmd_resolve_year_lookup
+
+    client = _failing_client(monkeypatch, AttributeError("no attribute 'series_list'"))
+
+    result = cmd_resolve_year_lookup("Fantastic Four", "81")
+    assert result["reason"] == "metron_error"
+    assert "no attribute 'series_list'" in result["error"]
+    assert "Could not unambiguously resolve" not in result["error"]
+    assert client.degraded is False
+
+    creator = cmd_creator_run_lookup("Fantastic Four", "Jack Kirby", 1)
+    assert "no attribute 'series_list'" in creator["error"]
+    assert "Could not unambiguously resolve" not in creator["error"]
+
+
+def test_rejected_password_names_the_401(monkeypatch):
+    from locg.commands import cmd_resolve_year_lookup
+
+    _failing_client(monkeypatch, _mokkari_raised(401, b"denied"))
+    result = cmd_resolve_year_lookup("Fantastic Four", "81")
+    assert "401" in result["error"]
+    assert result["reason"] == "throttled"
+
+
+def test_not_found_is_still_no_match(monkeypatch):
+    from locg.commands import cmd_resolve_year_lookup
+
+    client = _failing_client(monkeypatch, _mokkari_raised(404, b"missing"))
+    assert cmd_resolve_year_lookup("Fantastic Four", "81")["reason"] == "unresolvable"
+    assert client.last_error is None
+
+
+def test_membership_scan_keeps_an_earlier_candidates_error():
+    """A later candidate that answers must not erase an earlier failure."""
+    client, session = _make_client_with_session(series_list=[
+        _mock_series(id=1, display_name="Hulk (1968)", year_began=1968, year_end=1999),
+        _mock_series(id=2, display_name="Hulk (2008)", year_began=2008, year_end=2012),
+    ])
+    session.issues_list.side_effect = [ValueError("bad data"), []]
+    assert client.resolve_issue_by_membership("Hulk", "1") is None
+    assert client.last_error == "ValueError: bad data"
+
+    # The next call starts clean.
+    session.series_list.return_value = []
+    assert client.resolve_issue_by_membership("Hulk", "1") is None
+    assert client.last_error is None

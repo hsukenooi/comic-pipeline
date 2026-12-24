@@ -325,6 +325,7 @@ def _retry_once_on_rate_limit(func):
     @functools.wraps(func)
     def wrapper(self, *args, **kwargs):
         self.degraded = False
+        self.last_error = None
         try:
             return func(self, *args, **kwargs)
         except RateLimitError as exc:
@@ -336,12 +337,13 @@ def _retry_once_on_rate_limit(func):
             time.sleep(wait)
             try:
                 return func(self, *args, **kwargs)
-            except (RateLimitError, ApiError):
+            except (RateLimitError, ApiError) as retry_exc:
                 logger.warning(
                     "Metron still throttled/erroring in %s after rate-limit "
                     "retry; giving up", func.__name__,
                 )
                 self.degraded = True
+                self.last_error = f"{type(retry_exc).__name__}: {retry_exc}"
                 return None
         except ApiError as exc:
             # Only a genuine 5xx reaches here — see _is_server_error and the
@@ -362,18 +364,34 @@ def _retry_once_on_rate_limit(func):
             time.sleep(_SERVER_ERROR_RETRY_SLEEP)
             try:
                 return func(self, *args, **kwargs)
-            except (RateLimitError, ApiError):
+            except (RateLimitError, ApiError) as retry_exc:
                 logger.warning(
                     "Metron 5xx again in %s after retry; giving up",
                     func.__name__,
                 )
                 self.degraded = True
+                self.last_error = f"{type(retry_exc).__name__}: {retry_exc}"
                 return None
     return wrapper
 
 
+def _is_not_found(exc: BaseException) -> bool:
+    """True iff Metron answered "no such record", which is not a failure."""
+    return isinstance(exc, ApiError) and (
+        exc.__cause__ is None or _http_status_from_cause(exc) == 404
+    )
+
+
 class MetronCredentialError(RuntimeError):
     """Raised on first use when METRON_USERNAME or METRON_PASSWORD is absent."""
+
+
+class MetronLoginError(MetronCredentialError):
+    """Raised when the Metron session cannot be created (BUI-1614).
+
+    A subclass, so every caller that stops using Metron for good on missing
+    credentials does the same here: retrying cannot fix either one.
+    """
 
 
 # BUI-1342: publishers of foreign-edition reprint series that Metron lists
@@ -407,6 +425,11 @@ class MetronClient:
         # batch caller checks this to disable Metron for the rest of a batch
         # instead of retrying (and sleeping) on every remaining row.
         self.degraded = False
+        # BUI-1614: why the most recent call failed, or None if Metron
+        # answered. Lets a caller holding a None result report the real error
+        # instead of "no match". Broader than ``degraded``, which covers only
+        # transient failures.
+        self.last_error: Optional[str] = None
         # BUI-473: per-instance series-resolution cache, keyed by
         # ``(masthead-mapped series_query, coerced year)`` -> the
         # `_disambiguate_series` result for that key (a series handle, or
@@ -435,8 +458,21 @@ class MetronClient:
             )
 
         import mokkari
-        self._session = mokkari.api(username, password, user_agent="locg-cli/1.0")
+        try:
+            self._session = mokkari.api(username, password, user_agent="locg-cli/1.0")
+        except Exception as exc:
+            message = f"Metron login failed: {type(exc).__name__}: {exc}"
+            logger.error(message)
+            raise MetronLoginError(message) from exc
         return self._session
+
+    def _note_failure(self, exc: BaseException) -> None:
+        """Record why a call is about to return ``None`` (BUI-1614)."""
+        if _is_transient_error(exc):
+            self.degraded = True
+        elif _is_not_found(exc):
+            return
+        self.last_error = f"{type(exc).__name__}: {exc}"
 
     @staticmethod
     def _disambiguate_series(
@@ -628,8 +664,7 @@ class MetronClient:
             # every later issue of this series.
             if _is_server_error(exc):
                 raise
-            if _is_transient_error(exc):
-                self.degraded = True
+            self._note_failure(exc)
             logger.debug(
                 "Metron series resolution failed for %r (mapped from %r): %s",
                 metron_query, series_query, exc,
@@ -685,8 +720,7 @@ class MetronClient:
             # ApiError does NOT (it stays a silent None, same as before).
             if _is_server_error(exc):
                 raise
-            if _is_transient_error(exc):
-                self.degraded = True
+            self._note_failure(exc)
             logger.debug(
                 "Metron issue lookup failed for series id %s #%s: %s",
                 getattr(series, "id", None), issue_number, exc,
@@ -753,8 +787,7 @@ class MetronClient:
             # ApiError does NOT (it stays a silent None, same as before).
             if _is_server_error(exc):
                 raise
-            if _is_transient_error(exc):
-                self.degraded = True
+            self._note_failure(exc)
             logger.debug(
                 "Metron series search failed for %r (mapped from %r): %s",
                 metron_query, series_query, exc,
@@ -782,6 +815,8 @@ class MetronClient:
         # `throttled` classification in `cmd_resolve_year_lookup`) is correct
         # regardless of loop order or how many candidates get checked.
         degraded_any = False
+        # BUI-1614: reset per inner call for the same reason, so keep the first.
+        first_error: Optional[str] = None
         for candidate in exact_matches:
             if self.degraded:
                 # BUI-344-style guard (mirrors resolve_creator_run): the
@@ -803,10 +838,12 @@ class MetronClient:
                 break
             detail = self.issue_in_series(candidate, issue_number)
             degraded_any = degraded_any or self.degraded
+            first_error = first_error or self.last_error
             if detail is not None:
                 hits.append(detail)
 
         self.degraded = degraded_any
+        self.last_error = first_error
         if self.degraded:
             # The scan is INCOMPLETE: some exact-name candidate's
             # issue_in_series call failed before every candidate was checked
@@ -955,8 +992,7 @@ class MetronClient:
             # ApiError does NOT (it stays a silent None, same as before).
             if _is_server_error(exc):
                 raise
-            if _is_transient_error(exc):
-                self.degraded = True
+            self._note_failure(exc)
             logger.debug("Metron issue-detail lookup failed for id %s: %s", metron_id, exc)
             return None
 
@@ -1006,8 +1042,7 @@ class MetronClient:
             # ApiError does NOT (it stays a silent None, same as before).
             if _is_server_error(exc):
                 raise
-            if _is_transient_error(exc):
-                self.degraded = True
+            self._note_failure(exc)
             logger.debug("Metron issue-by-id lookup failed for id %s: %s", metron_id, exc)
             return None
 
@@ -1100,8 +1135,7 @@ class MetronClient:
             # ApiError does NOT (it stays a silent None, same as before).
             if _is_server_error(exc):
                 raise
-            if _is_transient_error(exc):
-                self.degraded = True
+            self._note_failure(exc)
             logger.debug("Metron creator lookup failed for %r: %s", name, exc)
             return None
 
@@ -1158,8 +1192,7 @@ class MetronClient:
             # ApiError does NOT (it stays a silent None, same as before).
             if _is_server_error(exc):
                 raise
-            if _is_transient_error(exc):
-                self.degraded = True
+            self._note_failure(exc)
             logger.debug(
                 "Metron creator-run candidate lookup failed (series=%s creator=%s): %s",
                 series_id, creator_id, exc,

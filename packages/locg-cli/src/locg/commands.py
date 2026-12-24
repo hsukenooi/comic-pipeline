@@ -1009,13 +1009,7 @@ def cmd_wish_list_add_creator_run(
 
     resolved = metron.resolve_creator(creator)
     if resolved is None:
-        return {
-            "error": (
-                f"Could not unambiguously resolve creator {creator!r} on Metron "
-                "(zero or multiple matches). Use the exact Metron creator name "
-                "to disambiguate (e.g. 'John Romita Jr.' vs 'John Romita')."
-            )
-        }
+        return _creator_unresolved_error(metron, creator)
 
     run = metron.resolve_creator_run(
         series_id=series_id,
@@ -1027,7 +1021,8 @@ def cmd_wish_list_add_creator_run(
         return {
             "error": (
                 f"Metron creator-run lookup failed for {resolved['name']!r} "
-                f"(id={resolved['id']}) on series_id={series_id}."
+                f"(id={resolved['id']}) on series_id={series_id}"
+                f"{f': {failure}' if (failure := _metron_failure(metron)) else '.'}"
             )
         }
 
@@ -1182,13 +1177,7 @@ def cmd_creator_run_lookup(
 
     resolved = metron.resolve_creator(creator)
     if resolved is None:
-        return {
-            "error": (
-                f"Could not unambiguously resolve creator {creator!r} on Metron "
-                "(zero or multiple matches). Use the exact Metron creator name "
-                "to disambiguate (e.g. 'John Romita Jr.' vs 'John Romita')."
-            )
-        }
+        return _creator_unresolved_error(metron, creator)
 
     run = metron.resolve_creator_run(
         series_id=series_id,
@@ -1200,7 +1189,8 @@ def cmd_creator_run_lookup(
         return {
             "error": (
                 f"Metron creator-run lookup failed for {resolved['name']!r} "
-                f"(id={resolved['id']}) on series_id={series_id}."
+                f"(id={resolved['id']}) on series_id={series_id}"
+                f"{f': {failure}' if (failure := _metron_failure(metron)) else '.'}"
             )
         }
 
@@ -1254,12 +1244,40 @@ RESOLVE_YEAR_REASON_THROTTLED = "throttled"
 RESOLVE_YEAR_REASON_UNRESOLVABLE = "unresolvable"
 RESOLVE_YEAR_REASON_CREDENTIALS = "credentials"
 RESOLVE_YEAR_REASON_INVALID_INPUT = "invalid_input"
+# BUI-1614: the call itself failed, but not in a way known to be transient (for
+# example a response mokkari could not parse). Metron never answered.
+RESOLVE_YEAR_REASON_METRON_ERROR = "metron_error"
 RESOLVE_YEAR_REASONS = (
     RESOLVE_YEAR_REASON_THROTTLED,
     RESOLVE_YEAR_REASON_UNRESOLVABLE,
     RESOLVE_YEAR_REASON_CREDENTIALS,
     RESOLVE_YEAR_REASON_INVALID_INPUT,
+    RESOLVE_YEAR_REASON_METRON_ERROR,
 )
+
+
+def _metron_failure(metron: Any) -> Optional[str]:
+    """Why ``metron``'s last call failed, or None if Metron answered (BUI-1614).
+
+    A type check, not truthiness, so a bare ``MagicMock`` stub's
+    auto-vivified attribute cannot fake a failure.
+    """
+    error = getattr(metron, "last_error", None)
+    return error if isinstance(error, str) else None
+
+
+def _creator_unresolved_error(metron: Any, creator: str) -> dict[str, Any]:
+    """The error for a creator lookup that returned None."""
+    failure = _metron_failure(metron)
+    if failure:
+        return {"error": f"Metron lookup of creator {creator!r} failed: {failure}"}
+    return {
+        "error": (
+            f"Could not unambiguously resolve creator {creator!r} on Metron "
+            "(zero or multiple matches). Use the exact Metron creator name "
+            "to disambiguate (e.g. 'John Romita Jr.' vs 'John Romita')."
+        )
+    }
 
 
 def cmd_resolve_year_lookup(series: str, issue: str) -> dict[str, Any]:
@@ -1334,14 +1352,21 @@ def cmd_resolve_year_lookup(series: str, issue: str) -> dict[str, Any]:
         return {"error": str(e), "reason": RESOLVE_YEAR_REASON_CREDENTIALS}
 
     if detail is None:
+        failure = _metron_failure(metron)
         if getattr(metron, "degraded", False) is True:
             return {
                 "error": (
                     f"Metron was throttled/unreachable while resolving {series!r} "
                     f"#{issue} (rate-limit or connection retry exhausted). This row "
                     "is NOT known-unresolvable — retry it."
+                    + (f" Last error: {failure}" if failure else "")
                 ),
                 "reason": RESOLVE_YEAR_REASON_THROTTLED,
+            }
+        if failure:
+            return {
+                "error": f"Metron lookup of {series!r} #{issue} failed: {failure}",
+                "reason": RESOLVE_YEAR_REASON_METRON_ERROR,
             }
         return {
             "error": (
