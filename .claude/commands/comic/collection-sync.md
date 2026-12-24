@@ -486,9 +486,10 @@ comics-api POST /api/comics/collection/import \
 
 Surface `added` / `updated` / `reconciled` / `auto_healed_duplicates` /
 `second_copies_credited` / `release_date_drift_merged` /
-`volume_label_merged` / `volume_label_held` / `wish_twins_merged` from the
-response — all nine are top-level summary counters already returned by the endpoint, not
-something to derive:
+`volume_label_merged` / `volume_label_held` / `wish_twins_merged` /
+`purchase_values_kept` / `wins_left_pending` from the response — all eleven are
+top-level summary counters already returned by the endpoint, not something to
+derive:
 
 - **`auto_healed_duplicates`** — pending win rows the reconciler **deleted**
   because they were confirmed duplicates of an already-owned LOCG row
@@ -521,6 +522,12 @@ something to derive:
 - **`wish_twins_merged`** — wish rows **deleted** because exactly one owned row
   has the same identity (BUI-1618). The owned row keeps its purchase details
   and copy count. The full dropped row is logged as `type=wish_twin_merged`.
+- **`purchase_values_kept`** — prices, purchase dates and stores kept because
+  the export was blank there (BUI-1619). A real value from LOCG still replaces
+  ours. Logged as `type=purchase_values_kept`.
+- **`wins_left_pending`** — wins the export does not list as owned, so LOCG has
+  not received them (BUI-1619). Nothing on them changed. After an upload this
+  should be 0; if not, name them from the warning and check the upload.
 
 **If `warnings` is non-empty, surface every entry too** — each is a plain
 human-readable string (not a structured object with separate fields),
@@ -648,7 +655,7 @@ Exported (ready): N rows  (+ M withheld needs-manual-series — see .notes.md)
 Re-import:        added=A  updated=U  reconciled=R  auto_healed_duplicates=H  second_copies_credited=C
                   manual_series_flags_cleared=F  owned_duplicate_identities=D
                   release_date_drift_merged=X  volume_label_merged=L  volume_label_held=K
-                  wish_twins_merged=T
+                  wish_twins_merged=T  purchase_values_kept=V  wins_left_pending=N
 Pending:          PENDING_BEFORE → PENDING_AFTER  (cleared ~N)
 Row count:        ROWS_BEFORE → ROWS_AFTER  (Δ = added - auto_healed_duplicates - wish_twins_merged, verified two-sided in Step 6)
 Owned twice:      D  (must be 0 — Step 6 hard-stops otherwise)

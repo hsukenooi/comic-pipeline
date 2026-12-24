@@ -5326,3 +5326,132 @@ def test_wish_row_that_is_not_a_clear_twin_is_kept(tmp_path, wish, win):
     )
     assert result["wish_twins_merged"] == 0
     assert len(rows) == 3
+
+
+# ---------------------------------------------------------------------------
+# BUI-1619: the export's blanks erased what was paid for a book
+# ---------------------------------------------------------------------------
+
+_PURCHASE = {"price_paid": 12.5, "date_purchased": "2026-12-20", "purchase_store": "eBay"}
+
+
+def _purchase(row: dict[str, Any]) -> dict[str, Any]:
+    return {field: row[field] for field in _PURCHASE}
+
+
+@pytest.mark.parametrize("wished", [0, 1])
+@pytest.mark.parametrize("flags", [
+    {}, {"needs_manual_variant": True}, {"needs_manual_series_canonical": True},
+])
+def test_win_the_export_does_not_own_is_left_alone(tmp_path, wished, flags):
+    """Live case 1: no wish row in the store, and the export only wishes it."""
+    win = _won_green_lantern(**flags)
+    rows, result = _import_over(
+        tmp_path, [win], [{**_GL, "in_collection": 0, "in_wish_list": wished}]
+    )
+    assert rows == [win], "still pending, still owned, not wished, nothing blanked"
+    assert result["wins_left_pending"] == 1
+    assert (result["updated"], result["reconciled"]) == (0, 0)
+    assert any("BUI-1619" in w and _GL["full_title"] in w for w in result["warnings"])
+
+
+def test_win_left_pending_reconciles_once_locg_owns_it(tmp_path):
+    from locg.collection_io import import_xlsx
+
+    cache = make_cache(tmp_path)
+
+    def seed(payload):
+        payload["comics"] = [_won_green_lantern()]
+
+    cache.apply(seed, command="seed")
+    # The wish carries LOCG's own date, so it cannot match the win exactly.
+    for name, owned in (("before", 0), ("after", 1)):
+        path = tmp_path / f"{name}.xlsx"
+        _build_export_xlsx(path, [{
+            **_GL, "release_date": "2025-04-09",
+            "in_collection": owned, "in_wish_list": 1 - owned,
+        }])
+        result = import_xlsx(path, cache)
+        if name == "before":
+            assert result["wins_left_pending"] == 1
+            assert result["added"] == 1, "the wish is kept as its own row"
+    assert result["wins_left_pending"] == 0
+    [row] = cache.load()["comics"]
+    assert (row["in_collection"], row["in_wish_list"]) == (1, 0)
+    assert _purchase(row) == _PURCHASE
+    assert row["pushed_to_locg_at"]
+
+
+def test_a_wish_for_another_cover_does_not_rename_a_pending_win(tmp_path):
+    win = _won_green_lantern()
+    variant = {**_GL, "full_title": "Absolute Green Lantern #1 Foil Variant"}
+    rows, result = _import_over(
+        tmp_path, [win], [{**variant, "in_collection": 0, "in_wish_list": 1}]
+    )
+    assert rows[0] == win
+    assert result["added"] == 1
+    assert rows[1]["full_title"] == variant["full_title"]
+
+
+# Text is how a real export cell arrives, so "0.00" has to read as blank too.
+@pytest.mark.parametrize("exported", [None, 0, "0.00", ""])
+@pytest.mark.parametrize("synced", [False, True])
+def test_blank_export_values_never_erase_a_purchase(tmp_path, exported, synced):
+    """Live case 2: Odin #1 came back owned with no price."""
+    stored = _won_green_lantern()
+    if synced:
+        stored.update(source="locg_export", pushed_to_locg_at="2026-12-21T00:00:00.000000Z")
+    rows, result = _import_over(
+        tmp_path, [stored], [{**_GL, "in_collection": 1, "price_paid": exported}]
+    )
+    assert _purchase(rows[0]) == _PURCHASE
+    assert result["purchase_values_kept"] == 3
+    assert result["updated"] == 1
+    assert rows[0]["pushed_to_locg_at"]
+    [record] = [r for r in _audit_records(tmp_path) if r["type"] == "purchase_values_kept"]
+    assert record["details"]["kept"] == _PURCHASE
+
+
+def test_real_export_values_still_replace_ours(tmp_path):
+    rows, result = _import_over(
+        tmp_path, [_won_green_lantern()],
+        [{**_GL, "in_collection": 1, "price_paid": "9.99", "date_purchased": "2026-12-22"}],
+    )
+    assert (rows[0]["price_paid"], rows[0]["date_purchased"]) == ("9.99", "2026-12-22")
+    assert result["purchase_values_kept"] == 1, "only the store was blank"
+
+
+def test_blank_export_values_are_kept_through_rename_and_date_drift(tmp_path):
+    synced = {"source": "locg_export", "pushed_to_locg_at": "2026-12-21T00:00:00.000000Z"}
+    second = {"full_title": "Absolute Green Lantern #2", "release_date": "2025-05-07"}
+    rows, result = _import_over(
+        tmp_path,
+        [_won_green_lantern(**synced), _won_green_lantern(**synced, **second)],
+        [
+            {**_GL, "full_title": "Absolute Green Lantern #1 Cover A"},
+            {**_GL, **second, "release_date": "2025-05-14"},
+        ],
+    )
+    assert result["added"] == 0
+    assert [_purchase(r) for r in rows] == [_PURCHASE, _PURCHASE]
+
+
+def test_healed_win_price_replaces_a_zero_on_the_kept_row(tmp_path):
+    """BUI-462's carry read LOCG's 0.00 as a price and dropped the real one."""
+    wish = _wished_green_lantern(release_date="2025-04-09")
+    rows, result = _import_over(
+        tmp_path, [wish, _won_green_lantern()],
+        [{**_GL, "release_date": "2025-04-09", "in_collection": 1, "price_paid": "0.00"}],
+    )
+    assert result["auto_healed_duplicates"] == 1
+    assert _purchase(rows[0]) == _PURCHASE
+
+
+@pytest.mark.parametrize("synced, copies", [(False, 2), (True, 1)])
+def test_copy_count_only_falls_on_a_book_locg_already_had(tmp_path, synced, copies):
+    """The CSV uploads every win as one copy, so the first 1 back is our own."""
+    stored = _won_green_lantern(in_collection=2)
+    if synced:
+        stored["pushed_to_locg_at"] = "2026-12-21T00:00:00.000000Z"
+    rows, _ = _import_over(tmp_path, [stored], [{**_GL, "in_collection": 1}])
+    assert rows[0]["in_collection"] == copies
