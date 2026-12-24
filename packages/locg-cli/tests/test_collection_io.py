@@ -5033,3 +5033,160 @@ def test_rekey_sweep_resolves_the_live_three_row_group():
     assert survivor["price_paid"] == 32.00
     assert survivor["in_collection"] == 1, "the purchase must survive the merge"
     assert identity_collision_groups(payload["comics"]) == {}
+
+
+# ---------------------------------------------------------------------------
+# BUI-1617: LOCG added "(Vol. 1)" to a series name and 12 owned books doubled
+# ---------------------------------------------------------------------------
+
+MOON_KNIGHT = "Marc Spector: Moon Knight (1989 - 1994)"
+MOON_KNIGHT_V1 = "Marc Spector: Moon Knight (Vol. 1) (1989 - 1994)"
+MOON_KNIGHT_V2 = "Marc Spector: Moon Knight (Vol. 2) (1989 - 1994)"
+
+
+def _moon_knight(series: str, issue: int = 1, **overrides: Any) -> dict[str, Any]:
+    return {
+        "publisher": "Marvel Comics", "series": series,
+        "full_title": f"Marc Spector: Moon Knight #{issue}",
+        "release_date": f"1989-{issue:02d}-11", **overrides,
+    }
+
+
+def _import_twice(tmp_path, first, second):
+    """Import ``first``, then ``second``. Returns (cache, second's summary)."""
+    from locg.collection_io import import_xlsx
+
+    cache = make_cache(tmp_path)
+    for name, rows in (("first", first), ("second", second)):
+        path = tmp_path / f"{name}.xlsx"
+        _build_export_xlsx(path, rows)
+        result = import_xlsx(path, cache)
+    return cache, result
+
+
+def _series_names(cache) -> list[str]:
+    return sorted(r["series_name"] for r in cache.load()["comics"])
+
+
+@pytest.mark.parametrize("before, after", [
+    (MOON_KNIGHT, MOON_KNIGHT_V1),
+    (MOON_KNIGHT_V1, MOON_KNIGHT),
+    # The end year may be relabeled in the same export.
+    ("Marc Spector: Moon Knight (1989 - Present)", MOON_KNIGHT_V1),
+])
+def test_volume_label_change_updates_in_place(tmp_path, before, after):
+    """The live case, in both directions: same rows, no twins, counts kept."""
+    from locg.collection_io import import_xlsx
+
+    copies = {1: 1, 2: 2, 3: 1}
+    cache, result = _import_twice(
+        tmp_path,
+        [_moon_knight(before, n, in_collection=c) for n, c in copies.items()],
+        [_moon_knight(after, n, in_collection=c) for n, c in copies.items()],
+    )
+    assert (result["added"], result["updated"]) == (0, 3)
+    assert result["volume_label_merged"] == 3
+    assert result["volume_label_held"] == 0
+    assert result["owned_duplicate_identities"] == 0
+    rows = cache.load()["comics"]
+    assert {r["series_name"] for r in rows} == {after}
+    assert [r["in_collection"] for r in rows] == list(copies.values())
+
+    # The rows now match exactly, so a repeat changes nothing.
+    repeat = import_xlsx(tmp_path / "second.xlsx", cache)
+    assert (repeat["added"], repeat["volume_label_merged"]) == (0, 0)
+
+
+def test_two_different_volume_labels_never_merge(tmp_path):
+    cache, result = _import_twice(
+        tmp_path, [_moon_knight(MOON_KNIGHT_V1)], [_moon_knight(MOON_KNIGHT_V2)],
+    )
+    assert _series_names(cache) == [MOON_KNIGHT_V1, MOON_KNIGHT_V2]
+    assert (result["volume_label_merged"], result["volume_label_held"]) == (0, 1)
+    assert any("BUI-1617" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("change", [
+    {"publisher": "Panini Comics"},
+    {"full_title": "Marc Spector: Moon Knight #1 2nd Printing"},
+    {"release_date": "1989-02-11"},
+    {"series": "Marc Spector: Moon Knight (Vol. 1) (1990 - 1994)"},
+    {"series": "Moon Knight (Vol. 1) (1989 - 1994)"},
+])
+def test_label_change_plus_any_other_difference_stays_apart(tmp_path, change):
+    cache, result = _import_twice(
+        tmp_path, [_moon_knight(MOON_KNIGHT)], [{**_moon_knight(MOON_KNIGHT_V1), **change}],
+    )
+    assert result["added"] == 1
+    assert result["volume_label_merged"] == 0
+    assert len(cache.load()["comics"]) == 2
+
+
+@pytest.mark.parametrize("missing, label", [
+    ({"publisher": ""}, "(Vol. 1) (1989 - 1994)"),
+    ({"release_date": ""}, "(Vol. 1) (1989 - 1994)"),
+    ({"series": "Marc Spector: Moon Knight"}, "(Vol. 1)"),
+])
+def test_a_missing_field_is_not_agreement(tmp_path, missing, label):
+    before = {**_moon_knight(MOON_KNIGHT), **missing}
+    after = {**before, "series": f"Marc Spector: Moon Knight {label}"}
+    cache, result = _import_twice(tmp_path, [before], [after])
+    assert result["volume_label_merged"] == 0
+    assert len(cache.load()["comics"]) == 2
+
+
+@pytest.mark.parametrize("first, second, held", [
+    # Two stored volumes could be the unlabeled one.
+    ([MOON_KNIGHT_V1, MOON_KNIGHT_V2], [MOON_KNIGHT], 1),
+    # The stored row could be either exported volume.
+    ([MOON_KNIGHT], [MOON_KNIGHT_V1, MOON_KNIGHT_V2], 2),
+    # Vol. 1 matching itself does not prove the unlabeled row is Vol. 2.
+    ([MOON_KNIGHT_V1, MOON_KNIGHT_V2], [MOON_KNIGHT_V1, MOON_KNIGHT], 1),
+    ([MOON_KNIGHT_V1, MOON_KNIGHT], [MOON_KNIGHT_V1, MOON_KNIGHT_V2], 1),
+    # LOCG lists both, so they are two books there.
+    ([MOON_KNIGHT], [MOON_KNIGHT, MOON_KNIGHT_V1], 1),
+])
+def test_ambiguous_volume_label_is_held_and_reported(tmp_path, first, second, held):
+    cache, result = _import_twice(
+        tmp_path,
+        [_moon_knight(name) for name in first],
+        [_moon_knight(name) for name in second],
+    )
+    assert result["volume_label_merged"] == 0
+    assert result["volume_label_held"] == held
+    assert _series_names(cache) == sorted({*first, *second}), "no row picked, none lost"
+    assert result["owned_duplicate_identities"] == 1, "the sync must stop on it"
+    records = [r for r in _audit_records(tmp_path) if r["type"] == "volume_label_held"]
+    assert len(records) == held
+
+
+def test_relabel_lets_a_duplicate_win_heal_onto_the_owned_row(tmp_path):
+    """The rename runs before Phase 1, whose duplicate guard finds the owned
+    row by its exact identity. After it, the win would become a second row."""
+    from locg.collection_io import import_xlsx
+
+    cache = make_cache(tmp_path)
+    owned = _make_export_row(
+        publisher="Marvel Comics", series=MOON_KNIGHT,
+        full_title="Marc Spector: Moon Knight #1", release_date="1989-01-11",
+        in_collection=1, in_wish_list=0,
+    )
+    win = make_agent_win_row(
+        publisher="Marvel Comics", series="Marc Spector: Moon Knight (Vol. 1) (1989 - 1994)",
+        full_title="Marc Spector: Moon Knight #1", release_date="1989-03-01",
+    )
+
+    def seed(payload):
+        payload["comics"] = [owned, win]
+
+    cache.apply(seed, command="seed")
+    path = tmp_path / "export.xlsx"
+    _build_export_xlsx(path, [_moon_knight(MOON_KNIGHT_V1)])
+    result = import_xlsx(path, cache)
+
+    assert result["volume_label_merged"] == 1
+    assert result["auto_healed_duplicates"] == 1
+    assert result["owned_duplicate_identities"] == 0
+    rows = cache.load()["comics"]
+    assert len(rows) == 1
+    assert rows[0]["in_collection"] == 2, "the win is a second copy (BUI-470)"
