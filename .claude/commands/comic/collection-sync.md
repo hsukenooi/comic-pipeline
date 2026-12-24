@@ -551,6 +551,12 @@ derive:
   Advisory. Ask the operator whether each is a second book. If it is one book,
   link it as below.
 
+Also read `wish_cleanup` (BUI-1624), which covers wishes for books this import
+first marked as owned. `removed` were taken off the wish list, `would_remove`
+would have been but the setting is off, and `review` are looser matches that
+need Hsu Ken's decision. An `error` means the wish list was not checked. It is
+absent on a store's first import.
+
 **If `warnings` is non-empty, surface every entry too** — each is a plain
 human-readable string (not a structured object with separate fields),
 covering both the BUI-412 `null_release_date_owned` data-quality notice and
@@ -685,7 +691,7 @@ Owned twice:      D  (must be 0 — Step 6 hard-stops otherwise)
 Owned twice (cross-edition): E  (advisory only — never blocks; must not RISE)
 Identity collisions: I  (advisory only — never blocks; identity tuples held by
                   >1 row, all rows not just owned; remedy is the re-key sweep)
-Wish-list:        unchanged (local-only adds preserved)
+Wish-list:        removed=R2  would_remove=R3  review=R4  (from wish_cleanup; name each book. Local-only adds are kept)
 Warnings:         W warning(s) from the re-import (see below) — or "none"
 ```
 
