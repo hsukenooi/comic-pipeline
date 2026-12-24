@@ -73,14 +73,16 @@ def test_pre_bui1449_table_gains_drop_columns_and_keeps_rows(tmp_path):
     create_tables(conn)
     upsert_slab_alerts(conn, [_copy()])
     # Rebuild the table in its BUI-1419 shape, without the three drop columns.
-    for col in ("dropped_reason", "dropped_at", "dropped_price", "alerted_max_bid"):
+    for col in ("dropped_reason", "dropped_at", "dropped_price", "alerted_max_bid",
+                "final_price", "final_checked_at"):
         conn.execute(f"ALTER TABLE slab_alerts DROP COLUMN {col}")
     conn.commit()
     assert "dropped_price" not in {r[1] for r in conn.execute("PRAGMA table_info(slab_alerts)")}
     create_tables(conn)
     create_tables(conn)  # idempotent
     cols = {r[1] for r in conn.execute("PRAGMA table_info(slab_alerts)")}
-    assert {"dropped_reason", "dropped_at", "dropped_price", "alerted_max_bid"} <= cols
+    assert {"dropped_reason", "dropped_at", "dropped_price", "alerted_max_bid",
+            "final_price", "final_checked_at"} <= cols
     (row,) = list_slab_alerts(conn)
     assert row["item_id"] == "123456789012" and row["dropped_reason"] is None
     assert row["alerted_max_bid"] is None  # an alert sent before BUI-1562
@@ -190,3 +192,24 @@ def test_routes_alerted_max_bid(api):
     assert post(price=850.0) == 200 and stored() == 402  # an observation keeps it
     assert post(alerted_max_bid=None) == 200 and stored() is None
     assert post(alerted_max_bid=401.6) == 422 and post(alerted_max_bid=0) == 422
+
+
+def test_routes_final_price_and_ended_below_max(api):
+    """BUI-1563: a price under the max bid is True, a tie or more False,
+    and an unknown price or max bid null."""
+    def post(**kw):
+        return api.post("/api/comics/slab-alerts", json={"copies": [
+            {"item_id": "123456789012", **kw}]}).status_code
+
+    def stored():
+        (row,) = api.get("/api/comics/slab-alerts").json()["copies"]
+        return row["final_price"], row["ended_below_max"]
+    assert post(**_copy()) == 200 and stored() == (None, None)
+    at = "2026-12-24T01:00:00+00:00"
+    assert post(final_price=300.5, final_checked_at=at) == 200
+    assert stored() == (300.5, None)  # a Buy It Now alert has no max bid
+    assert post(alerted_max_bid=402) == 200 and stored() == (300.5, True)
+    assert post(final_price=402) == 200 and stored() == (402.0, False)
+    assert post(price=850.0) == 200 and stored() == (402.0, False)
+    assert post(final_price=None, final_checked_at=at) == 200 and stored() == (None, None)
+    assert post(final_price=0) == 422 and post(final_checked_at="today") == 422
