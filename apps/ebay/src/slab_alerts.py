@@ -46,6 +46,12 @@ One scan, run every 12 hours by `com.comics.slab-alerts`:
      change without a price change). A failed
      getItem is transient and is never stamped.
 
+  11. Final prices (BUI-1563). After the alerts, `slab_finals.record_finals`
+     stores what each alerted auction that has ended sold for. One PAID
+     sold-comps.com request per auction, then Browse. The summary counts
+     `final_known` and `ended_below_max`. It never changes an alert, and a
+     failure here is a stderr warning, not a failed scan.
+
 Every copy seen is logged on the server (`POST /api/comics/slab-alerts`):
 first and last seen, and ended when a complete search no longer finds it.
 A copy's alert state is written only after Telegram accepts its message, so
@@ -68,6 +74,9 @@ Env:
     SLAB_ALERT_MAX_ITEM_FETCHES  default 40 (Browse getItem calls per scan)
     SLAB_ALERT_DROP_TTL_DAYS     default 7 (how long a remembered drop skips the
                                  copy at an unchanged price)
+    SLAB_ALERT_MAX_FINAL_LOOKUPS default 10 (ended auctions looked up per scan,
+                                 one paid sold-comps.com request each; 0 = no
+                                 paid requests, Browse only)
     SLAB_ALERT_STATE_FILE        default ~/.comics-server/slab-alerts-state.json
     SLAB_ALERT_READ_BUTTONS      default 1. 0 = send-only: no act/pass
                                  buttons, and `ebay-slab-buttons` reads nothing
@@ -96,6 +105,7 @@ import requests
 
 import slab_checks
 import slab_deals
+import slab_finals
 from comic_identity import slab_edition_reason
 from seller_scan import _server_base
 
@@ -104,6 +114,7 @@ DEFAULT_TAX_RATE = 0.08
 DEFAULT_SHIPPING = 15.0
 DEFAULT_MAX_ITEM_FETCHES = 40
 DEFAULT_DROP_TTL_DAYS = 7.0
+DEFAULT_MAX_FINAL_LOOKUPS = 10
 MAX_PER_SCAN = 15  # one message per copy
 LAST_DAY = timedelta(hours=24)
 ALERT_CONFIDENCE = {"MEDIUM", "MEDIUM-HIGH", "HIGH"}
@@ -156,6 +167,8 @@ def config() -> dict[str, float]:
                                            DEFAULT_MAX_ITEM_FETCHES, 0, 10000)),
         "drop_ttl_days": _env_float("SLAB_ALERT_DROP_TTL_DAYS", DEFAULT_DROP_TTL_DAYS,
                                     0.0, 365.0),
+        "max_final_lookups": int(_env_float("SLAB_ALERT_MAX_FINAL_LOOKUPS",
+                                            DEFAULT_MAX_FINAL_LOOKUPS, 0, 1000)),
     }
 
 
@@ -741,6 +754,19 @@ def _default_fetch():
     return lambda item_id: fetch_item(item_id, token, base_url)
 
 
+def _finals(base: str, prev_rows: dict[str, dict], now: datetime, cfg: dict,
+            *, dry_run: bool) -> dict[str, int]:
+    """Step 11. The alerts are out already, so nothing here may fail the scan."""
+    try:
+        return slab_finals.record_finals(
+            list(prev_rows.values()), now, max_lookups=cfg["max_final_lookups"],
+            dry_run=dry_run,
+            post=lambda copies: _post(base, "/api/comics/slab-alerts", {"copies": copies}))
+    except Exception as e:  # noqa: BLE001
+        print(f"warning: final prices not recorded: {type(e).__name__}: {e}", file=sys.stderr)
+        return {"final_known": 0, "ended_below_max": 0}
+
+
 def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = None,
          search=slab_deals.search_listings, fetch=None, fmv=run_fmv,
          out=print) -> dict:
@@ -803,6 +829,7 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
     if dry_run:
         out("\n\n".join(m["text"] for _, m in messages)
             or "No copies qualify; no message would be sent.")
+        summary.update(_finals(base, prev_rows, now, cfg, dry_run=True))
         out(json.dumps(summary))
         return summary
     if observations:
@@ -828,6 +855,7 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
         drops = [d for d in drops if d["item_id"] not in sent]
         if drops:
             _post(base, "/api/comics/slab-alerts", {"copies": drops})
+    summary.update(_finals(base, prev_rows, now, cfg, dry_run=False))
     out(json.dumps(summary))
     return summary
 
@@ -841,6 +869,7 @@ def main(argv: list[str] | None = None) -> None:
         epilog="Env: SLAB_ALERT_MARGIN (0.10), SLAB_ALERT_TAX_RATE (0.08), "
                "SLAB_ALERT_DEFAULT_SHIPPING (15), SLAB_ALERT_MAX_BOOKS (0 = all), "
                "SLAB_ALERT_MAX_ITEM_FETCHES (40), SLAB_ALERT_DROP_TTL_DAYS (7), "
+               "SLAB_ALERT_MAX_FINAL_LOOKUPS (10), "
                "SLAB_ALERT_STATE_FILE, "
                "TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID.")
     p.add_argument("--dry-run", action="store_true",

@@ -64,11 +64,13 @@ class SlabAlertIn(BaseModel):
     dropped_at: str | None = Field(default=None, max_length=40)
     dropped_price: float | None = Field(default=None, ge=0)
     alerted_max_bid: int | None = Field(default=None, ge=1)
+    final_price: float | None = Field(default=None, gt=0)
+    final_checked_at: str | None = Field(default=None, max_length=40)
 
     _item = field_validator("item_id")(_check_item_id)
     _ts = field_validator(
         "end_date", "first_seen_at", "last_seen_at", "ended_at", "last_alerted_at",
-        "dropped_at",
+        "dropped_at", "final_checked_at",
     )(_check_iso)
 
 
@@ -110,7 +112,8 @@ async def api_list_slab_alerts(
     alerted: bool = False,
 ) -> dict[str, Any]:
     """Copies newest first. `?comic_id=`, `?open=true` (not ended), and
-    `?alerted=true` (alerted at least once) filter."""
+    `?alerted=true` (alerted at least once) filter. Each copy carries the
+    derived `ended_below_max` (BUI-1563), null until its final price is known."""
     rows = list_slab_alerts(
         request.app.state.db, comic_id=comic_id, open_only=open, alerted_only=alerted
     )

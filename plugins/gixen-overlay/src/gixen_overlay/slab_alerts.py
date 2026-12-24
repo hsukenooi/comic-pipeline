@@ -23,6 +23,10 @@ dashboard reads:
   Snipe button showed. `ebay-slab-buttons` bids exactly this and never
   recomputes it. NULL means no snipe: a Buy It Now copy, or an alert sent
   before the column existed.
+* `final_price` and `final_checked_at` (BUI-1563) are what an alerted auction
+  sold for and when the scan last looked. A null price with a check time means
+  no source had one. `list_slab_alerts` derives `ended_below_max` from
+  `final_price` and `alerted_max_bid`.
 * `rating` (`act` / `pass`) and `rated_at` come from the Telegram buttons.
 
 Upsert semantics: only the keys a client sends change. Nothing here bids,
@@ -43,7 +47,7 @@ UPSERT_FIELDS = (
     "shipping", "expected", "market", "confidence", "end_date", "last_seen_at",
     "ended_at", "last_alerted_at", "alerted_expected", "alerted_best_offer",
     "alerted_last_day", "dropped_reason", "dropped_at", "dropped_price",
-    "alerted_max_bid",
+    "alerted_max_bid", "final_price", "final_checked_at",
 )
 _BOOL_FIELDS = ("best_offer", "alerted_best_offer", "alerted_last_day")
 
@@ -83,6 +87,8 @@ def create_slab_alert_tables(conn: sqlite3.Connection) -> None:
             dropped_at         TEXT,
             dropped_price      REAL,
             alerted_max_bid    INTEGER,
+            final_price        REAL,
+            final_checked_at   TEXT,
             created_at         TEXT NOT NULL,
             updated_at         TEXT NOT NULL
         )
@@ -90,10 +96,11 @@ def create_slab_alert_tables(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_slab_alerts_comic ON slab_alerts(comic_id)"
     )
-    # BUI-1449, BUI-1562: additive columns for a table created before they existed.
+    # BUI-1449, BUI-1562, BUI-1563: additive columns for a table created before they existed.
     have = {r[1] for r in conn.execute("PRAGMA table_info(slab_alerts)")}
     for col, typ in (("dropped_reason", "TEXT"), ("dropped_at", "TEXT"),
-                     ("dropped_price", "REAL"), ("alerted_max_bid", "INTEGER")):
+                     ("dropped_price", "REAL"), ("alerted_max_bid", "INTEGER"),
+                     ("final_price", "REAL"), ("final_checked_at", "TEXT")):
         if col not in have:
             conn.execute(f"ALTER TABLE slab_alerts ADD COLUMN {col} {typ}")
 
@@ -173,7 +180,11 @@ def list_slab_alerts(
     open_only: bool = False,
     alerted_only: bool = False,
 ) -> list[dict[str, Any]]:
-    sql = "SELECT * FROM slab_alerts"
+    """Stored rows plus `ended_below_max`: whether the auction sold under the
+    alert's max bid, null when either number is unknown. A tie is False: eBay
+    gives it to the earlier bidder."""
+    sql = ("SELECT *, final_price < alerted_max_bid AS ended_below_max "
+           "FROM slab_alerts")
     where: list[str] = []
     params: list[Any] = []
     if comic_id is not None:
@@ -188,4 +199,8 @@ def list_slab_alerts(
     sql += " ORDER BY first_seen_at DESC, id DESC"
     cur = conn.cursor()
     cur.row_factory = sqlite3.Row
-    return [dict(r) for r in cur.execute(sql, params).fetchall()]
+    rows = [dict(r) for r in cur.execute(sql, params).fetchall()]
+    for r in rows:
+        if r["ended_below_max"] is not None:
+            r["ended_below_max"] = bool(r["ended_below_max"])
+    return rows

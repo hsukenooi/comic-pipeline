@@ -1984,6 +1984,23 @@ def _parse_shipping(item: dict) -> float | None:
     return value if 0 <= value <= 10000 else None
 
 
+def fetch_sold_item(item_id: str, api_key: str) -> float | None:
+    """The USD sale price of one eBay listing, by item id, else None (BUI-1563).
+
+    One paid sold-comps.com request with the item id as the keyword. Whether the
+    provider finds a listing that way is not verified live, so only a row whose
+    own item id matches counts; anything else it returns is ignored. A
+    best-offer sale is None: its `soldPrice` is the list price (BUI-1222).
+    Cached for an hour only, since a sale can appear after the first look.
+    """
+    data, _hit, _at = fetch_sold_comps(item_id, api_key, ttl_sec=3600)
+    for item in data.get("items") or []:
+        comp = parse_comp_sold_comps(item)
+        if comp and comp["product_id"] == item_id and not comp["best_offer"]:
+            return comp["price"]
+    return None
+
+
 def _is_non_usd_sold_comps_item(item: dict) -> bool:
     """BUI-678: sold-comps.com counterpart of `_is_non_usd_serpapi_result` —
     True when a raw item is the specific shape `parse_comp_sold_comps()`
