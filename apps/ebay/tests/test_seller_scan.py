@@ -4389,6 +4389,28 @@ class TestEraMismatchReleaseYear:
 
     _ASM_V1 = "The Amazing Spider-Man (Vol. 1) (1963 - 1998)"
 
+    # ── The year the series began (BUI-1635) ─────────────────────────────────
+
+    _DD = ("Daredevil #16", "Daredevil (Vol. 1) (1964 - 1998)")
+    _FF = ("Fantastic Four #53", "Fantastic Four (Vol. 1) (1961 - 1996)")
+
+    @pytest.mark.parametrize("title,wish,rejected", [
+        ("Marvel Comics Daredevil #16 (1964) Stan Lee Silver Age Daredevil", _DD, False),
+        ("Fantastic Four #53 (1961 Series) - Marvel Comics", _FF, False),
+        # Any other year inside the run is still a mismatch, even one year off.
+        ("Daredevil #16 (1970)", _DD, True),
+        ("Fantastic Four #53 (1962)", _FF, True),
+        # Another volume's first year, and a volume that contradicts the year.
+        ("Daredevil #16 (1998)", _DD, True),
+        ("Daredevil Vol 2 #16 (1964)", _DD, True),
+    ])
+    def test_series_start_year_is_not_a_mismatch(self, title, wish, rejected):
+        name, series = wish
+        assert seller_scan.era_mismatch(title, series, "1966") is rejected
+        items = seller_scan.prepare_wish_items(
+            [{"name": name, "series_name": series, "year": "1966"}])
+        assert (seller_scan.match_listing_accepted(title, items)[0] is None) is rejected
+
     # ── Headline regression: Vol.1-end vs Vol.2-relaunch boundary ────────────
 
     def test_asm_1999_vol2_relaunch_rejected_for_1963_wish(self):

@@ -342,6 +342,8 @@ def era_mismatch(
            the range check: a 1999 listing for ASM Vol. 1 is rejected when the
            wished issue has release_year=1963 (iy±1=[1962,1964] excludes 1999),
            even though 1999=end+1 was within the series-range tolerance band.
+           The year the series began is accepted too (BUI-1635): "Daredevil #16
+           (1964)" is the 1966 book, cited by its series.
 
          - Signal 1-fallback (existing BUI-226 behavior): if ``release_year``
            is absent or unparseable, compare against the series year range with
@@ -373,8 +375,10 @@ def era_mismatch(
                 pass
 
         if iy is not None:
-            # Per-issue year available: reject if NONE of the title years are within ±1.
-            if not any(iy - 1 <= yr <= iy + 1 for yr in yrs):
+            # Per-issue year available: reject if NONE of the title years are within
+            # ±1. Sellers also cite the year the wish's series began (BUI-1635).
+            began = (series_year_range(series_name) or (None,))[0]
+            if not any(iy - 1 <= yr <= iy + 1 or yr == began for yr in yrs):
                 return True
         else:
             # No per-issue year: fall back to series-range check (BUI-226).
