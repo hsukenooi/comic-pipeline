@@ -131,9 +131,23 @@ comics-api GET "/api/comics/accuracy?include_rows=true" || exit 1
   `by_prepost_bui528.post_bui_528` of an earlier run, not its `overall`** —
   `overall` still blends in whatever pre-fix bands remain on file.
 
+- **`target`** and **`priced_auctions`** (BUI-1638) — the live test: every raw
+  auction `comic-fmv` priced, bid on or not, scored with the same metrics
+  against its final price. `scored.meets_target` is true when 45% to 55% of
+  prices land in range at a median width of 30% or less. `refused_pct` is the
+  share of priced auctions given no range. `waiting` auctions have no final
+  price yet. An `overdue` count above zero that keeps growing means the daily
+  `ebay-slab-alerts` scan, which collects final prices, is not running.
+  `lots_left_out` counts listings with several books. With
+  `include_rows=true`, `priced_auctions.rows` holds one row per listing.
+
 ## Present the results
 
-Render five tables:
+Lead with the target line: `priced_auctions.scored` in range, above, below,
+median width, and `refused_pct`, beside the 50% and 30% targets, with `n`. Say
+the count is too small to judge while `n` is under 50.
+
+Then render five tables:
 
 1. **Overall** — the top-level metrics, one row.
 2. **By status** — `overall.by_status.WON` and `overall.by_status.LOST` side

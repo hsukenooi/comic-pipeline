@@ -753,6 +753,9 @@ def create_tables(conn: sqlite3.Connection) -> None:
     create_purchase_tables(conn)
     # BUI-1419: the slab-alert seen-set and Act/Pass ratings. Standalone.
     _migrate_add_slab_alerts_table(conn)
+    # BUI-1638: additive, CREATE IF NOT EXISTS only.
+    from gixen_overlay.priced_auctions import create_priced_auction_tables
+    create_priced_auction_tables(conn)
 
 
 def _migrate_add_slab_alerts_table(conn: sqlite3.Connection) -> None:
@@ -5450,7 +5453,13 @@ def fmv_accuracy_report(
     `unknown` (no usable timestamp — reported explicitly, never dropped) —
     lets a reader compare only post-fix runs against each other instead of
     against a baseline still carrying pre-fix bands.
+
+    **`target` and `priced_auctions` (BUI-1638):** the 50% in range at 30%
+    width target, and the same metrics over every raw auction `comic-fmv`
+    priced, bid on or not. See `priced_auctions.priced_auction_report`.
     """
+    from gixen_overlay.priced_auctions import TARGET, priced_auction_report
+
     all_rows = _fmv_accuracy_rows(conn, days=days)
 
     band_source_counts: dict[str, int] = {}
@@ -5486,6 +5495,9 @@ def fmv_accuracy_report(
         "in_force_source_counts": in_force_source_counts,
         "by_width_bucket": _fmv_accuracy_split_by_width(all_rows),
         "by_prepost_bui528": _fmv_accuracy_split_by_prepost_bui528(all_rows),
+        "target": dict(TARGET),
+        "priced_auctions": priced_auction_report(
+            conn, _fmv_accuracy_metrics, days=days, include_rows=include_rows),
     }
     if include_rows:
         result["rows"] = [

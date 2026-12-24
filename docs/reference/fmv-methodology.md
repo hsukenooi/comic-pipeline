@@ -360,7 +360,7 @@ A curated price is one set or approved outside the tool. The stored values keep 
 
 ## How we check the method
 
-- `/comic:accuracy-report` scores each resolved auction's final price against the band it was bid against.
+- `/comic:accuracy-report` scores each resolved auction's final price against the band it was bid against. Its `priced_auctions` section does the same for every raw auction priced, bid on or not. `comic-fmv` logs each range (`POST /api/comics/priced-auctions`), and the daily `ebay-slab-alerts` scan stores the final price from free eBay lookups (BUI-1638).
 - `/comic:calibration-report` ranks books whose FMV looks too low, based on wins above `fmv_high`.
 
 Proposed changes to the method are backtested against resolved auctions before they ship. The width floor, the ceiling cap, and the slab tiers each went through this process. Rejected ideas and their measurements are recorded in `docs/audit/` and the Linear tickets cited in the math spec.

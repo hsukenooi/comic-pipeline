@@ -53,6 +53,11 @@ One scan, run every 12 hours by `com.comics.slab-alerts`:
      `final_known` and `ended_below_max`. It never changes an alert, and a
      failure here is a stderr warning, not a failed scan.
 
+  12. Priced auctions (BUI-1638). `priced_finals.collect` stores the end time
+     and final price of every auction `comic-fmv` priced, raw books included,
+     from free eBay lookups. It runs here because this scan is daily and
+     already holds the eBay credentials. A failure is a stderr warning.
+
 Every copy seen is logged on the server (`POST /api/comics/slab-alerts`):
 first and last seen, and ended when a complete search no longer finds it.
 A copy's alert state is written only after Telegram accepts its message, so
@@ -104,6 +109,7 @@ from typing import Any
 
 import requests
 
+import priced_finals
 import slab_checks
 import slab_deals
 import slab_finals
@@ -769,6 +775,17 @@ def _finals(base: str, prev_rows: dict[str, dict], now: datetime, cfg: dict,
         return {"final_known": 0, "ended_below_max": 0}
 
 
+def _priced_finals(base: str, now: datetime) -> dict[str, int]:
+    """Step 12. Like `_finals`, it may never fail the scan."""
+    try:
+        return priced_finals.collect(lambda path: _get(base, path),
+                                     lambda path, body: _post(base, path, body), now)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - load_config exits on no creds
+        print(f"warning: priced auctions not checked: {type(e).__name__}: {e}",
+              file=sys.stderr)
+        return {}
+
+
 def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = None,
          search=slab_deals.search_listings, fetch=None, fmv=run_fmv,
          out=print) -> dict:
@@ -858,6 +875,7 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
         if drops:
             _post(base, "/api/comics/slab-alerts", {"copies": drops})
     summary.update(_finals(base, prev_rows, now, cfg, dry_run=False))
+    summary.update(_priced_finals(base, now))
     out(json.dumps(summary))
     return summary
 

@@ -3,7 +3,7 @@
 DIAGNOSTIC ONLY, read-only: no provider calls, no writes to the comics DB.
 
     uv run --no-project --with numpy python docs/audit/2026-12-24-fmv-range-backtest.py \\
-        snapshot|limit|ideas|holdout --cache DIR
+        snapshot|limit|ideas|holdout|split|live --cache DIR
 
 `snapshot` saves the ledger (live DB, `mode=ro`) and the accuracy report rows
 (`comics-api`) to DIR, so later runs score identical data. The other modes read
@@ -15,7 +15,13 @@ that day. The ledger learned of some comps later, so it can hold more comps than
 the fetch that ran at the time.
 
 DEV is every auction that ended before CUT. HOLDOUT is the rest. Only `holdout`
-scores it, and it scores the one frozen candidate.
+scores it, and it scores the one frozen candidate. It has been used once, so no
+new idea may be judged on it.
+
+`split` (BUI-1636) divides the remaining error into its causes. `live` (BUI-1642)
+decides the frozen candidate on auctions priced from LIVE_START on, whether or
+not a bid followed. It says only "wait" until the sample is complete, so nobody
+stops early on a lucky run.
 """
 
 from __future__ import annotations
@@ -28,7 +34,7 @@ import sqlite3
 import subprocess
 import sys
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -39,6 +45,9 @@ sys.path.insert(0, str(ROOT / "apps/fmv/src"))
 import fmv_math  # noqa: E402
 
 CUT = date(2026, 10, 7)
+LIVE_START = date(2026, 12, 25)
+# The live sample: the first auctions, by end date, that meet all three.
+LIVE_N, LIVE_SELLERS, LIVE_OUTSIDE_TOP_SELLER = 200, 5, 80
 DB = os.path.expanduser("~/.comics-server/db.sqlite")
 MONTHS = {m: i + 1 for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
 FORMATS = {"auction": "A", "auctionWithBIN": "A", "buyItNow": "B", "buy_it_now": "B",
@@ -62,22 +71,29 @@ def parse_day(s: str | None) -> date | None:
 
 
 def snapshot(cache: Path) -> None:
-    acc = json.loads(subprocess.run(
+    report = json.loads(subprocess.run(
         ["comics-api", "GET", "/api/comics/accuracy?include_rows=true"],
-        check=True, capture_output=True, text=True).stdout)["rows"]
+        check=True, capture_output=True, text=True).stdout)
+    acc = report["rows"]
+    live = report.get("priced_auctions", {}).get("rows", [])
     c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
     c.row_factory = sqlite3.Row
-    bids = {r["id"]: dict(r) for r in c.execute("SELECT id, seller, added_at FROM bids")}
+    bids = {r["id"]: dict(r) for r in c.execute(
+        "SELECT id, seller, added_at, seller_grade, photo_grade FROM bids")}
     for r in acc:
-        r.update(seller=bids[r["bid_id"]]["seller"], added_at=bids[r["bid_id"]]["added_at"])
+        b = bids[r["bid_id"]]
+        r.update(seller=b["seller"], added_at=b["added_at"])
+    grades = [(b["seller_grade"], b["photo_grade"]) for b in bids.values()
+              if b["seller_grade"] is not None and b["photo_grade"] is not None]
     comps = [dict(r) for r in c.execute(
         "SELECT comic_id, product_id, title, price, sold_date, grade, buying_format, tier, "
         "best_offer FROM comps WHERE pool='raw' AND excluded_code IS NULL AND price > 0 "
         "ORDER BY id")]
     comics = [dict(r) for r in c.execute("SELECT id, title, issue, year FROM comics")]
     cache.mkdir(parents=True, exist_ok=True)
-    (cache / "snap.json").write_text(json.dumps(dict(acc=acc, comps=comps, comics=comics)))
-    print(f"saved {len(comps)} comps, {len(acc)} scored auctions")
+    (cache / "snap.json").write_text(json.dumps(
+        dict(acc=acc, comps=comps, comics=comics, live=live, grades=grades)))
+    print(f"saved {len(comps)} comps, {len(acc)} scored auctions, {len(live)} priced auctions")
 
 
 def is_clean(title: str, book: dict) -> bool:
@@ -348,6 +364,116 @@ def limit(comps, comics, R) -> None:
         for x in o.values() if len(x) > 1])
 
 
+def split(R, grades) -> None:
+    """Share of today's midpoint error, as variance, that each cause explains.
+    Variances come from medians (median absolute error / 0.6745), so a few wild
+    auctions do not set them. Thin comps: resample a book's comps within 1.5
+    grades and watch the median move (books with 3 or more). Grade: half the
+    squared gap between a seller's grade and our photo grade, at LOG_PER_GRADE.
+    What is left is auction luck plus differences between copies."""
+    LOG_PER_GRADE = .165  # median slope inside a book, grades 4 to 9
+    rg = np.random.default_rng(0)
+    gap = np.array([p - s for s, p in grades])
+    E = []
+    for r in R:
+        if r["band_source"] != "history":
+            continue
+        k = [c for c in r["comps"] if c[1] is not None and c[4] and c[2] != "P"
+             and abs(c[1] - r["grade"]) <= 1.5]
+        noise = None
+        if len(k) >= 3:
+            a = np.array([c[0] for c in k])
+            w = np.array([math.exp(-abs(c[1] - r["grade"])) for c in k])
+            noise = np.std([np.median(rg.choice(a, len(a), p=w / w.sum())) for _ in range(80)])
+        m = math.log((r["low"] + r["high"]) / 2)
+        E.append((m, r["y"] - m, noise, len(k)))
+
+    def parts(x, g):
+        e = np.array([v[1] for v in x])
+        total = (np.median(np.abs(e - np.median(e))) / .6745) ** 2
+        thin = np.median([v[2] for v in x if v[2] is not None]) ** 2
+        grade = np.std(g) ** 2 / 2 * LOG_PER_GRADE ** 2
+        return total, thin, grade, total - thin - grade
+
+    def width(v):
+        return 200 * .6745 * math.sqrt(max(v, 0))
+
+    for floor in (0, 50):
+        x = [v for v in E if v[0] >= math.log(max(floor, .01))]
+        total, thin, grade, left = parts(x, gap)
+        bs = []
+        for _ in range(400):
+            t, *p = parts([x[i] for i in rg.integers(0, len(x), len(x))],
+                          rg.choice(gap, len(gap)))
+            bs.append([v / t for v in p])
+        lo, hi = np.percentile(bs, [2.5, 97.5], axis=0) * 100
+        print(f"range middle ${floor}+  n={len(x)}  width for 50% today = {width(total):.0f}%")
+        for i, (name, v) in enumerate((("too few comps", thin), ("grade", grade),
+                                       ("luck and copy differences", left))):
+            print(f"  {name:26s} {100 * v / total:3.0f}% [{lo[i]:.0f} to {hi[i]:.0f}]"
+                  + (f"  width if fixed = {width(total - v):.0f}%" if i < 2
+                     else f"  width if both are fixed = {width(v):.0f}%"))
+        for a, z in ((0, 4), (4, 8), (8, 999)):
+            e = np.array([v[1] for v in x if a <= v[3] < z])
+            if len(e) >= 15:
+                print(f"  {a}-{z - 1} graded comps near the grade: n={len(e)} width for 50% = "
+                      f"{200 * np.median(np.abs(e - np.median(e))):.0f}%")
+
+
+def live(acc: list[dict], rows: list[dict]) -> str:
+    """The switch-over rule on BUI-1642: Adjust Prices for the Seller."""
+    T = []
+    for r in rows:
+        if (r["final_status"] == "sold" and not r["flag_reason"] and r["low"] is not None
+                and r["high"]
+                and r["source"] != "ledger-advisory"
+                and (parse_day(r["first_priced_at"]) or CUT) >= LIVE_START):
+            T.append(dict(r, d=parse_day(r["priced_at"]), y=math.log(r["price"]),
+                          e=parse_day(r["end_date"]) or parse_day(r["priced_at"]),
+                          band_source="history", target=True))
+    T.sort(key=lambda r: (r["e"], r["item_id"]))
+    top = None
+    for n in range(LIVE_N, len(T) + 1):
+        c = Counter(r["seller"] for r in T[:n])
+        top, most = c.most_common(1)[0]
+        others = n - most
+        if len(c) >= LIVE_SELLERS and others >= LIVE_OUTSIDE_TOP_SELLER:
+            T = T[:n]
+            break
+    else:
+        c = Counter(r["seller"] for r in T)
+        others = len(T) - max(c.values(), default=0)
+        print(f"wait: {len(T)} of {LIVE_N} auctions, {len(c)} of "
+              f"{LIVE_SELLERS} sellers, {others} of {LIVE_OUTSIDE_TOP_SELLER} outside the top one")
+        return "wait"
+    ids = {r["item_id"] for r in T}
+    R = sorted([r for r in acc if r["item_id"] not in ids] + T, key=lambda r: r["d"])
+    shown = [(r["low"], r["high"]) if r["band_source"] == "history" else None for r in R]
+    out = Learned(R, shown, [None] * len(R)).run(["h"])
+    keep = [bool(r.get("target") and b) for r, b in zip(R, out)]
+    cand = [dollars(b) if k else None for b, k in zip(out, keep)]
+    today = [b if k else None for b, k in zip(shown, keep)]
+    summary("today", R, today)
+    summary("frozen candidate", R, cand, today)
+    ix = [i for i, k in enumerate(keep) if k]
+    gain = np.array([min(3, winkler(today[i], R[i]["price"]))
+                     - min(3, winkler(cand[i], R[i]["price"])) for i in ix])
+    book = np.array([R[i]["comic_id"] or -i for i in ix])
+    rest = np.array([R[i]["seller"] != top for i in ix])
+    groups = {k: np.where(book == k)[0] for k in np.unique(book)}
+    rg = np.random.default_rng(0)
+    keys = np.array(list(groups))
+    bs = [gain[np.concatenate([groups[k] for k in rg.choice(keys, len(keys))])].mean()
+          for _ in range(2000)]
+    low, high = np.percentile(bs, [2.5, 97.5])
+    hit = np.mean([cand[i][0] <= R[i]["price"] <= cand[i][1] for i in ix])
+    ship = gain.mean() >= .03 and low > 0 and gain[rest].mean() > 0 and hit >= .45
+    print(f"mean capped Winkler falls {gain.mean():+.3f} [{low:+.3f}, {high:+.3f}], "
+          f"outside {top} {gain[rest].mean():+.3f}, in range {100 * hit:.0f}%: "
+          + ("ship" if ship else "drop"))
+    return "ship" if ship else "drop"
+
+
 def main() -> int:
     mode, cache = sys.argv[1], Path(sys.argv[sys.argv.index("--cache") + 1])
     if mode == "snapshot":
@@ -357,8 +483,14 @@ def main() -> int:
     if mode == "limit":
         limit(comps, comics, R)
         return 0
-    if mode == "ideas":
+    if mode == "live":
+        live(R, json.loads((cache / "snap.json").read_text()).get("live", []))
+        return 0
+    if mode in ("ideas", "split"):
         R = [r for r in R if r["e"] < CUT]
+    if mode == "split":
+        split(R, json.loads((cache / "snap.json").read_text())["grades"])
+        return 0
     shown = [(r["low"], r["high"]) if r["band_source"] == "history" else None for r in R]
     # "Today": the range on file at bid time, with the 40% floor every new range gets.
     today = [fmv_math.apply_width_floor(int(round(b[0])), int(round(b[1])))[:2] if b else None
