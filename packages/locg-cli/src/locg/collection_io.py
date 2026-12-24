@@ -38,6 +38,7 @@ from locg.collection_cache import (
     owned_match_keys,
     rebuild_series_name_index,
     resolve_series_for_win,
+    series_year_range,
     verified_copy_bytes,
 )
 from locg.parsing import normalize_issue_key, split_series_issue_for_ownership
@@ -1268,6 +1269,133 @@ def _reresolve_manual_series_flags(
         })
 
 
+def _volume_label(series_name: str) -> str:
+    """The ``(Vol. N)`` label, normalized for comparison, or ``""`` for none."""
+    match = _VOL_ANNOTATION_RE.search(series_name or "")
+    return re.sub(r"\s+", "", match.group(0)).lower() if match else ""
+
+
+def _unlabeled_identity(row: dict[str, Any]) -> tuple[str, str, str, str] | None:
+    """``make_identity`` without the ``(Vol. N)`` label (BUI-1617).
+
+    None unless publisher, title, release date and a start year are all
+    present: a blank agrees with anything, so it is not evidence. The start
+    year stays in the key because LOCG reuses volume labels.
+    """
+    publisher, series, full_title, release_date = make_identity(row)
+    if not (publisher and full_title and release_date):
+        return None
+    # Read the raw name: make_identity folds the year range away from this shape.
+    if series_year_range(row.get("series_name") or "") is None:
+        return None
+    unlabeled = " ".join(_VOL_ANNOTATION_RE.sub(" ", series).split())
+    return publisher, unlabeled, full_title, release_date
+
+
+def _volume_relabel_phase(
+    comics: list[dict[str, Any]],
+    xlsx_rows: list[dict[str, Any]],
+    identity_to_idx: dict[tuple, int],
+    partial_to_idx: dict[tuple, int],
+    audit_records: list[dict[str, Any]],
+    summary: dict[str, Any],
+    now: str,
+) -> None:
+    """Give a store row LOCG's new series name when only the label moved (BUI-1617).
+
+    LOCG added "(Vol. 1)" to ``Marc Spector: Moon Knight (1989 - 1994)``. The
+    label is part of the identity, so all 12 owned rows inserted as twins. A
+    store row and an export row pair up when they agree on everything in
+    :func:`_unlabeled_identity` and exactly one of them has a label, whichever
+    side that is. Two different labels are two volumes and never pair.
+
+    Each must be the other's only fit. Otherwise nothing is chosen: the rows
+    stay apart, the export row inserts, and the warning names the book. That
+    is loud, since the sync stops on a book owned twice, and it never drops a
+    row LOCG holds.
+
+    Only ``series_name`` and the index entries change here. The row then
+    matches exactly, so Phase 2 applies the export as it does for any other
+    row. Runs before Phase 1, whose guard against duplicating an owned book
+    looks the export row up by exact identity.
+
+    Wins take no part: Phase 1 judges those with evidence this phase lacks.
+    """
+    export_identities = {make_identity(xr) for xr in xlsx_rows}
+    store_by_key: dict[tuple, list[int]] = {}
+    for idx, row in enumerate(comics):
+        key = _unlabeled_identity(row) if row.get("source") == "locg_export" else None
+        if key is not None:
+            store_by_key.setdefault(key, []).append(idx)
+    export_by_key: dict[tuple, list[dict[str, Any]]] = {}
+    for xr in xlsx_rows:
+        key = _unlabeled_identity(xr)
+        if key in store_by_key:
+            export_by_key.setdefault(key, []).append(xr)
+
+    held: list[str] = []
+    for key, export_rows in export_by_key.items():
+        unmatched = [xr for xr in export_rows if make_identity(xr) not in identity_to_idx]
+        store = [
+            (idx, _volume_label(comics[idx]["series_name"]),
+             make_identity(comics[idx]) in export_identities)
+            for idx in store_by_key[key]
+        ]
+        for xr in unmatched:
+            labeled = bool(_volume_label(xr["series_name"]))
+            # Rows with an exact partner still count as possible fits, so a
+            # book is never paired by eliminating the alternatives.
+            fits = [(idx, taken) for idx, label, taken in store if bool(label) != labeled]
+            rivals = [
+                x for x in export_rows if bool(_volume_label(x["series_name"])) == labeled
+            ]
+            if len(fits) != 1 or fits[0][1] or len(rivals) != 1:
+                held.append(f"{xr['full_title']} ({xr['series_name']})")
+                audit_records.append({
+                    "type": "volume_label_held",
+                    "ts": now,
+                    "command": "import",
+                    "details": {
+                        "reason": "ambiguous" if fits else "different_volume_labels",
+                        "export_identity": list(make_identity(xr)),
+                        "store_series_names": [comics[idx]["series_name"] for idx, _, _ in store],
+                    },
+                })
+                continue
+
+            idx = fits[0][0]
+            row = comics[idx]
+            old_identity, old_partial = make_identity(row), _partial_identity(row)
+            old_series_name = row["series_name"]
+            row["series_name"] = xr["series_name"]
+            if identity_to_idx.get(old_identity) == idx:
+                del identity_to_idx[old_identity]
+            if partial_to_idx.get(old_partial) == idx:
+                del partial_to_idx[old_partial]
+            identity_to_idx[make_identity(row)] = idx
+            partial_to_idx[_partial_identity(row)] = idx
+            summary["volume_label_merged"] += 1
+            audit_records.append({
+                "type": "volume_label_merged",
+                "ts": now,
+                "command": "import",
+                "details": {
+                    "full_title": row.get("full_title"),
+                    "old_series_name": old_series_name,
+                    "new_series_name": row["series_name"],
+                },
+            })
+
+    summary["volume_label_held"] = len(held)
+    if held:
+        summary["warnings"].append(
+            f"{len(held)} export row(s) differ from a stored row only by the "
+            "volume label, but the labels disagree or more than one row fits, so "
+            f"they were kept apart (BUI-1617): {_summarize_names(sorted(held))}. "
+            "Check whether each is a second book or a duplicate."
+        )
+
+
 def _reconcile_phase(
     comics: list[dict[str, Any]],
     xlsx_rows: list[dict[str, Any]],
@@ -2192,7 +2320,8 @@ def _summarize_names(names: list[str], limit: int = 10) -> str:
 def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
     """Parse a LOCG Excel export and merge it into the cache.
 
-    Two-phase pipeline:
+    Two-phase pipeline, after :func:`_volume_relabel_phase` renames stored rows
+    whose series only gained or lost a "(Vol. N)" label (BUI-1617):
     1. Reconciliation: match flagged agent_win rows against incoming rows via
        relaxed heuristic; rewrite identity and clear manual flags.
     2. Standard merge: insert-or-update by identity tuple; detect renames (R67)
@@ -2204,7 +2333,8 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
     possibly_removed, ownership_downgrades_held, behavioral_drift_count,
     auto_healed_duplicates, second_copies_credited, null_release_date_owned,
     manual_series_flags_cleared, owned_duplicate_identities,
-    identity_collisions, release_date_drift_merged, warnings}.
+    identity_collisions, release_date_drift_merged, volume_label_merged,
+    volume_label_held, warnings}.
 
     `identity_collisions` (BUI-650) is a non-blocking count of identity tuples
     held by more than one row, over ALL rows — the store noticing that its own
@@ -2277,6 +2407,12 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
         # `ROWS_BEFORE + added - auto_healed_duplicates` arithmetic still
         # balances exactly — `added` is simply lower.
         "release_date_drift_merged": 0,
+        # BUI-1617: stored rows renamed because LOCG added or dropped their
+        # series' "(Vol. N)" label. Each is also in `updated`, never in `added`.
+        "volume_label_merged": 0,
+        # BUI-1617: export rows that differ from a stored row only by the label
+        # but were kept apart, because the labels disagree or several rows fit.
+        "volume_label_held": 0,
         "warnings": [],
     }
 
@@ -2306,6 +2442,16 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
         for i, row in enumerate(comics):
             identity_to_idx[make_identity(row)] = i
             partial_to_idx[_partial_identity(row)] = i
+
+        _volume_relabel_phase(
+            comics,
+            xlsx_rows,
+            identity_to_idx,
+            partial_to_idx,
+            audit_records,
+            summary,
+            now,
+        )
 
         _reconcile_phase(
             comics,

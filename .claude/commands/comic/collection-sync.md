@@ -485,8 +485,9 @@ comics-api POST /api/comics/collection/import \
 ```
 
 Surface `added` / `updated` / `reconciled` / `auto_healed_duplicates` /
-`second_copies_credited` / `release_date_drift_merged` from the response — all
-six are top-level summary counters already returned by the endpoint, not
+`second_copies_credited` / `release_date_drift_merged` /
+`volume_label_merged` / `volume_label_held` from the response — all
+eight are top-level summary counters already returned by the endpoint, not
 something to derive:
 
 - **`auto_healed_duplicates`** — pending win rows the reconciler **deleted**
@@ -510,6 +511,13 @@ something to derive:
   would have been. Report it so a drop in `added` reads as the fix working
   rather than as an export that came up short. Logged as
   `type=release_date_drift_merged`.
+- **`volume_label_merged`** — stored rows renamed because LOCG added or dropped
+  the series' `(Vol. N)` label (BUI-1617). Each is counted in `updated`, not
+  `added`. Logged as `type=volume_label_merged`.
+- **`volume_label_held`** — export rows that differ from a stored row only by
+  that label but were kept apart, because the labels disagree or more than one
+  row fits. The warning names them. Ask the operator whether each is a second
+  book or a duplicate.
 
 **If `warnings` is non-empty, surface every entry too** — each is a plain
 human-readable string (not a structured object with separate fields),
@@ -634,7 +642,7 @@ Backup:           $BACKUP_PATH  (comics=N, wish_list=M — see Step 1)
 Exported (ready): N rows  (+ M withheld needs-manual-series — see .notes.md)
 Re-import:        added=A  updated=U  reconciled=R  auto_healed_duplicates=H  second_copies_credited=C
                   manual_series_flags_cleared=F  owned_duplicate_identities=D
-                  release_date_drift_merged=X
+                  release_date_drift_merged=X  volume_label_merged=L  volume_label_held=K
 Pending:          PENDING_BEFORE → PENDING_AFTER  (cleared ~N)
 Row count:        ROWS_BEFORE → ROWS_AFTER  (Δ = added - auto_healed_duplicates, verified two-sided in Step 6)
 Owned twice:      D  (must be 0 — Step 6 hard-stops otherwise)
