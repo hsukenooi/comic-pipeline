@@ -5190,3 +5190,139 @@ def test_relabel_lets_a_duplicate_win_heal_onto_the_owned_row(tmp_path):
     rows = cache.load()["comics"]
     assert len(rows) == 1
     assert rows[0]["in_collection"] == 2, "the win is a second copy (BUI-470)"
+
+
+# ---------------------------------------------------------------------------
+# BUI-1618: a won book and its old wish row share an identity and never merged
+# ---------------------------------------------------------------------------
+
+_GL = {
+    "publisher": "DC Comics", "series": "Absolute Green Lantern (2025 - Present)",
+    "full_title": "Absolute Green Lantern #1", "release_date": "2025-04-02",
+}
+
+
+def _won_green_lantern(**overrides: Any) -> dict[str, Any]:
+    return {
+        **make_agent_win_row(**_GL, gixen_item_id="1384"),
+        "price_paid": 12.5, "date_purchased": "2026-12-20", "purchase_store": "eBay",
+        **overrides,
+    }
+
+
+def _wished_green_lantern(**overrides: Any) -> dict[str, Any]:
+    return {**_make_export_row(**_GL, in_collection=0, in_wish_list=1), **overrides}
+
+
+def _import_over(tmp_path, stored, export):
+    """Seed the store with ``stored``, import ``export``. Returns (rows, summary)."""
+    from locg.collection_io import import_xlsx
+
+    cache = make_cache(tmp_path)
+
+    def seed(payload):
+        payload["comics"] = stored
+
+    cache.apply(seed, command="seed")
+    path = tmp_path / "export.xlsx"
+    _build_export_xlsx(path, export)
+    result = import_xlsx(path, cache)
+    rows = cache.load()["comics"]
+    assert len(rows) == (
+        len(stored) + result["added"]
+        - result["auto_healed_duplicates"] - result["wish_twins_merged"]
+    ), "the sync's row arithmetic must balance"
+    return rows, result
+
+
+def _twin_records(tmp_path) -> list[dict[str, Any]]:
+    return [r["details"] for r in _audit_records(tmp_path) if r["type"] == "wish_twin_merged"]
+
+
+@pytest.mark.parametrize("wish_first", [True, False])
+@pytest.mark.parametrize("exported_price", [None, 0, 12.5])
+def test_wish_row_merges_into_the_win_with_the_same_identity(
+    tmp_path, wish_first, exported_price
+):
+    win, wish = _won_green_lantern(), _wished_green_lantern(notes="find a cheap one")
+    rows, result = _import_over(
+        tmp_path,
+        [wish, win] if wish_first else [win, wish],
+        [{**_GL, "in_collection": 1, "price_paid": exported_price}],
+    )
+    assert result["wish_twins_merged"] == 1
+    assert result["identity_collisions"] == 0
+    assert result["owned_duplicate_identities"] == 0
+    assert result["added"] == 0
+    [row] = rows
+    assert (row["in_collection"], row["in_wish_list"]) == (1, 0)
+    assert row["price_paid"] == 12.5
+    assert row["date_purchased"] == "2026-12-20"
+    assert row["purchase_store"] == "eBay"
+    assert row["gixen_item_id"] == "1384"
+    assert row["pushed_to_locg_at"], "LOCG lists it as owned, so it is no longer pending"
+
+    [record] = _twin_records(tmp_path)
+    assert record["dropped_row"] == wish, "the log alone must be able to restore it"
+    assert any("BUI-1618" in w for w in result["warnings"])
+
+
+def test_merged_win_stays_pending_when_locg_still_only_wishes_it(tmp_path):
+    """An export taken before the upload. Its wish row must not blank the
+    purchase or mark the win pushed, or the win would never be uploaded."""
+    win = _won_green_lantern()
+    rows, result = _import_over(
+        tmp_path, [_wished_green_lantern(), win],
+        [{**_GL, "in_collection": 0, "in_wish_list": 1}],
+    )
+    assert result["wish_twins_merged"] == 1
+    assert rows == [win]
+
+
+def test_wish_twin_merges_when_the_book_is_not_in_the_export(tmp_path):
+    win = _won_green_lantern()
+    other = {**_GL, "full_title": "Absolute Green Lantern #9", "release_date": "2025-12-03"}
+    rows, result = _import_over(tmp_path, [_wished_green_lantern(), win], [other])
+    assert result["wish_twins_merged"] == 1
+    assert rows[0] == win
+
+
+def test_merge_keeps_two_copies(tmp_path):
+    rows, _ = _import_over(
+        tmp_path, [_wished_green_lantern(), _won_green_lantern(in_collection=2)],
+        [{**_GL, "in_collection": 1}],
+    )
+    assert [r["in_collection"] for r in rows] == [2]
+
+
+@pytest.mark.parametrize("with_wish", [False, True])
+def test_two_owned_rows_with_one_identity_never_merge(tmp_path, with_wish):
+    """They can be two copies. A wish row beside them stays too, since nothing
+    says which copy it belongs to."""
+    stored = [_won_green_lantern(), _won_green_lantern(gixen_item_id="999", price_paid=20.0)]
+    if with_wish:
+        stored.insert(0, _wished_green_lantern())
+    rows, result = _import_over(tmp_path, stored, [{**_GL, "in_collection": 1}])
+    assert result["wish_twins_merged"] == 0
+    assert len(rows) == len(stored)
+    assert {r["gixen_item_id"] for r in rows if r["in_collection"]} == {"1384", "999"}
+    assert not _twin_records(tmp_path)
+
+
+@pytest.mark.parametrize("wish, win", [
+    ({"release_date": "2025-05-07"}, {}),
+    ({"full_title": "Absolute Green Lantern #1 2nd Printing"}, {}),
+    ({"publisher_name": "Panini Comics"}, {}),
+    # Two blanks are not agreement.
+    ({"release_date": ""}, {"release_date": ""}),
+    # Neither owned nor wished: not this ticket's row.
+    ({"in_wish_list": 0}, {}),
+    ({"quarantined": {"at": "2026-01-01", "by": "x", "reason": "y", "ticket": "BUI-1"}}, {}),
+])
+def test_wish_row_that_is_not_a_clear_twin_is_kept(tmp_path, wish, win):
+    other = {**_GL, "full_title": "Absolute Green Lantern #9", "release_date": "2025-12-03"}
+    rows, result = _import_over(
+        tmp_path, [_wished_green_lantern(**wish), _won_green_lantern(**win)], [other]
+    )
+    assert result["wish_twins_merged"] == 0
+    assert len(rows) == 3

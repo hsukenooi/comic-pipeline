@@ -1269,6 +1269,117 @@ def _reresolve_manual_series_flags(
         })
 
 
+def _merge_wish_twins(
+    comics: list[dict[str, Any]],
+    audit_records: list[dict[str, Any]],
+    summary: dict[str, Any],
+    now: str,
+) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], dict[str, Any]]]]:
+    """Drop the wish row left behind when a wished book is won (BUI-1618).
+
+    record-win appends the owned row and leaves the wish row alone. When the
+    two share an identity, the import's index keeps only the last of them, so
+    BUI-462's heal, which needs the win to collide with a *different* row,
+    never fires and the wish row is never touched again.
+
+    A group merges only when exactly one row is owned and every other row is an
+    unowned wish. The owned row survives as it is. Two owned rows can be two
+    copies, so such a group is left whole, wish rows included. So is a group
+    holding a quarantined row, or one with a blank identity field: two blanks
+    are not agreement.
+
+    Runs before anything indexes ``comics``, so no phase can apply an export
+    row to the wish row and turn it into a second owned one. Returns the
+    remaining rows, and each survivor paired with a copy of itself from before
+    the import, for :func:`_keep_merged_purchase`.
+    """
+    dropped: set[int] = set()
+    survivors: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for identity, indices in identity_collision_groups(comics).items():
+        rows = [comics[i] for i in indices]
+        owned = [row for row in rows if _is_owned(row)]
+        wishes = [
+            i for i in indices
+            if not _is_owned(comics[i]) and _coerce_count_cell(comics[i].get("in_wish_list"))
+        ]
+        if (
+            len(owned) != 1
+            or len(wishes) != len(rows) - 1
+            or not all(identity)
+            or any(is_quarantined(row) for row in rows)
+        ):
+            continue
+        survivors.append((owned[0], dict(owned[0])))
+        dropped.update(wishes)
+        for i in wishes:
+            audit_records.append({
+                "type": "wish_twin_merged",
+                "ts": now,
+                "command": "import",
+                "details": {
+                    "full_title": owned[0].get("full_title"),
+                    "kept_identity": list(identity),
+                    "kept_gixen_item_id": owned[0].get("gixen_item_id"),
+                    # The whole row, so this log alone can restore it.
+                    "dropped_row": dict(comics[i]),
+                },
+            })
+
+    if not dropped:
+        return comics, survivors
+    summary["wish_twins_merged"] = len(dropped)
+    names = sorted(str(comics[i].get("full_title") or "") for i in dropped)
+    summary["warnings"].append(
+        f"{len(dropped)} wish row(s) removed because the same book is owned "
+        f"(BUI-1618): {_summarize_names(names)}. The full rows are recorded in "
+        "import-history.jsonl (type=wish_twin_merged) if any needs restoring."
+    )
+    return [row for i, row in enumerate(comics) if i not in dropped], survivors
+
+
+def _keep_merged_purchase(
+    survivors: list[tuple[dict[str, Any], dict[str, Any]]],
+    xlsx_rows: list[dict[str, Any]],
+    audit_records: list[dict[str, Any]],
+    now: str,
+) -> None:
+    """Undo what the export overwrote on :func:`_merge_wish_twins` survivors.
+
+    Runs after Phase 2, which copies every LOCG column from the export row.
+
+    * A pending win whose export row is still only a wish goes back to how it
+      was. LOCG has not received the win, so the wish row's blanks say nothing
+      about it, and marking it pushed would mean it is never uploaded.
+    * Otherwise LOCG's values stand, but a blank or zero never replaces a
+      recorded purchase, and the copy count never falls.
+    """
+    export_owned: dict[tuple, bool] = {}
+    for xr in xlsx_rows:
+        identity = make_identity(xr)
+        export_owned[identity] = export_owned.get(identity, False) or _is_owned(xr)
+
+    for row, before in survivors:
+        pending = before.get("source") == "agent_win" and before.get("pushed_to_locg_at") is None
+        if pending and export_owned.get(make_identity(row)) is False:
+            row.clear()
+            row.update(before)
+            audit_records.append({
+                "type": "merged_win_left_pending",
+                "ts": now,
+                "command": "import",
+                "details": {
+                    "identity": list(make_identity(row)),
+                    "reason": "export_lists_the_book_as_a_wish_only",
+                },
+            })
+            continue
+        for field in ("price_paid", "date_purchased", "purchase_store"):
+            if before.get(field) and row.get(field) in (None, "", 0):
+                row[field] = before[field]
+        if _coerce_count_cell(row.get("in_collection")) < _coerce_count_cell(before["in_collection"]):
+            row["in_collection"] = before["in_collection"]
+
+
 def _volume_label(series_name: str) -> str:
     """The ``(Vol. N)`` label, normalized for comparison, or ``""`` for none."""
     match = _VOL_ANNOTATION_RE.search(series_name or "")
@@ -2320,8 +2431,10 @@ def _summarize_names(names: list[str], limit: int = 10) -> str:
 def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
     """Parse a LOCG Excel export and merge it into the cache.
 
-    Two-phase pipeline, after :func:`_volume_relabel_phase` renames stored rows
-    whose series only gained or lost a "(Vol. N)" label (BUI-1617):
+    Two-phase pipeline, after :func:`_merge_wish_twins` drops wish rows for books
+    already owned under the same identity (BUI-1618) and
+    :func:`_volume_relabel_phase` renames stored rows whose series only gained
+    or lost a "(Vol. N)" label (BUI-1617):
     1. Reconciliation: match flagged agent_win rows against incoming rows via
        relaxed heuristic; rewrite identity and clear manual flags.
     2. Standard merge: insert-or-update by identity tuple; detect renames (R67)
@@ -2334,7 +2447,7 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
     auto_healed_duplicates, second_copies_credited, null_release_date_owned,
     manual_series_flags_cleared, owned_duplicate_identities,
     identity_collisions, release_date_drift_merged, volume_label_merged,
-    volume_label_held, warnings}.
+    volume_label_held, wish_twins_merged, warnings}.
 
     `identity_collisions` (BUI-650) is a non-blocking count of identity tuples
     held by more than one row, over ALL rows — the store noticing that its own
@@ -2404,7 +2517,7 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
         # BUI-554: export rows merged into an existing row whose release_date
         # LOCG had rewritten (cover date vs on-sale date), instead of inserting
         # a duplicate. Each one is a row NOT added, so the sync's
-        # `ROWS_BEFORE + added - auto_healed_duplicates` arithmetic still
+        # row-count arithmetic (`added` minus the two deletion counters) still
         # balances exactly — `added` is simply lower.
         "release_date_drift_merged": 0,
         # BUI-1617: stored rows renamed because LOCG added or dropped their
@@ -2413,6 +2526,10 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
         # BUI-1617: export rows that differ from a stored row only by the label
         # but were kept apart, because the labels disagree or several rows fit.
         "volume_label_held": 0,
+        # BUI-1618: wish rows dropped because one owned row has the same
+        # identity. Each is a row REMOVED, so the sync's row-count arithmetic
+        # subtracts it alongside `auto_healed_duplicates`.
+        "wish_twins_merged": 0,
         "warnings": [],
     }
 
@@ -2421,7 +2538,11 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
     audit_records: list[dict[str, Any]] = []
 
     def do_merge(payload: dict[str, Any]) -> None:
-        comics = payload["comics"]
+        # BUI-1618: before any index is built, since indices address `comics`.
+        comics, merged_survivors = _merge_wish_twins(
+            payload["comics"], audit_records, summary, now
+        )
+        payload["comics"] = comics
 
         # BUI-211: indices of pending agent_win rows auto-healed away (redundant
         # duplicates of an established owned row). We cannot delete from `comics`
@@ -2474,6 +2595,8 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
             summary,
             now,
         )
+
+        _keep_merged_purchase(merged_survivors, xlsx_rows, audit_records, now)
 
         # ----- Drop auto-healed duplicate wins (BUI-211) ----------------------
         # Filter the redundant pending agent_win rows now that all index-bearing
@@ -2598,7 +2721,7 @@ def import_xlsx(path: Path, cache: CollectionCache) -> dict[str, Any]:
 
         # ----- Semantic duplicate check: owned twins (BUI-548, BUI-554) --------
         # The sync's row-count arithmetic (ROWS_BEFORE + added -
-        # auto_healed_duplicates) is exact and cannot see this: on 2026-07-27 it
+        # auto_healed_duplicates - wish_twins_merged) is exact and cannot see this: on 2026-07-27 it
         # balanced to the row while the import silently created a SECOND owned
         # row for 28 books. Counted, named, and surfaced so the sync can
         # hard-stop on it rather than report clean. Non-destructive: this only
