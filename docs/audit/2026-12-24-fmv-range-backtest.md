@@ -90,11 +90,27 @@ Rules were on the tickets before scoring. Development auctions were split by boo
 
 About 1,900 ended listings with descriptions, photos, and bid counts are saved in `/Volumes/Work/Data/fmv-listings/`. The daily scan now saves each priced auction's details to `~/.comics-server/priced-listings.jsonl` (BUI-1646).
 
-## The live decision (BUI-1642)
+## Expensive books (2026-12-25)
 
-`live` compares the frozen candidate with the range `comic-fmv` showed, on raw auctions first priced from 2026-12-25 on, bid on or not (BUI-1638). It looks once, at the first 200 scored auctions by end date, or later if needed to reach 5 sellers and 80 auctions outside the largest seller.
+654 past auctions grouped by the top of the range we showed, today's 40% minimum width applied. The last two columns are the frozen method on the auctions it can score.
 
-- **Ship** if all four hold: the mean Winkler score, capped at 3 per auction, falls by at least 0.03. Its 95% interval, resampled by book, excludes zero. It also falls outside the largest seller. At least 45% of auctions land in range.
-- **Drop** otherwise.
+| Top of range | Auctions | In range | Width | Above / below | Frozen method: scored | In range, today to new |
+|---|---|---|---|---|---|---|
+| $100 and up | 68 | 68% | 46% | 10 / 12 | 62 | **66% to 34%** |
+| $50 to $99 | 158 | 68% | 50% | 26 / 25 | 130 | 69% to 62% |
+| Under $50 | 428 | 51% | 67% | 158 / 52 | 340 | see `live` |
 
-The capped mean replaces the median here because it is steadier: on the development set the same gain needs about 185 auctions for an 80% chance of detection, against about 1,040 with the median. The choice was made on development data, before any live auction.
+- **The frozen method fails on expensive books.** It was fitted mostly on cheap ones and makes the $100 ranges too narrow (33%).
+- **Reasons.** All 68 at $100 and up were judged before opening final prices. Flagged books missed 38% of the time, the rest 26%, and the direction was right 21 of 34 times. Of 22 misses: 5 had too few or far-off sales ($404), 4 are unknown ($228), 5 are about grade ($252), 1 wrong copies ($53), 1 damage ($17), and 6 missed by under 5% ($53).
+- **Sales count is the best lead.** At $100 and up, books with 4 or fewer sales missed 48% of the time against 26% [difference -3, +46].
+- **New idea (BUI-1655).** Today's middle at a flat 30% width caught 53% [45-61] of 143 auctions at $50 and up with 5 or more sales, and 45% [30-59] of the 47 at $100 and up. Found on this data, so only live auctions can judge it.
+
+## The live decisions (BUI-1642, BUI-1655)
+
+Reset on 2026-12-25, before any live auction had ended. The old rule pooled 200 auctions of every price, so cheap books could have carried a change that hurts expensive ones. Auctions are raw, first priced from 2026-12-25 on, bid on or not, and grouped by the top of the range shown. `live` looks once at each sample: the first 80 by end date, or later if needed to have 30 outside the largest seller.
+
+- **Seller method (BUI-1642)** – Decided on $50 to $99 tops. Ship if the mean Winkler score (capped at 3) falls by at least 0.03, its 95% book-resampled interval excludes zero, it falls outside the largest seller, and at least 45% land in range. Worse scores under $50 block it. It never applies at $100 and up.
+- **Flat 30% width (BUI-1655)** – Decided on $50 and up with 5 or more sales. Ship if at least 45% land in range and the score falls. It reaches $100 and up only if the first 30 of those auctions also land at least 40% in range with a lower score.
+- **If both pass** – On books both cover, use the one with the lower mean score.
+
+The capped mean replaces the median here because it is steadier. That choice was made on development data.

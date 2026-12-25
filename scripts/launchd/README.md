@@ -183,6 +183,21 @@ one record per item it ever tried to add). Do not delete it: the record is what
 stops a second add. Logs: `~/.comics-server/slab-buttons.log` and `.error.log`.
 Heartbeat: `slab-buttons`.
 
+## com.comics.late-bids.plist (BUI-1656)
+
+Runs `ebay-late-bids` every ten minutes. For raw auctions `comic-fmv` priced
+with a range topping $50 or more, it saves the current bid about six hours, one
+hour, and 15 minutes before the end, and once, the other copies for sale. It
+uses free eBay lookups only (at most four per auction), and never bids.
+
+```bash
+ebay-late-bids
+scripts/launchd/install.sh com.comics.late-bids
+```
+
+Data: `~/.comics-server/late-bids.jsonl`. Logs: `~/.comics-server/late-bids.log`
+and `.error.log`. It has no heartbeat: a missed run loses research data only.
+
 ## com.comics.em-batch-nightly.plist (BUI-972)
 
 Runs `scripts/em-batch-nightly.sh` at 01:00 every night: picks up to
