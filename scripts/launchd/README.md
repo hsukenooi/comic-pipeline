@@ -183,9 +183,13 @@ one record per item it ever tried to add). Do not delete it: the record is what
 stops a second add. Logs: `~/.comics-server/slab-buttons.log` and `.error.log`.
 Heartbeat: `slab-buttons`.
 
-## com.comics.em-batch-nightly.plist (BUI-972)
+## com.comics.em-batch-nightly.plist (BUI-972, Retired)
 
-Runs `scripts/em-batch-nightly.sh` at 01:00 every night: picks up to
+**Retired in BUI-1584. Do not install it.** The nightly ticket run in
+`~/.claude/scripts/ticket-nightly/` works `comics` tickets now, and two jobs would
+pick up the same ones. The rest of this section is history.
+
+Ran `scripts/em-batch-nightly.sh` at 01:00 every night: picks up to
 `EM_BATCH_NIGHTLY_CAP` (default 8) unassigned `comics` tickets in Today,
 Soon, or Someday, and runs `/em-batch mode:autonomous` over them in a fresh
 detached worktree, headless, through implement, review, CI, merge, deploy,
