@@ -4002,6 +4002,24 @@ class TestSoldCompsKeyRequired:
         monkeypatch.setattr(sc, "__file__", str(tmp_path / "src" / "sold_comps.py"))
         assert sc.load_sold_comps_key() == "from-file"
 
+    def test_check_key_reports_source_without_the_key_or_a_fetch(
+            self, tmp_path, monkeypatch, capsys):
+        (tmp_path / ".env").write_text("SOLD_COMPS_KEY=s3cret\n")
+        source = tmp_path / "src" / "sold_comps.py"
+        monkeypatch.setattr(sc, "__file__", str(source))
+        with patch("sold_comps.requests.get") as m:
+            assert sc.main(["--check-key"]) == 0
+        io = capsys.readouterr()
+        assert m.call_count == 0
+        assert io.out.strip() == f"SOLD_COMPS_KEY found; source {source.resolve()}"
+        assert "s3cret" not in io.out + io.err
+
+    def test_check_key_missing_exits_2(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(sc, "__file__", str(tmp_path / "src" / "sold_comps.py"))
+        with pytest.raises(SystemExit) as excinfo:
+            sc.main(["--check-key"])
+        assert excinfo.value.code == 2
+
 
 # ─── BUI-581: masthead-rename probe ───────────────────────────────────────────
 

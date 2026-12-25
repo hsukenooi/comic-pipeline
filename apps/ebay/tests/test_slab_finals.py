@@ -226,6 +226,7 @@ def scan(monkeypatch, tmp_path):
     monkeypatch.setenv("SLAB_ALERT_STATE_FILE", str(tmp_path / "state.json"))
     monkeypatch.setattr(sa, "_lock", lambda path: None)
     monkeypatch.setattr(sa.slab_deals, "_health_gate", lambda base: None)
+    monkeypatch.setattr(sa, "check_price_key", lambda: None)
     monkeypatch.setattr(sa, "_get", lambda base, path, params=None:
                         {"items": []} if path.endswith("slab-watch") else {"copies": [row()]})
     monkeypatch.setattr(sf, "browse_source", lambda now: lambda r: (None, True))
