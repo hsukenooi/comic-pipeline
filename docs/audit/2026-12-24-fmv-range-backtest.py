@@ -18,10 +18,10 @@ DEV is every auction that ended before CUT. HOLDOUT is the rest. Only `holdout`
 scores it, and it scores the one frozen candidate. It has been used once, so no
 new idea may be judged on it.
 
-`split` (BUI-1636) divides the remaining error into its causes. `live` (BUI-1642)
-decides the frozen candidate on auctions priced from LIVE_START on, whether or
-not a bid followed. It says only "wait" until the sample is complete, so nobody
-stops early on a lucky run.
+`split` (BUI-1636) divides the remaining error into its causes. `live` (BUI-1642,
+BUI-1655) decides the two waiting methods on auctions priced from LIVE_START on,
+whether or not a bid followed. It says only "wait" until a sample is complete, so
+nobody stops early on a lucky run.
 """
 
 from __future__ import annotations
@@ -46,8 +46,9 @@ import fmv_math  # noqa: E402
 
 CUT = date(2026, 10, 7)
 LIVE_START = date(2026, 12, 25)
-# The live sample: the first auctions, by end date, that meet all three.
-LIVE_N, LIVE_SELLERS, LIVE_OUTSIDE_TOP_SELLER = 200, 5, 80
+# Each live sample: the first LIVE_N auctions, by end date, or later if needed to
+# have LIVE_OUTSIDE_TOP_SELLER outside the largest seller. $100 and up: LIVE_TOP_N.
+LIVE_N, LIVE_OUTSIDE_TOP_SELLER, LIVE_TOP_N = 80, 30, 30
 DB = os.path.expanduser("~/.comics-server/db.sqlite")
 MONTHS = {m: i + 1 for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
 FORMATS = {"auction": "A", "auctionWithBIN": "A", "buyItNow": "B", "buy_it_now": "B",
@@ -420,8 +421,54 @@ def split(R, grades) -> None:
                       f"{200 * np.median(np.abs(e - np.median(e))):.0f}%")
 
 
-def live(acc: list[dict], rows: list[dict]) -> str:
-    """The switch-over rule on BUI-1642: Adjust Prices for the Seller."""
+def first_n(T: list[dict], size: int) -> list[dict] | None:
+    """The shortest run of auctions, by end date, that is big and mixed enough."""
+    for n in range(size, len(T) + 1):
+        if n - max(Counter(r["seller"] for r in T[:n]).values()) >= LIVE_OUTSIDE_TOP_SELLER:
+            return T[:n]
+    return None
+
+
+def paired(name: str, X: list[dict], new: list, today: list) -> tuple[float, float, float, float]:
+    """In-range share, mean fall in Winkler (capped at 3), its lower 95% limit
+    resampled by book, and the same fall outside the largest seller."""
+    price = np.array([r["price"] for r in X])
+    lo, hi = np.array(new).T
+    gain = np.array([min(3, winkler(t, p)) - min(3, winkler(b, p))
+                     for t, b, p in zip(today, new, price)])
+    book = np.array([r["comic_id"] or -i for i, r in enumerate(X, 1)])
+    groups = [np.where(book == k)[0] for k in np.unique(book)]
+    rg = np.random.default_rng(0)
+    low, high = np.percentile(
+        [gain[np.concatenate([groups[k] for k in rg.integers(0, len(groups), len(groups))])].mean()
+         for _ in range(2000)], [2.5, 97.5])
+    top = Counter(r["seller"] for r in X).most_common(1)[0][0]
+    rest = gain[[r["seller"] != top for r in X]]
+    hit = float(np.mean((lo <= price) & (price <= hi)))
+    out = float(rest.mean()) if len(rest) else 0.0
+    print(f"{name}: n={len(X)} in range {100 * hit:.0f}%, "
+          f"width {100 * np.median((hi - lo) / ((hi + lo) / 2)):.0f}%, "
+          f"mean capped Winkler falls {gain.mean():+.3f} [{low:+.3f}, {high:+.3f}], "
+          f"outside {top} {out:+.3f}")
+    return hit, float(gain.mean()), float(low), out
+
+
+def narrow(r: dict) -> tuple:
+    """BUI-1655: today's middle, 30% wide."""
+    m = (r["low"] + r["high"]) / 2
+    return dollars((.85 * m, 1.15 * m))
+
+
+def live(acc: list[dict], rows: list[dict]) -> dict[str, str]:
+    """The switch-over rules, set 2026-12-25 before any live auction had ended.
+    Groups go by the top of the range we SHOWED, never by the final price.
+
+    seller (BUI-1642): $50 to $99 tops decide. $100 and up keeps today's range
+    whatever happens here: on past auctions this method cut in-range from 66% to
+    34% there. Under $50 can only block it.
+    narrow (BUI-1655): $50 and up with five or more comps. It reaches $100 and up
+    only if it also holds on enough of those auctions by themselves.
+    """
     T = []
     for r in rows:
         if (r["final_status"] == "sold" and not r["flag_reason"] and r["low"] is not None
@@ -430,48 +477,56 @@ def live(acc: list[dict], rows: list[dict]) -> str:
                 and (parse_day(r["first_priced_at"]) or CUT) >= LIVE_START):
             T.append(dict(r, d=parse_day(r["priced_at"]), y=math.log(r["price"]),
                           e=parse_day(r["end_date"]) or parse_day(r["priced_at"]),
-                          band_source="history", target=True))
+                          band_source="history", target=True,
+                          n=r["comps"] or 0, comps=[]))  # the frozen method reads no comps
     T.sort(key=lambda r: (r["e"], r["item_id"]))
-    top = None
-    for n in range(LIVE_N, len(T) + 1):
-        c = Counter(r["seller"] for r in T[:n])
-        top, most = c.most_common(1)[0]
-        others = n - most
-        if len(c) >= LIVE_SELLERS and others >= LIVE_OUTSIDE_TOP_SELLER:
-            T = T[:n]
-            break
+    verdict = {}
+
+    def sample(name, pool, size):
+        X = first_n(pool, size)
+        if X is None:
+            most = max(Counter(r["seller"] for r in pool).values(), default=0)
+            print(f"{name}: wait, {len(pool)} of {size} auctions, "
+                  f"{len(pool) - most} of {LIVE_OUTSIDE_TOP_SELLER} outside the top seller")
+            verdict[name] = "wait"
+        return X
+
+    def shown(X):
+        return [(r["low"], r["high"]) for r in X]
+
+    X = sample("seller", [r for r in T if 50 <= r["high"] < 100], LIVE_N)
+    if X:
+        cheap = [r for r in T if r["high"] < 50 and r["e"] <= X[-1]["e"]]
+        score = X + cheap
+        ids = {r["item_id"] for r in score}
+        R = sorted([r for r in acc if r["item_id"] not in ids] + score, key=lambda r: r["d"])
+        out = Learned(R, [(r["low"], r["high"]) if r["band_source"] == "history" else None
+                          for r in R], [None] * len(R)).run(["h"])
+        cand = {r["item_id"]: dollars(b) for r, b in zip(R, out) if r.get("target") and b}
+        X, cheap = ([r for r in v if r["item_id"] in cand] for v in (X, cheap))
+        hit, gain, low, rest = paired("seller", X, [cand[r["item_id"]] for r in X], shown(X))
+        worse = bool(cheap) and paired("seller, under $50", cheap,
+                                       [cand[r["item_id"]] for r in cheap], shown(cheap))[1] < 0
+        ok = hit >= .45 and gain >= .03 and low > 0 and rest > 0 and not worse
+        verdict["seller"] = "ship" if ok else "drop"
+
+    enough = [r for r in T if r["high"] >= 50 and r["n"] >= 5]
+    X = sample("narrow", enough, LIVE_N)
+    if X:
+        hit, gain, *_ = paired("narrow", X, [narrow(r) for r in X], shown(X))
+        verdict["narrow"] = "ship" if hit >= .45 and gain > 0 else "drop"
+    X = [r for r in enough if r["high"] >= 100][:LIVE_TOP_N]
+    if len(X) < LIVE_TOP_N:
+        print(f"narrow, $100 and up: wait, {len(X)} of {LIVE_TOP_N} auctions")
+        verdict["narrow $100+"] = "wait"
+    elif verdict["narrow"] != "wait":
+        hit, gain, *_ = paired("narrow, $100 and up", X, [narrow(r) for r in X], shown(X))
+        verdict["narrow $100+"] = ("ship" if verdict["narrow"] == "ship" and hit >= .40
+                                   and gain > 0 else "drop")
     else:
-        c = Counter(r["seller"] for r in T)
-        others = len(T) - max(c.values(), default=0)
-        print(f"wait: {len(T)} of {LIVE_N} auctions, {len(c)} of "
-              f"{LIVE_SELLERS} sellers, {others} of {LIVE_OUTSIDE_TOP_SELLER} outside the top one")
-        return "wait"
-    ids = {r["item_id"] for r in T}
-    R = sorted([r for r in acc if r["item_id"] not in ids] + T, key=lambda r: r["d"])
-    shown = [(r["low"], r["high"]) if r["band_source"] == "history" else None for r in R]
-    out = Learned(R, shown, [None] * len(R)).run(["h"])
-    keep = [bool(r.get("target") and b) for r, b in zip(R, out)]
-    cand = [dollars(b) if k else None for b, k in zip(out, keep)]
-    today = [b if k else None for b, k in zip(shown, keep)]
-    summary("today", R, today)
-    summary("frozen candidate", R, cand, today)
-    ix = [i for i, k in enumerate(keep) if k]
-    gain = np.array([min(3, winkler(today[i], R[i]["price"]))
-                     - min(3, winkler(cand[i], R[i]["price"])) for i in ix])
-    book = np.array([R[i]["comic_id"] or -i for i in ix])
-    rest = np.array([R[i]["seller"] != top for i in ix])
-    groups = {k: np.where(book == k)[0] for k in np.unique(book)}
-    rg = np.random.default_rng(0)
-    keys = np.array(list(groups))
-    bs = [gain[np.concatenate([groups[k] for k in rg.choice(keys, len(keys))])].mean()
-          for _ in range(2000)]
-    low, high = np.percentile(bs, [2.5, 97.5])
-    hit = np.mean([cand[i][0] <= R[i]["price"] <= cand[i][1] for i in ix])
-    ship = gain.mean() >= .03 and low > 0 and gain[rest].mean() > 0 and hit >= .45
-    print(f"mean capped Winkler falls {gain.mean():+.3f} [{low:+.3f}, {high:+.3f}], "
-          f"outside {top} {gain[rest].mean():+.3f}, in range {100 * hit:.0f}%: "
-          + ("ship" if ship else "drop"))
-    return "ship" if ship else "drop"
+        verdict["narrow $100+"] = "wait"
+    print(", ".join(f"{k}: {v}" for k, v in verdict.items()))
+    return verdict
 
 
 def main() -> int:
