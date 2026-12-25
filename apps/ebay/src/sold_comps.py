@@ -3124,9 +3124,20 @@ def main(argv=None) -> int:
                    help="Classify slab sale titles from a JSON array of "
                         "{title, issue} ('-' for stdin) and print JSON; no "
                         "fetch, no API key (BUI-1282).")
+    p.add_argument("--check-key", action="store_true",
+                   help="Check that SOLD_COMPS_KEY resolves, print the running "
+                        "source file, and exit (2 if missing). No fetch, no "
+                        "paid lookup; never prints the key (BUI-1657).")
     p.add_argument("--quiet", action="store_true",
                    help="Suppress human summary on stdout.")
     args = p.parse_args(argv)
+
+    if args.check_key:
+        load_sold_comps_key()
+        # deploy.sh compares this path with its own checkout: a copied
+        # (non-editable) install runs from site-packages instead.
+        print(f"SOLD_COMPS_KEY found; source {Path(__file__).resolve()}")
+        return 0
 
     # BUI-1282: a local, keyless classification mode for comic-fmv's
     # PriceCharting append. Handled before the API key load on purpose.
