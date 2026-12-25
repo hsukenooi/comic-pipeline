@@ -76,3 +76,26 @@ def test_a_half_written_line_is_ignored(tmp_path):
     go([row()], p)
     p.write_text(p.read_text() + '{"kind": "bi\n')
     assert go([row()], p)[1] == []
+
+
+def test_the_real_search_returns_copies_and_reports_a_failure(monkeypatch):
+    import ebay_fetch
+    monkeypatch.setattr(lb, "load_config", lambda: ("a", "b", "https://x"))
+    monkeypatch.setattr(lb, "get_token", lambda *a: "t")
+    monkeypatch.setattr(ebay_fetch.time, "sleep", lambda s: None)
+
+    class Resp:
+        text, headers = "", {}
+
+        def __init__(self, code):
+            self.status_code = code
+
+        def json(self):
+            return {"itemSummaries": [{"itemId": "v1|9|0", "title": "X-Men 99"}], "total": 1}
+
+    monkeypatch.setattr(ebay_fetch.requests, "get", lambda *a, **k: Resp(200))
+    _, search = lb._ebay()
+    assert [c["item_id"] for c in search("X-Men 99")] == ["9"]
+    monkeypatch.setattr(ebay_fetch.requests, "get", lambda *a, **k: Resp(500))
+    with pytest.raises(lb.EbayFailed):
+        search("X-Men 99")
