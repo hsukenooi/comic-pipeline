@@ -116,7 +116,7 @@ def _ebay() -> tuple[Callable, Callable]:
 
     def search(words: str) -> list[dict]:
         errors: list[str] = []
-        found = search_by_keyword(words, token, base_url, max_results=MAX_COPIES, retries=0,
+        found = search_by_keyword(words, token, base_url, max_results=MAX_COPIES, retries=1,
                                   on_error=errors.append)
         if errors:  # a failed search must not be saved as "no other copies"
             raise EbayFailed(errors[0])
