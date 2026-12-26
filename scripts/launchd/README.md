@@ -199,54 +199,6 @@ scripts/launchd/install.sh com.comics.late-bids
 Data: `~/.comics-server/late-bids.jsonl`. Logs: `~/.comics-server/late-bids.log`
 and `.error.log`. It has no heartbeat: a missed run loses research data only.
 
-## com.comics.em-batch-nightly.plist (BUI-972, Retired)
-
-**Retired in BUI-1584. Do not install it.** The nightly ticket run in
-`~/.claude/scripts/ticket-nightly/` works `comics` tickets now, and two jobs would
-pick up the same ones. The rest of this section is history.
-
-Ran `scripts/em-batch-nightly.sh` at 01:00 every night: picks up to
-`EM_BATCH_NIGHTLY_CAP` (default 8) unassigned `comics` tickets in Today,
-Soon, or Someday, and runs `/em-batch mode:autonomous` over them in a fresh
-detached worktree, headless, through implement, review, CI, merge, deploy,
-and close. Nothing is pushed to the user: each ticket's closing comment in
-Linear is the record, and the run's summary is saved under the state dir.
-With fewer than three tickets the prompt forces one Sonnet sub-agent per
-ticket (`EM_BATCH_NIGHTLY_SMALL_DELEGATE=0` disables, BUI-1297).
-The wrapper's header documents the knobs and the `--dry-run` / `--tickets` /
-`--resume-run` switches.
-
-Preconditions, all user-authored (the run never widens its own permissions):
-
-- The allow rules in `.claude/settings.local.json` of the shared checkout
-  (listed in `.claude/em-batch.md` under **Unattended**). The run loads
-  that file with `--settings` and runs with `--permission-prompts none`, so
-  a missing rule is a denied step and a held ticket, never a hung job.
-- `gh auth status` green and `~/.config/linear/credentials.toml` readable
-  for the launchd user.
-
-Install:
-
-```bash
-cp scripts/launchd/com.comics.em-batch-nightly.plist \
-  "$HOME/Library/LaunchAgents/com.comics.em-batch-nightly.plist"
-launchctl unload "$HOME/Library/LaunchAgents/com.comics.em-batch-nightly.plist" 2>/dev/null || true
-launchctl load -w "$HOME/Library/LaunchAgents/com.comics.em-batch-nightly.plist"
-```
-
-Check the wiring without a model run, then run it for real once:
-
-```bash
-scripts/em-batch-nightly.sh --dry-run
-launchctl kickstart -k "gui/$(id -u)/com.comics.em-batch-nightly"
-tail -f ~/Library/Logs/em-batch-nightly.log
-```
-
-Per-run state (prompt, raw result JSON, summary, handoff) lands in
-`~/.local/state/em-batch-nightly/runs/<date>/`. Turn the job off with
-`launchctl unload -w` on the installed plist; a lock directory under
-`~/.local/state/em-batch-nightly/` keeps two runs from overlapping.
-
 ## External drive gate (BUI-1501)
 
 `require-volume.sh` runs a job only when an external volume is mounted:
