@@ -171,6 +171,9 @@ check_cli_sha "ebay-auth"  ebay-auth
 check_cli_sha "ebay-watchlist" ebay-watchlist
 check_cli_sha "ebay-bid-status" ebay-bid-status
 
+# BUI-1657: a SHA match does not prove the install can price anything.
+"$REPO_ROOT/scripts/lib/check-ebay-install.sh" "$REPO_ROOT" || fail=1
+
 # COMICS_SERVER_URL was already resolved above (before the install/sync/
 # kickstart steps); re-health-gate it now that the server has been restarted.
 if comics_health_gate; then
@@ -199,7 +202,7 @@ fi
 
 echo
 if [ "$fail" -ne 0 ]; then
-  echo "DEPLOY FAILED: not every component is running merged HEAD ($MERGED_SHA)." >&2
+  echo "DEPLOY FAILED: see the FAIL lines above (merged HEAD $MERGED_SHA)." >&2
   exit 1
 fi
 echo "Deploy verified: every component is running merged HEAD ($MERGED_SHA)."

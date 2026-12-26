@@ -459,6 +459,7 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "T")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
     monkeypatch.setattr(sa.slab_deals, "_health_gate", lambda base: None)
+    monkeypatch.setattr(sa, "check_price_key", lambda: None)
     rec = {"posts": [], "tg": [], "prev": []}
 
     def get(base, path, params=None):
@@ -621,6 +622,42 @@ def test_run_fmv_nonzero_exit_is_hard(monkeypatch):
     with pytest.raises(sa.SlabAlertError):
         sa.run_fmv([{"item_id": "1"}], probe=True)
     assert sa.run_fmv([], probe=False) == {}
+
+
+# --- price key preflight (BUI-1657) --------------------------------------------
+
+REAL_CHECK_PRICE_KEY = sa.check_price_key
+
+
+def test_missing_key_stops_the_scan_before_any_search_and_sends_the_notice(
+        server, monkeypatch):
+    class P:
+        returncode, stderr = 2, "Error: SOLD_COMPS_KEY not found."
+    cmds, searches = [], []
+    monkeypatch.setattr(sa, "check_price_key", REAL_CHECK_PRICE_KEY)
+    monkeypatch.setattr(sa.subprocess, "run", lambda cmd, **k: cmds.append(cmd) or P())
+    real_scan = sa.scan
+    code = _main(monkeypatch, lambda **k: real_scan(
+        search=lambda *a, **kw: searches.append(a) or [], **k))
+    assert code == 1 and searches == [] and server["posts"] == []
+    assert cmds == [["ebay-sold-comps", "--check-key"]]
+    (method, payload), = server["tg"]
+    assert method == "sendMessage"
+    assert payload["text"].startswith("Slab alerts scan failed.")
+    assert "SOLD_COMPS_KEY not found" in payload["text"]
+
+
+def test_price_key_check_passes_and_handles_a_missing_command(monkeypatch):
+    class P:
+        returncode, stderr = 0, ""
+    monkeypatch.setattr(sa.subprocess, "run", lambda *a, **k: P())
+    REAL_CHECK_PRICE_KEY()
+
+    def gone(*a, **k):
+        raise FileNotFoundError("ebay-sold-comps")
+    monkeypatch.setattr(sa.subprocess, "run", gone)
+    with pytest.raises(sa.SlabAlertError):
+        REAL_CHECK_PRICE_KEY()
 
 
 # --- failure notice -----------------------------------------------------------

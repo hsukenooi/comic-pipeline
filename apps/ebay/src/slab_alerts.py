@@ -64,6 +64,10 @@ A copy's alert state is written only after Telegram accepts its message, so
 a failed send retries next scan rather than going silent, and the copies
 already sent are not sent again.
 
+Before the first search, `ebay-sold-comps --check-key` must pass (BUI-1657):
+without the sold-price key no copy can be priced, so the scan fails there
+instead of spending the day's eBay calls first.
+
 A failed scan (exit 1) or a partial one (exit 2: a search, getItem, or
 comic-fmv row failed) sends a short Telegram notice with the counts, so a
 broken scan never reads as a quiet one. If Telegram is the failure, the
@@ -412,6 +416,20 @@ def run_fmv(rows: list[dict], *, probe: bool) -> dict[str, dict]:
         if item_id:
             by_item[str(item_id)] = fmv_of_row(r)
     return by_item
+
+
+def check_price_key() -> None:
+    """Fail before the first eBay search when no copy could be priced anyway
+    (BUI-1657). Runs the same PATH command comic-fmv does, because a bad
+    install breaks that one. Free: no paid lookup, and no key is printed."""
+    try:
+        proc = subprocess.run(["ebay-sold-comps", "--check-key"],
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise SlabAlertError(f"ebay-sold-comps failed to run: {e}") from e
+    if proc.returncode != 0:
+        raise SlabAlertError("price key check failed before any eBay search: "
+                             f"{proc.stderr.strip()[-300:]}")
 
 
 def fmv_of_row(row: dict) -> dict:
@@ -801,6 +819,7 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
         slab_deals._health_gate(base)
     except slab_deals.SlabDealsError as e:
         raise SlabAlertError(str(e)) from e
+    check_price_key()
     warnings: list[str] = []
     buttons = read_buttons()
     if not dry_run:

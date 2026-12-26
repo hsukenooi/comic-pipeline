@@ -16,7 +16,11 @@ The repo is a **uv workspace**: `packages/*` + `plugins/*` are members, and `uv 
 # component reports the merged HEAD git SHA — via each console script's --version and the
 # comics server's /health — failing loudly instead of leaving stale code running silently.
 # See scripts/deploy.sh's header for the three incidents (BUI-365, BUI-455, BUI-377) this
-# replaces having to remember by hand.
+# replaces having to remember by hand. It also fails when the eBay tools are not an editable
+# install from this checkout, or when SOLD_COMPS_KEY does not resolve (BUI-1657).
+# Install the shared tools only this way (or with install.sh), from the deploy checkout. Never
+# `uv tool install` from a worktree: a copied install cannot find apps/ebay/.env, and every
+# sold-price lookup fails. Check any time, free: `ebay-sold-comps --check-key`.
 ./scripts/deploy.sh
 
 # Sync the workspace env (packages/* + plugins/*) for development + tests
