@@ -4,6 +4,7 @@ import base64
 import copy
 import json
 from datetime import datetime, timezone
+from email.utils import format_datetime
 from pathlib import Path
 
 import pytest
@@ -320,8 +321,10 @@ def test_order_search_failure_exits_1(monkeypatch, hart_order, tmp_path):
 
 
 def test_unparsed_exits_3_and_json_payload(monkeypatch, tmp_path, capsys):
+    # main() uses the real clock, so the mail must be recent whenever this runs.
     odd = make("o1", "Some Shop <hi@shop.test>", "Order #55 received",
-               "Order #55\n12826 NE Airport Way\n")
+               "Order #55\n12826 NE Airport Way\n",
+               date=format_datetime(datetime.now(timezone.utc)))
     monkeypatch.setattr(eb, "fetch_messages",
                         lambda q, m, w=8: so.Fetched([odd], False, 1))
     assert eb.main(["--json", "--ledger", str(tmp_path / "none.json")]) == 3

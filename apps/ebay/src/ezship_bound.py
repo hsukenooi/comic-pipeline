@@ -871,8 +871,7 @@ def _run_submit_locked(args, server_url, inflight_path, attention_path):
         report = build_report(fetched.messages, ledger, args.days, args.order_days,
                               categories=categories, ezship=ezship)
     except EzshipSessionExpired as exc:
-        ss.notify("ezship-bound: EZShip session expired. Run: ezship set-cookie.")
-        return _submit_fail(str(exc), server_url, SUBMIT_EXIT_SESSION_EXPIRED)
+        return _submit_fail(f"{exc} Run: ezship set-cookie", server_url, SUBMIT_EXIT_SESSION_EXPIRED)
     except (ShippedOrdersError, ss.InflightError) as exc:
         return _submit_fail(str(exc), server_url)
     report["truncated"] = report["truncated"] or fetched.truncated
@@ -929,12 +928,9 @@ def _submit_ready(report, args, server_url, inflight, inflight_path, done):
             inflight.pop(key, None)
             ss._save_or_warn(inflight_path, inflight)
         if code == SUBMIT_EXIT_SESSION_EXPIRED:
-            ss.notify("ezship-bound: EZShip session expired. Run: ezship set-cookie. "
-                      "Batch stopped.")
             return _submit_fail(f"EZShip session expired (exit 3); stopped before "
-                                f"{tracking}", server_url, SUBMIT_EXIT_SESSION_EXPIRED)
+                                f"{tracking}. Run: ezship set-cookie", server_url, SUBMIT_EXIT_SESSION_EXPIRED)
         if code == LAUNCH_FAILED:
-            ss.notify(f"ezship-bound: EZShip could not be launched: {detail}"[:200])
             return _submit_fail(f"ezship launch failure: {detail}", server_url)
         try:
             landed = key in load_ledger(args.ledger)
@@ -954,15 +950,13 @@ def _submit_ready(report, args, server_url, inflight, inflight_path, done):
         state = "unconfirmed" if unconfirmed else "failed"
         inflight[key] = {"since": inflight[key]["since"], "state": f"{state} exit={code}"}
         ss._save_or_warn(inflight_path, inflight)
-        ss.notify(f"ezship-bound: {tracking} {state} (exit {code}) and quarantined; "
-                  f"batch stopped. Check EZShip, then: {ss.clear_command(tracking)}"[:250])
+        fix = f"quarantined; batch stopped. Check EZShip, then: {ss.clear_command(tracking)}"
         if unconfirmed:
             # Exit 0 with no ledger entry, a timeout, or a failure that still
             # wrote the ledger: the outcome is unknown.
             return _submit_fail(f"unconfirmed submission of {tracking} (exit={code}, "
-                                f"ledger={'yes' if landed else 'no'}): {detail}", server_url)
-        return _submit_fail(f"EZShip rejected {tracking} (exit {code}); quarantined: "
-                            f"{detail}", server_url, SUBMIT_EXIT_SOME_REJECTED)
+                                f"ledger={'yes' if landed else 'no'}), {fix}. {detail}", server_url)
+        return _submit_fail(f"EZShip rejected {tracking} (exit {code}), {fix}. {detail}", server_url, SUBMIT_EXIT_SOME_REJECTED)
     return SUBMIT_EXIT_OK
 
 

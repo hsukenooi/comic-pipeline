@@ -44,7 +44,7 @@ class Harness:
         self.inflight = tmp_path / "auto-submit-inflight.json"
         self.attention = tmp_path / "attention.json"
         self.codes = list(codes or [])
-        self.calls, self.notes, self.pings = [], [], []
+        self.calls, self.pings = [], []
         shipping = load("hart_shipping.json")
 
         def fetch(query, max_results, max_workers=8):
@@ -58,7 +58,6 @@ class Harness:
         monkeypatch.setattr(eb, "load_ezship_trackings", lambda: set())
         monkeypatch.setattr(eb, "load_live_categories", eb.load_categories)
         monkeypatch.setattr(eb, "run_submit_command", self._run)
-        monkeypatch.setattr(ss, "notify", self.notes.append)
         monkeypatch.setattr(eb, "ping_submit_heartbeat",
                             lambda url, ok, detail: self.pings.append((ok, detail)))
 
@@ -118,7 +117,6 @@ def test_unmatched_item_is_held_and_logged_once(monkeypatch, tmp_path, capsys):
     h = Harness(monkeypatch, tmp_path, [order])
     assert h.main() == 0
     assert h.calls == []
-    assert h.notes == []                                # BUI-1667: in the Comics morning report
     out = capsys.readouterr().out
     assert "new_attention=1" in out and "new, needs a person: " in out and "no_category" in out
     assert h.pings and h.pings[-1][0] is True          # a hold is a correct outcome
@@ -133,7 +131,7 @@ def test_expired_cookie_stops_and_clears_the_marker(monkeypatch, tmp_path):
     assert h.main() == 3
     assert json.loads(h.inflight.read_text()) == {}
     assert h.pings[-1][0] is False
-    assert any("set-cookie" in n for n in h.notes)
+    assert "set-cookie" in h.pings[-1][1]
 
 
 def test_rejected_order_is_quarantined_and_held_next_run(monkeypatch, tmp_path, capsys):
@@ -261,7 +259,6 @@ def test_first_failure_stops_the_batch(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(eb, "run_submit_command", lambda f: (calls.append(f), (1, "no"))[1])
     monkeypatch.setattr(eb, "ping_submit_heartbeat", lambda *a: None)
-    monkeypatch.setattr(ss, "notify", lambda m: None)
     rows = [{"status": eb.READY, "merchant": "M", "order_number": str(i),
              "proposal": {"tracking": f"T{i}", "category": "Socks", "category_id": "875",
                           "declared_value": "$2.00"}} for i in range(2)]
