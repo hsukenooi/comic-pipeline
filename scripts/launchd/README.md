@@ -95,9 +95,10 @@ comics-api GET /api/comics/health/heartbeats
 Runs `ebay-shipped --auto-submit` every 3 days. It reads the buyer's eBay
 orders (Trading `GetOrders`, 30 days), groups them by tracking number, and
 runs `ezship new` once per tracking number the EZShip ledger has not seen.
-Non-US ship-from orders and carriers outside EZShip's seven are held with a
-Telegram alert and never submitted. An expired EZShip cookie (exit 3)
-stops the batch and notifies. Heartbeat contract: `ebay-shipped-submit` in
+Non-US ship-from orders and carriers outside EZShip's seven are held and
+logged, never submitted. The Comics morning report lists held orders
+(BUI-1667). An expired EZShip cookie (exit 3) stops the batch and reports a
+heartbeat failure, which the Automations project picks up (BUI-1666). Heartbeat contract: `ebay-shipped-submit` in
 `docs/reference/job-heartbeat-contract.md`.
 
 Preconditions: `ebay-auth login` done (user token), `ezship` cookie set,
@@ -121,17 +122,17 @@ Since BUI-1267 the job runs `scripts/ebay-shipped-and-wins.sh`, which runs
 `ebay-shipped --auto-submit` and then `gixen record-wins`. That second step
 records new Gixen wins in the collection on the comics server (the
 unattended half of `/comic:collection-add`). Wins that need review stay
-unseen and raise a notification; run `/comic:collection-add` to resolve
-them. It writes no CSV: `/comic:collection-sync` exports pending rows
+unseen and appear in the Comics morning report (BUI-1667); run
+`/comic:collection-add` to resolve them. It writes no CSV: `/comic:collection-sync` exports pending rows
 itself. Each step pings its own heartbeat (`ebay-shipped-submit`,
 `record-wins`) and runs whether or not the other failed. Rehearse the
 second step without writing anything with `gixen record-win-prep`.
 
 Since BUI-1425 a third step runs `ezship-bound --submit`. It submits non-eBay
 orders shipped to the EZShip warehouse (found in Gmail) and holds any order
-it can't place in one EZShip category with confidence. A new hold raises one
-Telegram alert, and an expired cookie (exit 3) raises the same alert as
-`ebay-shipped`. It pings the `ezship-bound-submit` heartbeat and shares
+it can't place in one EZShip category with confidence. Held orders appear in
+the Comics morning report (BUI-1667), and an expired cookie (exit 3) is
+reported the same way as for `ebay-shipped`. It pings the `ezship-bound-submit` heartbeat and shares
 `ebay-shipped`'s run lock and in-flight quarantine. Rehearse it without
 submitting by running plain `ezship-bound`, which reports only.
 
