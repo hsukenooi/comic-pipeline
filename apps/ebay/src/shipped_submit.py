@@ -15,7 +15,7 @@ Rules, each pinned by a test:
   identified titles); a miss falls back to the eBay listing title.
 * Declared value is never computed: `-d` is omitted so the CLI default of $10
   applies.
-* HOLD (notify, never submit) when the item ships from outside the US, when its
+* HOLD (log, never submit; the Comics morning report lists it) when the item ships from outside the US, when its
   location cannot be read as a US place, or when the carrier is not one of the
   seven EZShip carriers.
 * `ezship new` exit 3 (expired cookie) stops the whole batch and notifies.
@@ -574,8 +574,11 @@ def _run_locked(ledger_path, load_ledger, dry_run, holds_path, inflight_path,
     notified = load_holds_state(holds_path)
     new_holds = [d for d in decisions if d["action"] == "hold" and d["tracking"].upper() not in notified]
     if new_holds:
-        notify("EZShip hold (not submitted): " + "; ".join(
-            f"{d['tracking']} {d['reason']}" for d in new_holds)[:200])
+        # BUI-1667: holds reach him in the Comics morning report, which reads
+        # `--auto-submit --dry-run --json` live. Here they are only logged. stderr:
+        # stdout may be --json.
+        print("EZShip hold (not submitted): " + "; ".join(
+            f"{d['tracking']} {d['reason']}" for d in new_holds), file=sys.stderr)
         save_holds_state(holds_path, notified | {d["tracking"].upper() for d in new_holds})
 
     rejected, submitted_count = [], 0

@@ -672,6 +672,8 @@ def build_report(messages, ledger, days, order_days, search_max=_DEFAULT_SEARCH_
         body = decode_body(message.get("payload") or {})
         found, _ur, _lr = extract_shipments(body, _plain_text(body))
         merchant = parse_merchant(hdrs.get("From", "")) or hdrs.get("From", "")
+        if found and all(submitted_via(t) for _c, t, _v, _s in found):
+            continue        # entered on EZShip by hand since
         if found:
             orphans.append({
                 "status": ORPHAN, "merchant": merchant,
@@ -748,7 +750,8 @@ def render_table(report) -> str:
 #
 # * Only ready_to_submit rows submit. Every row that needs a person (hold,
 #   no_category, unsupported_carrier, shipped_no_tracking, orphan_shipment,
-#   unparsed) is notified once and never submitted.
+#   unparsed) is logged and never submitted. The Comics morning report lists it
+#   from `--json`, so `--json` holds and prices rows exactly as `--submit` does.
 # * The category list is read live from EZShip, so the minimum sent is the one
 #   EZShip states today.
 # * An in-flight marker is written before each `ezship new` and cleared only on
@@ -798,6 +801,18 @@ def run_submit_command(fields: dict):
         return LAUNCH_FAILED, f"could not launch ezship: {exc}"
     tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [""]
     return proc.returncode, tail[0]
+
+
+def hold_quarantined(report, inflight) -> None:
+    """A quarantined tracking number is held until a person clears it."""
+    for row in report["orders"]:
+        mark = inflight.get(str(row.get("tracking", "")).upper())
+        if mark and row["status"] == READY:
+            row["status"] = HOLD
+            row.pop("proposal", None)
+            row["reason"] = (f"QUARANTINED since {mark.get('since', '?')} "
+                             f"({mark.get('state', '?')}): check EZShip, then run: "
+                             f"{ss.clear_command(row['tracking'])}")
 
 
 def attention_items(report) -> list:
@@ -863,16 +878,7 @@ def _run_submit_locked(args, server_url, inflight_path, attention_path):
     report["truncated"] = report["truncated"] or fetched.truncated
     report["ezship_orders"] = len(ezship)
 
-    # A quarantined tracking number is held until a person clears it.
-    for row in report["orders"]:
-        mark = inflight.get(str(row.get("tracking", "")).upper())
-        if mark and row["status"] == READY:
-            row["status"] = HOLD
-            row.pop("proposal", None)
-            row["reason"] = (f"QUARANTINED since {mark.get('since', '?')} "
-                             f"({mark.get('state', '?')}): check EZShip, then run: "
-                             f"{ss.clear_command(row['tracking'])}")
-
+    hold_quarantined(report, inflight)
     print(render_table(report))
     if report["truncated"]:
         return _submit_fail("a Gmail search was truncated; nothing submitted",
@@ -881,17 +887,17 @@ def _run_submit_locked(args, server_url, inflight_path, attention_path):
     items = attention_items(report)
     seen = ss.load_holds_state(attention_path)
     new = [(k, text) for k, text in items if k not in seen]
-    if new:
-        ss.notify(("ezship-bound needs you: " + "; ".join(t for _k, t in new))[:200])
-    # Keep only keys still present, so a row that clears and returns alerts again.
+    # BUI-1667: held rows reach him in the Comics morning report, which reads
+    # `ezship-bound --json` live. Here they are only logged.
+    for _k, text in new:
+        print(f"new, needs a person: {text}")
+    # Keep only keys still present, so a row that clears and returns counts as new.
     ss.save_holds_state(attention_path, {k for k, _t in items})
 
     done = {"submitted": 0}
     try:
         code = _submit_ready(report, args, server_url, inflight, inflight_path, done)
     finally:
-        # The wrapper reads this line on every exit to raise the Telegram hold
-        # alert, so a failed submit never swallows a new hold.
         print(f"ezship-bound: submitted={done['submitted']} attention={len(items)} "
               f"new_attention={len(new)}")
     if code == SUBMIT_EXIT_OK:
@@ -988,8 +994,8 @@ def main(argv=None):
     parser.add_argument("--max-results", type=int, default=400, metavar="N")
     parser.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER, metavar="PATH")
     parser.add_argument("--submit", action="store_true",
-                        help="Submit every ready_to_submit order to EZShip and notify "
-                             "on rows that need a person (BUI-1425).")
+                        help="Submit every ready_to_submit order to EZShip and log "
+                             "the rows that need a person (BUI-1425).")
     args = parser.parse_args(argv)
     if min(args.days, args.order_days, args.max_results) < 1:
         parser.error("--days, --order-days, and --max-results must be at least 1")
@@ -1004,11 +1010,13 @@ def main(argv=None):
     query = _search_query(window)
     try:
         ledger = load_ledger(args.ledger)
+        inflight = ss.load_inflight(ss.DEFAULT_INFLIGHT_STATE)
         ezship = load_ezship_trackings()
         fetched = fetch_messages(query, args.max_results)
         report = build_report(fetched.messages, ledger, args.days, args.order_days,
-                              ezship=ezship)
-    except ShippedOrdersError as exc:
+                              categories=load_live_categories(), ezship=ezship)
+        hold_quarantined(report, inflight)
+    except (ShippedOrdersError, ss.InflightError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return _EXIT_HARD_FAILURE
     report["truncated"] = report["truncated"] or fetched.truncated

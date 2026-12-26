@@ -239,14 +239,15 @@ def test_ledgered_tracking_is_never_resubmitted(monkeypatch, tmp_path):
     assert env.ezship_calls == ["1Z999AA10123456784"]
 
 
-def test_hold_notifies_once_and_does_not_submit(monkeypatch, tmp_path):
+def test_hold_is_logged_once_and_neither_sent_nor_submitted(monkeypatch, tmp_path, capsys):
     rows = rows_from(order("O1", [txn("1", carrier="Royal Mail", number="RM123456789GB")]))
     env = Env(monkeypatch, tmp_path, rows)
     assert env.go() == 0
-    assert env.ezship_calls == [] and len(env.notes) == 1 and "RM123456789GB" in env.notes[0]
+    assert env.ezship_calls == [] and env.notes == []  # BUI-1667: in the Comics morning report
+    assert "EZShip hold (not submitted): RM123456789GB" in capsys.readouterr().err
     assert env.pings and env.pings[0][0] is True  # a hold is a correct outcome
     env.go()
-    assert len(env.notes) == 1  # not re-notified on the next run
+    assert "EZShip hold (not submitted)" not in capsys.readouterr().err  # logged once
 
 
 def test_exit_3_stops_batch_notifies_and_withholds_heartbeat(monkeypatch, tmp_path):

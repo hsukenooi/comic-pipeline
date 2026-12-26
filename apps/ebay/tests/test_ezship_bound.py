@@ -79,6 +79,8 @@ def search(monkeypatch):
 def no_ezship(monkeypatch):
     """main() never shells out to the real ezship CLI in tests."""
     monkeypatch.setattr(eb, "load_ezship_trackings", lambda: set())
+    monkeypatch.setattr(eb, "load_live_categories", eb.load_categories)
+    monkeypatch.setattr(eb.ss, "load_inflight", lambda path: {})
 
 
 def report(messages, ledger=frozenset(), **kw):
@@ -196,6 +198,8 @@ def test_orphan_shipment(search):
     assert rep["orders"] == []
     assert rep["orphans"][0]["status"] == eb.ORPHAN
     assert rep["orphans"][0]["trackings"] == [HART_TRACKING]
+    entered = eb.build_report([ship], {}, 45, 180, now=NOW, ezship={HART_TRACKING})
+    assert entered["orphans"] == entered["unparsed"] == []     # BUI-1667: entered by hand since
 
 
 def test_sock_and_comic_get_no_category(search):

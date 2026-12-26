@@ -1571,8 +1571,8 @@ def record_wins_cmd():
     The scheduled half of /comic:collection-add: `record-win-prep`, then one
     record-win/commit POST of the ready wins with no resolved reviews. The
     server marks exactly the committed item_ids seen, so needs_review rows
-    stay unseen for the next attended /comic:collection-add; a notification
-    names their count. No CSV export: /comic:collection-sync exports pending
+    stay unseen for the next attended /comic:collection-add, and the Comics
+    morning report lists them (BUI-1667). No CSV export: /comic:collection-sync exports pending
     rows itself. Pings the `record-wins` heartbeat on success, /failure
     otherwise.
     """
@@ -1635,13 +1635,10 @@ def record_wins_cmd():
                 f"{len(held)} won auction(s) held on a record-win self-collision "
                 f"(item {', '.join(held)}). Run /comic:collection-add."
             )
-            # stdout line the wrapper (scripts/ebay-shipped-and-wins.sh) matches.
             click.echo(f"record-wins: {len(held)} held (self-collision)")
             click.echo(f"WARNING: {held_msg}", err=True)
             _notify(held_msg)
 
-    if needs_review:
-        _notify(f"{len(needs_review)} won auction(s) need review. Run /comic:collection-add.")
     _ping_record_wins(
         server_url,
         True,

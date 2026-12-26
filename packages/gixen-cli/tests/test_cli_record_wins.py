@@ -60,13 +60,13 @@ def test_commits_ready_wins_without_resolved_reviews_and_pings_ok():
     notify.assert_not_called()
 
 
-def test_needs_review_only_notifies_skips_commit_and_still_pings_ok():
+def test_needs_review_only_skips_commit_sends_nothing_and_pings_ok():
     result, calls, ping, notify = _run(_payload(needs_review=[{"item_id": "2"}]))
 
     assert result.exit_code == 0, result.output
     assert all(path != COMMIT for _, path, _ in calls)
-    notify.assert_called_once()
-    assert "1 won auction(s) need review" in notify.call_args.args[0]
+    assert "1 need review" in result.output
+    notify.assert_not_called()  # BUI-1667: the Comics morning report lists it
     assert ping.call_args.args[1] is True
 
 
