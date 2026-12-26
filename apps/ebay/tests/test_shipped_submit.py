@@ -178,13 +178,12 @@ class Env:
 
     def __init__(self, monkeypatch, tmp_path, rows, ledger=None, ezship=None):
         self.ledger = {k.upper() for k in (ledger or [])}
-        self.ezship_calls, self.notes, self.pings = [], [], []
+        self.ezship_calls, self.pings = [], []
         self.ezship = ezship or self.ok_ezship
         monkeypatch.setattr(eut, "get_user_access_token", lambda: "tok")
         monkeypatch.setattr(ss, "fetch_transactions", lambda token, **k: rows)
         monkeypatch.setattr(ss, "load_gixen_titles", lambda: ({}, None))
         monkeypatch.setattr(ss, "run_ezship", self._run)
-        monkeypatch.setattr(ss, "notify", self.notes.append)
         monkeypatch.setattr(ss, "ping_heartbeat", lambda url, ok, d: self.pings.append((ok, d)))
         self.holds = tmp_path / "holds.json"
         self.inflight = tmp_path / "auto-submit-inflight.json"
@@ -214,7 +213,7 @@ def test_dry_run_never_calls_ezship_or_writes_state(monkeypatch, tmp_path):
                                                                 number="RM123456789GB")]))
     env = Env(monkeypatch, tmp_path, rows)
     assert env.go(dry_run=True) == 0
-    assert env.ezship_calls == [] and env.notes == [] and env.pings == []
+    assert env.ezship_calls == [] and env.pings == []
     assert not env.holds.exists()
 
 
@@ -239,22 +238,23 @@ def test_ledgered_tracking_is_never_resubmitted(monkeypatch, tmp_path):
     assert env.ezship_calls == ["1Z999AA10123456784"]
 
 
-def test_hold_notifies_once_and_does_not_submit(monkeypatch, tmp_path):
+def test_hold_is_logged_once_and_neither_sent_nor_submitted(monkeypatch, tmp_path, capsys):
     rows = rows_from(order("O1", [txn("1", carrier="Royal Mail", number="RM123456789GB")]))
     env = Env(monkeypatch, tmp_path, rows)
     assert env.go() == 0
-    assert env.ezship_calls == [] and len(env.notes) == 1 and "RM123456789GB" in env.notes[0]
+    assert env.ezship_calls == []  # BUI-1667: in the Comics morning report
+    assert "EZShip hold (not submitted): RM123456789GB" in capsys.readouterr().err
     assert env.pings and env.pings[0][0] is True  # a hold is a correct outcome
     env.go()
-    assert len(env.notes) == 1  # not re-notified on the next run
+    assert "EZShip hold (not submitted)" not in capsys.readouterr().err  # logged once
 
 
-def test_exit_3_stops_batch_notifies_and_withholds_heartbeat(monkeypatch, tmp_path):
+def test_exit_3_stops_batch_and_pings_failure_with_the_fix(monkeypatch, tmp_path):
     env = Env(monkeypatch, tmp_path, two_orders(), ezship=lambda g: (3, "Session expired"))
     assert env.go() == 3
     assert len(env.ezship_calls) == 1  # the second order was never attempted
-    assert any("session expired" in n.lower() for n in env.notes)
     assert [ok for ok, _ in env.pings] == [False]
+    assert "session expired" in env.pings[0][1] and "ezship set-cookie" in env.pings[0][1]
 
 
 def test_rejection_continues_batch_exits_4_and_pings_failure(monkeypatch, tmp_path):
@@ -266,6 +266,7 @@ def test_rejection_continues_batch_exits_4_and_pings_failure(monkeypatch, tmp_pa
     assert env.go() == 4
     assert len(env.ezship_calls) == 2
     assert [ok for ok, _ in env.pings] == [False]
+    assert "ebay-shipped --clear-inflight" in env.pings[0][1] and "1Z999AA10123456784" in env.pings[0][1]
 
 
 def test_exit_0_without_ledger_entry_stops_batch(monkeypatch, tmp_path):
@@ -362,7 +363,7 @@ def test_timeout_quarantines_and_rerun_holds(monkeypatch, tmp_path):
     env.ezship = lambda g: Env.ok_ezship(env, g)
     env.go()
     assert env.ezship_calls == []  # held, never resubmitted
-    assert any("ebay-shipped --clear-inflight" in n and ONE in n for n in env.notes)
+    assert any("ebay-shipped --clear-inflight" in n and ONE in n for _ok, n in env.pings)
 
 
 def test_exit_0_without_ledger_quarantines(monkeypatch, tmp_path):
@@ -489,29 +490,3 @@ def test_item_with_two_tracking_numbers_is_held():
     groups, _ = ss.group_by_tracking(rows_from(order("O1", [t])), {})
     decisions = [ss.classify(g, set()) for g in groups]
     assert len(decisions) == 2 and all(d["action"] == "hold" for d in decisions)
-
-
-class TestNotifyTelegram:
-    """BUI-1508: notify() sends through slab_alerts.notify_failure, never osascript."""
-
-    def test_sends_message_through_slab_alerts(self, monkeypatch):
-        import slab_alerts
-        sent = []
-        monkeypatch.setattr(slab_alerts, "notify_failure", lambda t: sent.append(t) or True)
-        ss.notify("EZShip session expired")
-        assert sent == ["ebay-shipped: EZShip session expired"]
-
-    def test_failed_send_logs_stderr_and_does_not_raise(self, monkeypatch, capsys):
-        import slab_alerts
-        monkeypatch.setattr(slab_alerts, "notify_failure", lambda t: False)
-        ss.notify("x")
-        assert "Telegram alert not sent" in capsys.readouterr().err
-
-    def test_raising_sender_does_not_raise(self, monkeypatch, capsys):
-        import slab_alerts
-
-        def boom(t):
-            raise RuntimeError("no creds")
-        monkeypatch.setattr(slab_alerts, "notify_failure", boom)
-        ss.notify("x")
-        assert "Telegram alert not sent" in capsys.readouterr().err

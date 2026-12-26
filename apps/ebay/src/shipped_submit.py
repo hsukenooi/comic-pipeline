@@ -15,10 +15,10 @@ Rules, each pinned by a test:
   identified titles); a miss falls back to the eBay listing title.
 * Declared value is never computed: `-d` is omitted so the CLI default of $10
   applies.
-* HOLD (notify, never submit) when the item ships from outside the US, when its
+* HOLD (log, never submit; the Comics morning report lists it) when the item ships from outside the US, when its
   location cannot be read as a US place, or when the carrier is not one of the
   seven EZShip carriers.
-* `ezship new` exit 3 (expired cookie) stops the whole batch and notifies.
+* `ezship new` exit 3 (expired cookie) stops the whole batch and reports a failure.
 * `--dry-run` never invokes ezship and never writes any state.
 * The submission ledger is `~/.config/ezship/submitted-orders.json`, written by
   `ezship new` itself on success. This module re-reads it after every call: a
@@ -441,21 +441,11 @@ def _now_iso():
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-# ─── Side effects: ezship, notify, heartbeat ──────────────────────────────────
-
-def notify(message):
-    """Telegram alert through slab_alerts.notify_failure (BUI-1508). A macOS banner
-    from launchd never shows, so it is not the alert. Best effort: a failed send
-    logs to stderr (the launchd log) and never changes the exit code."""
-    try:
-        import slab_alerts
-        sent = slab_alerts.notify_failure(f"ebay-shipped: {message}")
-    except Exception as e:  # noqa: BLE001 - an alert must never break the job
-        print(f"ERROR BUI-1508: Telegram alert not sent: {e}", file=sys.stderr)
-        return
-    if not sent:
-        print("ERROR BUI-1508: Telegram alert not sent", file=sys.stderr)
-
+# ─── Side effects: ezship, heartbeat ──────────────────────────────────────────
+#
+# No Telegram here. A failure POSTs its heartbeat and exits non-zero, and the failure
+# watch on the Mini opens a thread in the Automations project (BUI-1666). So each
+# failure message carries its own fix.
 
 def ezship_command(group):
     launcher = shlex.split(os.environ.get(EZSHIP_CMD_ENV, "")) or list(DEFAULT_EZSHIP_CMD)
@@ -574,8 +564,11 @@ def _run_locked(ledger_path, load_ledger, dry_run, holds_path, inflight_path,
     notified = load_holds_state(holds_path)
     new_holds = [d for d in decisions if d["action"] == "hold" and d["tracking"].upper() not in notified]
     if new_holds:
-        notify("EZShip hold (not submitted): " + "; ".join(
-            f"{d['tracking']} {d['reason']}" for d in new_holds)[:200])
+        # BUI-1667: holds reach him in the Comics morning report, which reads
+        # `--auto-submit --dry-run --json` live. Here they are only logged. stderr:
+        # stdout may be --json.
+        print("EZShip hold (not submitted): " + "; ".join(
+            f"{d['tracking']} {d['reason']}" for d in new_holds), file=sys.stderr)
         save_holds_state(holds_path, notified | {d["tracking"].upper() for d in new_holds})
 
     rejected, submitted_count = [], 0
@@ -597,11 +590,9 @@ def _run_locked(ledger_path, load_ledger, dry_run, holds_path, inflight_path,
             inflight.pop(key, None)
             _save_or_warn(inflight_path, inflight)
         if code == EXIT_SESSION_EXPIRED:
-            notify("EZShip session expired. Run: ezship set-cookie. Batch stopped.")
             return _fail("EZShip session expired (exit 3); stopped before "
-                         f"{d['tracking']}", server_url, dry_run, EXIT_SESSION_EXPIRED)
+                         f"{d['tracking']}. Run: ezship set-cookie", server_url, dry_run, EXIT_SESSION_EXPIRED)
         if code == -1:  # ezship could not even launch: every remaining order would fail alike
-            notify(f"EZShip could not be launched: {detail}"[:200])
             return _fail(f"ezship launch failure: {detail}", server_url, dry_run)
         # Re-read the ledger: it is the only proof a submission landed, and the
         # only thing standing between a rerun and a second real shipment.
@@ -622,10 +613,10 @@ def _run_locked(ledger_path, load_ledger, dry_run, holds_path, inflight_path,
             # can double-submit.
             inflight[key] = {"since": inflight[key]["since"], "state": f"unconfirmed exit={code}"}
             _save_or_warn(inflight_path, inflight)
-            notify(f"EZShip submission of {d['tracking']} is unconfirmed and quarantined; "
-                   f"batch stopped. Check EZShip, then: {clear_command(d['tracking'])}"[:250])
             return _fail(f"unconfirmed submission of {d['tracking']} (exit={code}, "
-                         f"ledger={'yes' if landed else 'no'}): {detail}", server_url, dry_run)
+                         f"ledger={'yes' if landed else 'no'}), quarantined; batch stopped. "
+                         f"Check EZShip, then: {clear_command(d['tracking'])}. {detail}",
+                         server_url, dry_run)
         else:
             # Exit 1 is ambiguous (a dropped connection can follow acceptance), so
             # the marker stays: this tracking number is quarantined, not retried.
@@ -636,8 +627,9 @@ def _run_locked(ledger_path, load_ledger, dry_run, holds_path, inflight_path,
                   f"{clear_command(d['tracking'])}: {detail}", file=sys.stderr)
 
     if rejected:
-        notify(f"EZShip rejected {len(rejected)} order(s): {', '.join(rejected)}"[:200])
-        return _fail(f"{len(rejected)} order(s) rejected: {', '.join(rejected)}",
+        # The fix comes first: the heartbeat keeps only 300 characters.
+        return _fail(f"{len(rejected)} order(s) rejected and quarantined. Check EZShip, then for "
+                     f"each: {clear_command('TRACKING')}. Rejected: {', '.join(rejected)}",
                      server_url, dry_run, EXIT_SOME_REJECTED)
 
     detail = (f"submitted={submitted_count} held={sum(d['action'] == 'hold' for d in decisions)} "

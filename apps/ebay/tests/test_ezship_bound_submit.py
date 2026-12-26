@@ -44,7 +44,7 @@ class Harness:
         self.inflight = tmp_path / "auto-submit-inflight.json"
         self.attention = tmp_path / "attention.json"
         self.codes = list(codes or [])
-        self.calls, self.notes, self.pings = [], [], []
+        self.calls, self.pings = [], []
         shipping = load("hart_shipping.json")
 
         def fetch(query, max_results, max_workers=8):
@@ -58,7 +58,6 @@ class Harness:
         monkeypatch.setattr(eb, "load_ezship_trackings", lambda: set())
         monkeypatch.setattr(eb, "load_live_categories", eb.load_categories)
         monkeypatch.setattr(eb, "run_submit_command", self._run)
-        monkeypatch.setattr(ss, "notify", self.notes.append)
         monkeypatch.setattr(eb, "ping_submit_heartbeat",
                             lambda url, ok, detail: self.pings.append((ok, detail)))
 
@@ -113,17 +112,17 @@ def test_submit_command_carries_every_field(monkeypatch):
                        "--declared-min", "500", "-r", "Hart Audio Cables 75151"]
 
 
-def test_unmatched_item_is_held_and_notified_once(monkeypatch, tmp_path, capsys):
+def test_unmatched_item_is_held_and_logged_once(monkeypatch, tmp_path, capsys):
     order = with_item(load("hart_order.json"), "Mystery Gadget")
     h = Harness(monkeypatch, tmp_path, [order])
     assert h.main() == 0
     assert h.calls == []
-    assert len(h.notes) == 1 and "no_category" in h.notes[0]
-    assert "new_attention=1" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "new_attention=1" in out and "new, needs a person: " in out and "no_category" in out
     assert h.pings and h.pings[-1][0] is True          # a hold is a correct outcome
     assert h.main() == 0
-    assert len(h.notes) == 1                            # not repeated
-    assert "attention=1 new_attention=0" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "attention=1 new_attention=0" in out and "new, needs a person" not in out
 
 
 def test_expired_cookie_stops_and_clears_the_marker(monkeypatch, tmp_path):
@@ -132,17 +131,31 @@ def test_expired_cookie_stops_and_clears_the_marker(monkeypatch, tmp_path):
     assert h.main() == 3
     assert json.loads(h.inflight.read_text()) == {}
     assert h.pings[-1][0] is False
-    assert any("set-cookie" in n for n in h.notes)
+    assert "set-cookie" in h.pings[-1][1]
 
 
-def test_rejected_order_is_quarantined_and_held_next_run(monkeypatch, tmp_path):
+def test_rejected_order_is_quarantined_and_held_next_run(monkeypatch, tmp_path, capsys):
     h = Harness(monkeypatch, tmp_path, [with_item(load("hart_order.json"), "Logo T-shirt")],
                 codes=[1])
     assert h.main() == 4
     assert "failed exit=1" in json.loads(h.inflight.read_text())[HART_TRACKING]["state"]
     assert h.main() == 0
     assert len(h.calls) == 1                            # never retried
-    assert any("QUARANTINED" in n for n in h.notes)
+    assert "new, needs a person: " in (out := capsys.readouterr().out) and "QUARANTINED" in out
+
+
+def test_the_json_report_holds_a_quarantined_order_too(monkeypatch, tmp_path, capsys):
+    """BUI-1667: the Comics morning report reads --json, and nothing else says it."""
+    h = Harness(monkeypatch, tmp_path, [with_item(load("hart_order.json"), "Logo T-shirt")],
+                codes=[1])
+    monkeypatch.setattr(ss, "DEFAULT_INFLIGHT_STATE", h.inflight)
+    assert h.main() == 4
+    capsys.readouterr()
+    assert eb.main(["--json", "--ledger", str(h.ledger)]) == 0
+    [row] = json.loads(capsys.readouterr().out)["orders"]
+    assert row["status"] == eb.HOLD and "QUARANTINED" in row["reason"]
+    h.inflight.write_text("{half")
+    assert eb.main(["--json", "--ledger", str(h.ledger)]) == 1
 
 
 def test_exit_zero_without_ledger_entry_is_unconfirmed(monkeypatch, tmp_path):
@@ -235,7 +248,6 @@ def test_nonzero_exit_that_wrote_the_ledger_is_unconfirmed(monkeypatch, tmp_path
 
 
 def test_summary_line_prints_when_the_run_fails(monkeypatch, tmp_path, capsys):
-    # The wrapper raises the hold alert from this line, whatever the exit code.
     h = Harness(monkeypatch, tmp_path, [with_item(load("hart_order.json"), "Logo T-shirt")],
                 codes=[1])
     monkeypatch.setattr(eb, "attention_items", lambda report: [("k", "held order")])
@@ -247,7 +259,6 @@ def test_first_failure_stops_the_batch(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(eb, "run_submit_command", lambda f: (calls.append(f), (1, "no"))[1])
     monkeypatch.setattr(eb, "ping_submit_heartbeat", lambda *a: None)
-    monkeypatch.setattr(ss, "notify", lambda m: None)
     rows = [{"status": eb.READY, "merchant": "M", "order_number": str(i),
              "proposal": {"tracking": f"T{i}", "category": "Socks", "category_id": "875",
                           "declared_value": "$2.00"}} for i in range(2)]
