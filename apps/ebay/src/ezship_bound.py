@@ -11,8 +11,8 @@ BUI-1378), so an order entered on the EZShip website is caught too. A failed
 EZShip lookup is a hard failure: it never reports an order as ready on the
 ledger alone.
 
-Exit codes (same as `ebay-shipped`): 0 ok, 1 Gmail or ledger failure,
-2 truncated window, 3 some orders unparsed.
+Exit codes (same as `ebay-shipped`): 0 ok, 1 a source could not be read
+(Gmail, the ledger, EZShip, or the quarantine file), 2 truncated window, 3 some orders unparsed.
 
 The parser reads the Shopify order template from the `text/plain` part only
 (`decode_body` joins every MIME part, so reading all of them would count each
@@ -871,7 +871,8 @@ def _run_submit_locked(args, server_url, inflight_path, attention_path):
         report = build_report(fetched.messages, ledger, args.days, args.order_days,
                               categories=categories, ezship=ezship)
     except EzshipSessionExpired as exc:
-        return _submit_fail(f"{exc} Run: ezship set-cookie", server_url, SUBMIT_EXIT_SESSION_EXPIRED)
+        return _submit_fail(f"EZShip session expired. Run: ezship set-cookie. {exc}", server_url,
+                            SUBMIT_EXIT_SESSION_EXPIRED)
     except (ShippedOrdersError, ss.InflightError) as exc:
         return _submit_fail(str(exc), server_url)
     report["truncated"] = report["truncated"] or fetched.truncated
@@ -971,7 +972,7 @@ def main(argv=None):
         description=("Report non-eBay orders shipped to the EZShip warehouse and "
                      "propose the `ezship new` fields. Read-only unless --submit: "
                      "it never writes Gmail."),
-        epilog=("Exit codes (report): 0 ok; 1 Gmail or ledger failure; 2 truncated; "
+        epilog=("Exit codes (report): 0 ok; 1 a source could not be read; 2 truncated; "
                 "3 some unparsed. With --submit: 0 ok (holds included); 1 failure; "
                 "2 truncated; 3 EZShip cookie expired; 4 some orders rejected."),
     )

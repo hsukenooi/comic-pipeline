@@ -16,8 +16,9 @@ status=0
 # A failing step exits non-zero and pings its heartbeat as failed. The failure watch
 # on the Mini (claude-config, scripts/failure-watch) sees both and opens a thread in the
 # Automations project, which starts from this log (BUI-1666). What only needs a
-# person, a held win or order, is in the Comics morning report (BUI-1667). So nothing
-# here posts to Telegram.
+# person, a held win or order, is in the Comics morning report (BUI-1667). So this
+# script posts nothing to Telegram. The one exception inside a step is `gixen
+# record-wins`, which still sends wins held on a self-collision there.
 failed() {
   # failed <step> <exit code> <impact> <fix>
   echo "$1 exited $2. $3 $4" >&2

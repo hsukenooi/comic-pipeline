@@ -627,7 +627,9 @@ def _run_locked(ledger_path, load_ledger, dry_run, holds_path, inflight_path,
                   f"{clear_command(d['tracking'])}: {detail}", file=sys.stderr)
 
     if rejected:
-        return _fail(f"{len(rejected)} order(s) rejected: {', '.join(rejected)}",
+        # The fix comes first: the heartbeat keeps only 300 characters.
+        return _fail(f"{len(rejected)} order(s) rejected and quarantined. Check EZShip, then for "
+                     f"each: {clear_command('TRACKING')}. Rejected: {', '.join(rejected)}",
                      server_url, dry_run, EXIT_SOME_REJECTED)
 
     detail = (f"submitted={submitted_count} held={sum(d['action'] == 'hold' for d in decisions)} "

@@ -266,6 +266,7 @@ def test_rejection_continues_batch_exits_4_and_pings_failure(monkeypatch, tmp_pa
     assert env.go() == 4
     assert len(env.ezship_calls) == 2
     assert [ok for ok, _ in env.pings] == [False]
+    assert "ebay-shipped --clear-inflight" in env.pings[0][1] and "1Z999AA10123456784" in env.pings[0][1]
 
 
 def test_exit_0_without_ledger_entry_stops_batch(monkeypatch, tmp_path):
