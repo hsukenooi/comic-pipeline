@@ -6796,6 +6796,26 @@ JOB_CONTRACTS: dict[str, dict[str, Any]] = {
             "216 h is nine days, so one missed run is slack, two are stale)."
         ),
     },
+    "slab-alerts": {
+        "cadence_hours": 24.0,
+        "success": (
+            "An `ebay-slab-alerts` scan (BUI-1419, BUI-1664) that finished "
+            "with every search, candidate getItem call, and comic-fmv row "
+            "clean. A scan that sent no alerts still pings; a hand-run "
+            "--max-books scan does not. A failed scan (exit 1) or a "
+            "partial one (exit 2) must not ping; they POST "
+            "/api/heartbeat/slab-alerts/failure instead. A dry run never "
+            "pings."
+        ),
+        "wired": True,
+        "ping": (
+            "apps/ebay/src/slab_alerts.py's main, via ping_heartbeat: POST "
+            "/api/heartbeat/slab-alerts (failure branch, in _fail: /failure). "
+            "Best-effort: a failed ping never changes the scan's exit code. "
+            "Scheduling: scripts/launchd/com.comics.slab-alerts.plist (every "
+            "24 h, so stale after two missed scans)."
+        ),
+    },
     "slab-buttons": {
         "cadence_hours": 1.0,
         "success": (
