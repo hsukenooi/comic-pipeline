@@ -73,8 +73,12 @@ comic-fmv row failed) sends a short Telegram notice with the counts, so a
 broken scan never reads as a quiet one. If Telegram is the failure, the
 notice goes to stderr (the launchd log).
 
+A clean scan pings the `slab-alerts` heartbeat, quiet or not; a failed or
+partial one posts its failure (BUI-1664), so a scan that stops running shows
+up too.
+
 `--dry-run` prints the messages and writes nothing: no server writes, no
-Telegram calls, and `comic-fmv --probe`.
+heartbeat, no Telegram calls, and `comic-fmv --probe`.
 
 Env:
     SLAB_ALERT_MARGIN            default 0.10 (alert at <= 90% of market)
@@ -119,6 +123,7 @@ import slab_deals
 import slab_finals
 from comic_identity import slab_edition_reason
 from seller_scan import _server_base
+from shipped_submit import ping_heartbeat
 
 DEFAULT_MARGIN = 0.10
 DEFAULT_TAX_RATE = 0.08
@@ -134,6 +139,7 @@ ALERT_CONFIDENCE = {"MEDIUM", "MEDIUM-HIGH", "HIGH"}
 ADVISORY_SOURCES = {"ledger-advisory", "ledger_advisory"}
 TELEGRAM_ENV_FILE = Path.home() / ".config" / "tasks-to-linear.env"
 FMV_TIMEOUT = 3600
+HEARTBEAT_PATH = "/api/heartbeat/slab-alerts"
 _READ_TIMEOUT = 30
 
 
@@ -930,6 +936,9 @@ def main(argv: list[str] | None = None) -> None:
     problems = partial_problems(summary)
     if problems:
         _fail("Incomplete: " + "; ".join(problems), dry_run=args.dry_run, code=2)
+    if not args.dry_run:
+        ping_heartbeat(_server_base(), True, f"{summary.get('alerts', 0)} alerts sent",
+                       path=HEARTBEAT_PATH)
 
 
 def partial_problems(summary: dict) -> list[str]:
@@ -972,6 +981,7 @@ def _fail(msg: str, *, dry_run: bool, code: int) -> None:
     print(msg, file=sys.stderr)
     if not dry_run:
         notify_failure(f"Slab alerts scan {'failed' if code == 1 else 'ran partial'}. {msg}")
+        ping_heartbeat(_server_base(), False, msg, path=HEARTBEAT_PATH)
     sys.exit(code)
 
 
