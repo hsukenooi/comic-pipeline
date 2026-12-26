@@ -373,6 +373,28 @@ class TestParseItem:
         assert result["grade"] is None
         assert result["grade_source"] == "missing"
 
+    @pytest.mark.parametrize(
+        "options, expected",
+        [
+            ([{"shippingCostType": "FIXED",
+               "shippingCost": {"value": "5.50", "currency": "USD"}}], 5.5),
+            ([{"shippingCostType": "FIXED",
+               "shippingCost": {"value": "0.00", "currency": "USD"}}], 0.0),
+            ([{"shippingCostType": "CALCULATED"}], None),
+            ([{"shippingCostType": "CALCULATED",
+               "shippingCost": {"value": "0.00", "currency": "USD"}}], None),
+            (None, None),
+        ],
+        ids=["flat", "free", "calculated", "calculated-zero", "missing"],
+    )
+    def test_shipping(self, auction_response, options, expected):
+        """BUI-1659: unknown shipping is None, never 0.0, and the key is always there."""
+        if options is not None:
+            auction_response["shippingOptions"] = options
+        result = ebay_fetch.parse_item(auction_response)
+        assert "shipping" in result
+        assert result["shipping"] == expected
+
     def test_description_html_is_scanned_for_defects(self, auction_response):
         """BUI-1471: getItem's `description` feeds the defect gate."""
         auction_response["description"] = "<p>Light wear.</p><p>Covers detached from interior.</p>"

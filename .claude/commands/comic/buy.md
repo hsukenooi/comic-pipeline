@@ -164,7 +164,7 @@ Hsu Ken prefers standard editions: "The latter costs more and to me the distinct
 
 - **Both Editions Listed** – When the grades are within 0.5 of each other, recommend the standard copy and mark the newsstand copy `backup` in Notes. Close End Times is the exception.
 - **Newsstand Cheaper** – At a similar grade, recommend the newsstand copy when its price plus shipping is lower. For an auction, use the current bid and say it can still change.
-- **Shipping Unknown** – `ebay-fetch --json` prints no shipping cost, so shipping is unknown unless the user gives it. Unknown is never free. If either copy's shipping is unknown, don't apply Newsstand Cheaper: recommend the standard copy. If the newsstand price alone is lower, put the price gap and "shipping unknown" in Notes so the user can check at the gate.
+- **Shipping Unknown** – Step 1's table has no shipping column. When shipping could decide a standard/newsstand pair, ask the identifier agent (identify.md § Follow-ups) for those item IDs' `shipping` from one `ebay-fetch --json <id> <id>` call. It's in USD, and `0` means free. A `null` or missing value is unknown unless the user gives the cost. Unknown is never free. If either copy's shipping is unknown, don't apply Newsstand Cheaper: recommend the standard copy. If the newsstand price alone is lower, put the price gap and "shipping unknown" in Notes so the user can check at the gate.
 - **Newsstand Only** – Keep the listing and treat it like any other. Never drop a book for being a newsstand copy.
 - **No Premium** – Never raise a max bid because a copy is newsstand. When both editions are listed at a similar grade, the newsstand copy's max bid is never above the standard copy's. This cap wins over Step 3's tier minimum: compare against the standard copy's final max bid, after its own minimum. If the newsstand number is higher, lower it and record that as a `change`. Show only the lowered number, never the raised one. For example, a $25 newsstand minimum against a $15 standard bid becomes $15. A newsstand-only listing still gets the minimum.
 - **Close End Times** – If the two auctions end within about 2 minutes of each other, they can't share a bid group. That rule is in `snipe-add.md` § Bid groups. Recommend only the standard copy, even if the newsstand copy is cheaper. Don't mark the newsstand copy `backup`, and say why in Notes. Have the user pick one copy at the Step 4 gate. Never add both ungrouped, because both could win.
@@ -324,7 +324,8 @@ Compute the elapsed time between `identified_at` and now:
 
 - **Fresh run (elapsed < ~2h):** use those columns as-is here — do **not**
   re-fetch listings or re-ask the identifier subagent for prices (the common
-  case: the whole run completes in minutes).
+  case: the whole run completes in minutes). The one exception is the shipping
+  lookup (§ Standard over newsstand above): take only `shipping` from it.
 - **Stale run (elapsed ≥ ~2h):** before presenting max bids, either:
   1. **Re-fetch** `current_price` / `bid_count` / `end_date_iso` for every
      surviving row (re-run identify.md's fetch for just those item_ids, or a
