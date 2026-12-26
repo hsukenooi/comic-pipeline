@@ -35,6 +35,7 @@ a ping is the alarm.
 | `record-wins` | 72h | 144h | A `gixen record-wins` run (BUI-1267) that listed snipes, built the record-win-prep payload, and got a 2xx from `record-win/commit` for every ready win. A run with no new wins still pings, and so does a run whose only new wins need review: those stay unseen for the next attended `/comic:collection-add` and notify instead. A failed prep, a non-2xx commit, or a timed-out commit must not ping; they POST `/api/heartbeat/record-wins/failure` instead. | yes |
 | `ezship-bound-submit` | 72h | 144h | An `ezship-bound --submit` run (BUI-1425) that finished with no failure: Gmail, the EZShip order list, and the live category list all read cleanly, no Gmail search was truncated, and every order it chose to submit was accepted by EZShip and confirmed in the EZShip ledger. A run with nothing to submit still pings, and so does a run that only held orders (no confident category, a split or shared parcel, an unsupported carrier, unparsed mail): a hold is the correct outcome, and it notifies instead. An expired EZShip cookie (exit 3), a rejected order (exit 4), a truncated search (exit 2), an unconfirmable submission, or a read failure must not ping; they POST `/api/heartbeat/ezship-bound-submit/failure` instead. | yes |
 | `ebay-purchases-pull` | 216h | 432h | An `ebay-purchases-pull --apply` run (BUI-1415, BUI-1421) that read eBay GetOrders cleanly and got a 2xx from POST /api/comics/purchases for every chunk. A window with no orders still pings ('zero results is a success'). A failed eBay token or GetOrders read, or a failed POST, must not ping; they POST `/api/heartbeat/ebay-purchases-pull/failure` instead. A dry run never pings. | yes |
+| `slab-alerts` | 24h | 48h | An `ebay-slab-alerts` scan (BUI-1419, BUI-1664) that finished with every search, candidate getItem call, and `comic-fmv` row clean. A scan that sent no alerts still pings; a hand-run `--max-books` scan does not. A failed scan (exit 1) or a partial one (exit 2) must not ping; they POST `/api/heartbeat/slab-alerts/failure` instead. A dry run never pings. | yes |
 | `slab-buttons` | 1h | 2h | An `ebay-slab-buttons` run (BUI-1562) that read Telegram `getUpdates`, stored every Act/Pass rating, and sent every reply. A run with no taps still pings, and so does one that refused a snipe: a refusal is the correct outcome, and the reply says why. So does a run with `SLAB_ALERT_READ_BUTTONS=0`, which reads nothing. A failed `getUpdates`, an unreadable state file, or an unsent reply must not ping; they POST `/api/heartbeat/slab-buttons/failure` instead. A dry run never pings. | yes |
 
 `wishlist-sellers` was removed from the contract in BUI-1512. It runs by hand, so a
@@ -79,9 +80,9 @@ The report's top-level `healthy` means *every job in the contract is verified
 to be running*, so an uninstrumented job makes it `false` exactly as a stale one
 does. Before BUI-624 that meant `healthy` was permanently `false`: nothing
 pinged, and a version that counted only wired jobs would have handed an external
-monitor a green light for a system observing almost nothing. All eleven are wired
+monitor a green light for a system observing almost nothing. All twelve are wired
 now (BUI-951 added the sixth, `slab-watch-collect`; BUI-1080 the seventh,
-`unpriced-rerun`; BUI-1238 the eighth, `ebay-shipped-submit`; BUI-1267 the ninth, `record-wins`; BUI-1425 the tenth, `ezship-bound-submit`; BUI-1421 the eleventh, `ebay-purchases-pull`; BUI-1512 removed `wishlist-sellers`, and BUI-1562 added `slab-buttons`), so `healthy: true` is
+`unpriced-rerun`; BUI-1238 the eighth, `ebay-shipped-submit`; BUI-1267 the ninth, `record-wins`; BUI-1425 the tenth, `ezship-bound-submit`; BUI-1421 the eleventh, `ebay-purchases-pull`; BUI-1512 removed `wishlist-sellers`, BUI-1562 added `slab-buttons`, and BUI-1664 added `slab-alerts`), so `healthy: true` is
 finally reachable — and still means what it said. A consumer wanting the
 narrower question ("is anything I *am* watching broken?") reads `stale_jobs`
 and `never_seen_jobs` directly.
@@ -201,12 +202,16 @@ instructive rather than incidental.
   failure under `--apply` POSTs `/api/heartbeat/ebay-purchases-pull/failure`; a
   dry run never pings. Run weekly by
   `scripts/launchd/com.comics.ebay-purchases-pull.plist`.
+- **`slab-alerts`** — `apps/ebay/src/slab_alerts.py`'s `main` (BUI-1664), via
+  `ping_heartbeat`, after every clean scan, alerts or not. A failed or partial scan
+  POSTs `/api/heartbeat/slab-alerts/failure`; a dry run never pings. Run daily by
+  `scripts/launchd/com.comics.slab-alerts.plist`.
 - **`slab-buttons`** — `apps/ebay/src/slab_buttons.py`'s `main` (BUI-1562), via
   `ping_heartbeat`, after every clean run, taps or not. A failed run POSTs
   `/api/heartbeat/slab-buttons/failure`; a dry run never pings. Run every five
   minutes by `scripts/launchd/com.comics.slab-buttons.plist`.
 
-Every ping is **advisory to its caller**: none of the eleven may fail, block, or
+Every ping is **advisory to its caller**: none of the twelve may fail, block, or
 alter the job it reports on. A watchdog that can break the work it watches has
 bought nothing.
 

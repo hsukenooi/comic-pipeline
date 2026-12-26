@@ -460,6 +460,7 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
     monkeypatch.setattr(sa.slab_deals, "_health_gate", lambda base: None)
     monkeypatch.setattr(sa, "check_price_key", lambda: None)
+    monkeypatch.setattr(sa, "ping_heartbeat", lambda *a, **k: None)
     rec = {"posts": [], "tg": [], "prev": []}
 
     def get(base, path, params=None):
@@ -703,6 +704,42 @@ def test_clean_scan_sends_no_notice(server, monkeypatch):
     monkeypatch.setattr(sa, "scan", lambda **k: _summary(unpriced=2, grade_mismatch=1))
     sa.main([])
     assert server["tg"] == []
+
+
+def _boom(**k):
+    raise sa.SlabAlertError("boom")
+
+
+@pytest.mark.parametrize("scan_fn,argv,pings,code", [
+    (lambda **k: _summary(alerts=0), [], [True], None),
+    (lambda **k: _summary(fetch_failed=1), [], [False], 2),
+    (_boom, [], [False], 1),
+    (lambda **k: _summary(), ["--dry-run"], [], None),
+    (lambda **k: _summary(), ["--max-books", "1"], [], None),
+    (_boom, ["--dry-run"], [], 1)])
+def test_main_heartbeat(server, monkeypatch, scan_fn, argv, pings, code):
+    seen = []
+    monkeypatch.setattr(sa, "ping_heartbeat",
+                        lambda base, ok, detail, path: seen.append((ok, path)))
+    if code:
+        assert _main(monkeypatch, scan_fn, argv) == code
+    else:
+        monkeypatch.setattr(sa, "scan", scan_fn)
+        sa.main(argv)
+    assert seen == [(ok, "/api/heartbeat/slab-alerts") for ok in pings]
+
+
+def test_failure_ping_survives_a_broken_notice(server, monkeypatch):
+    seen = []
+    monkeypatch.setattr(sa, "ping_heartbeat", lambda base, ok, detail, path: seen.append(ok))
+    monkeypatch.setattr(sa, "scan", _boom)
+
+    def notice(text):
+        raise PermissionError("tasks-to-linear.env")
+    monkeypatch.setattr(sa, "notify_failure", notice)
+    with pytest.raises(PermissionError):
+        sa.main([])
+    assert seen == [False]
 
 
 def test_notice_send_failure_goes_to_stderr(server, monkeypatch, capsys):
