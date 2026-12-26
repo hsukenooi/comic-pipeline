@@ -262,9 +262,9 @@ uses), and exits 75 without running the command. Keep
 the wrapper on the internal disk: a script stored on the drive cannot detect the
 drive's absence (bash exits 127 and nothing alerts).
 
-Only jobs that read the drive use the gate. As of 2026-12-11 that is
-`com.comics.grader-collect-fast` (its script lives under
-`~/comic-grader-fixtures`, a symlink to the drive). `ebay-purchases-pull`,
+Only jobs that read the drive use the gate. None does now: the last one,
+`com.comics.grader-collect-fast`, was uninstalled on 2026-12-26 when its
+collection dates had passed (BUI-1663). `ebay-purchases-pull`,
 `sentinel-probe`, `slab-alerts`, `slab-buttons`, `slab-watch-collect`, and `unpriced-rerun` run
 `uv` tools installed from this repo on the internal disk, so they do not need
 the drive. Gating them would make them fail whenever the drive is out. If the
