@@ -1128,6 +1128,9 @@ def parse_item(data, *, with_body=False):
         "description_snippet": description_snippet,
         "listing_url": listing_url,
         "seller": seller,
+        # BUI-1659: cheapest stated USD shipping. None is unknown (calculated,
+        # missing, or non-USD), never free.
+        "shipping": summary_shipping_usd(data),
     }
     if with_body:
         # BUI-1559: the seller's own text, for comic-autosnipe's lot gates.
