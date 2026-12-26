@@ -715,6 +715,7 @@ def _boom(**k):
     (lambda **k: _summary(fetch_failed=1), [], [False], 2),
     (_boom, [], [False], 1),
     (lambda **k: _summary(), ["--dry-run"], [], None),
+    (lambda **k: _summary(), ["--max-books", "1"], [], None),
     (_boom, ["--dry-run"], [], 1)])
 def test_main_heartbeat(server, monkeypatch, scan_fn, argv, pings, code):
     seen = []
@@ -726,6 +727,19 @@ def test_main_heartbeat(server, monkeypatch, scan_fn, argv, pings, code):
         monkeypatch.setattr(sa, "scan", scan_fn)
         sa.main(argv)
     assert seen == [(ok, "/api/heartbeat/slab-alerts") for ok in pings]
+
+
+def test_failure_ping_survives_a_broken_notice(server, monkeypatch):
+    seen = []
+    monkeypatch.setattr(sa, "ping_heartbeat", lambda base, ok, detail, path: seen.append(ok))
+    monkeypatch.setattr(sa, "scan", _boom)
+
+    def notice(text):
+        raise PermissionError("tasks-to-linear.env")
+    monkeypatch.setattr(sa, "notify_failure", notice)
+    with pytest.raises(PermissionError):
+        sa.main([])
+    assert seen == [False]
 
 
 def test_notice_send_failure_goes_to_stderr(server, monkeypatch, capsys):

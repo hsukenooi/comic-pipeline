@@ -6800,8 +6800,9 @@ JOB_CONTRACTS: dict[str, dict[str, Any]] = {
         "cadence_hours": 24.0,
         "success": (
             "An `ebay-slab-alerts` scan (BUI-1419, BUI-1664) that finished "
-            "with every search, getItem call, and comic-fmv row clean. A scan "
-            "that sent no alerts still pings. A failed scan (exit 1) or a "
+            "with every search, candidate getItem call, and comic-fmv row "
+            "clean. A scan that sent no alerts still pings; a hand-run "
+            "--max-books scan does not. A failed scan (exit 1) or a "
             "partial one (exit 2) must not ping; they POST "
             "/api/heartbeat/slab-alerts/failure instead. A dry run never "
             "pings."
