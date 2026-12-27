@@ -15,10 +15,15 @@ import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import requests
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from gixen_client import GixenConnectionError, GixenError  # noqa: E402
+from gixen_client import (  # noqa: E402
+    GixenConnectionError,
+    GixenError,
+    _CurlResponse,
+)
 from server import main as smain  # noqa: E402
 
 DELAY = smain._sync_backoff_delay
@@ -100,7 +105,9 @@ async def _drive(outcomes):
     """Run _sync_loop over `outcomes`, returning the delays it slept for.
 
     Each outcome is either None (a successful sync) or an exception instance
-    to raise. asyncio.sleep is stubbed, so this never actually waits.
+    to raise. asyncio.sleep is stubbed, so this never actually waits. The
+    heartbeat ping is stubbed too: it needs the app's write lock, which only
+    exists here if another test file happened to start the app first.
     """
     delays: list[int] = []
 
@@ -112,6 +119,7 @@ async def _drive(outcomes):
     with patch.object(smain, "_sync_client", MagicMock()), \
             patch.object(smain, "_get_db", MagicMock(return_value=MagicMock())), \
             patch.object(smain, "_sync_gixen", AsyncMock(side_effect=list(outcomes))), \
+            patch.object(smain, "_report_sync_failure", AsyncMock()), \
             patch.object(asyncio, "sleep", fake_sleep):
         with pytest.raises(_StopLoop):
             await smain._sync_loop()
@@ -155,6 +163,36 @@ def test_an_unexpected_exception_after_connectivity_failures_slows_back_down():
     probing on the fast schedule."""
     delays = asyncio.run(_drive([_conn_err(), _conn_err(), RuntimeError("bug")]))
     assert delays == [30, 60, MAX]  # 1200 * 2**2 = 4800, capped
+
+
+def _http_err(status):
+    """The exception the real client raises for `status`, not a hand-built one."""
+    with pytest.raises(requests.HTTPError) as exc:
+        _CurlResponse(status, "").raise_for_status()
+    return exc.value
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_a_gateway_error_mid_outage_stays_on_the_fast_schedule(status, caplog):
+    """BUI-1676: the 2026-12-27 sequence. Three timeouts then a 503 slept 3600s."""
+    import logging
+    with caplog.at_level(logging.WARNING, logger="server.main"):
+        delays = asyncio.run(
+            _drive([_conn_err(), _conn_err(), _conn_err(), _http_err(status)])
+        )
+    assert delays == [30, 60, 120, 240]
+    assert not [r for r in caplog.records if r.exc_info]
+    assert f"HTTP {status}" in caplog.records[-1].getMessage()
+
+
+@pytest.mark.parametrize("status", [400, 403, 500])
+def test_other_http_errors_keep_the_slow_schedule(status):
+    delays = asyncio.run(_drive([_http_err(status), _http_err(status)]))
+    assert delays == [1200, 2400]
+
+
+def test_an_http_error_without_a_response_keeps_the_slow_schedule():
+    assert asyncio.run(_drive([requests.HTTPError("no response")])) == [1200]
 
 
 def test_loop_still_logs_every_failure_with_count_and_delay(caplog):
