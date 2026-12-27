@@ -12,6 +12,9 @@ so a cheap book has to share it. For each planned bid:
 3. Unknown shipping: drop.
 4. A Must-Have is always kept, with its total shown.
 
+A bid below the auction's current price can't win, so it never counts toward a
+group. Planned, it is DROP, or CHECK on a Must-Have (raise the bid or drop it).
+
 Live snipes with the seller count toward the group. Copies that share a bid
 group count once, at their lowest max bid, because only one can win.
 
@@ -30,7 +33,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import slab_alerts as sa
-from ebay_fetch import _cell, fetch_item_with_status, get_token, load_config, parse_item
+from ebay_fetch import _cell, fetch_item_with_status, get_token, load_config, parse_item, usd_price
 from slab_deals import _server_base
 from slab_finals import _when
 
@@ -48,6 +51,15 @@ _REFUSAL_RE = re.compile(
     r"\b(?:no|not|never|cannot|unable to|(?:do|does|ca|wo)n't)\s+(?:be\s+|offer\s+)?combin"
     r"|\bcombin[^.!?]*\b(?:not|isn't)\s+(?:available|offered|possible|allowed)",
     re.IGNORECASE)
+# One stated US price for any number of books, e.g. "USA: $6.99 for single comics
+# with no limit" (BUI-1672). A price per book, or one that grows, is not that.
+_FLAT_RE = re.compile(
+    r"\b(?:USA|U\.S\.(?:A\.)?|United States|domestic|shipping|postage)(?!\w)[^$.!?]{0,20}"
+    r"\$\d+(?:\.\d\d)?(?=[^$.!?]{0,80}\b(?:comics?|books?|issues?|items?)\b)[^$.!?]{0,60}?"
+    r"\b(?:no limit|any (?:number|quantity|amount)|regardless of (?:quantity|how many)"
+    r"|no matter how many)\b", re.IGNORECASE)
+_NOT_FLAT_RE = re.compile(
+    r"\b(?:per|each|every|additional|extra|not|except|up to|\w+n't)\b", re.IGNORECASE)
 
 
 class CheckError(Exception):
@@ -59,14 +71,16 @@ def combining(text: str | None) -> tuple[str | None, str | None]:
     means the text doesn't say, or says it in a way this can't read."""
     said: tuple[str | None, str | None] = (None, None)
     for sentence in re.split(r"(?<=[.!?])\s+", (text or "").replace("\u2019", "'")):
-        m = _COMBINE_RE.search(sentence)
+        flat = _FLAT_RE.search(sentence)
+        m = _COMBINE_RE.search(sentence) or flat
         if not m:
             continue
         near = sentence[max(0, m.start() - 40):m.end() + 40].strip()
         if _REFUSAL_RE.search(near):
             return "no", near
         if said[0] is None:
-            said = (None if _NEGATION_RE.search(near) else "yes"), near
+            unclear = (_NOT_FLAT_RE if m is flat else _NEGATION_RE).search(near)
+            said = (None if unclear else "yes"), near
     return said
 
 
@@ -94,15 +108,17 @@ def _listing(fetch: Callable[[str], tuple[dict | None, int | None]], item_id: st
             return {}
         raise CheckError(f"could not read eBay listing {item_id} (HTTP {status})")
     item = parse_item(data, with_body=True)
-    return {"seller": item["seller"], "shipping": item["shipping"],
+    return {"seller": item["seller"], "shipping": item["shipping"], "price": usd_price(item),
             "combines": combining(item["description_text"])}
 
 
 def _bid(row: dict, max_bid: Any, group: Any, listing: dict) -> dict:
     item_id = str(row["item_id"])
+    max_bid, price = _amount(max_bid, f"max_bid of {item_id}"), listing.get("price")
     return {"item_id": item_id, "title": row.get("title"),
             "seller": str(listing.get("seller") or row.get("seller") or "").lower(),
-            "max_bid": _amount(max_bid, f"max_bid of {item_id}"), "group": group or 0,
+            "max_bid": max_bid, "group": group or 0, "price": price,
+            "outbid": price is not None and price > max_bid,
             "shipping": listing.get("shipping"),
             "combines": listing.get("combines", (None, None))}
 
@@ -144,6 +160,9 @@ def judge(planned: list[dict], live: list[dict]) -> list[dict]:
 
 def _verdict(b: dict, planned: list[dict], live: list[dict]) -> tuple[str, str]:
     ship = b["shipping"]
+    if b["outbid"]:
+        why = f"already at {_dollars(b['price'])}, above its {_dollars(b['max_bid'])} max"
+        return ("CHECK", f"Must-Have; {why}") if b["must_have"] else ("DROP", why)
     if b["must_have"]:
         return "KEEP", "Must-Have" + ("; shipping unknown" if ship is None else "")
     if ship is None:
@@ -153,11 +172,11 @@ def _verdict(b: dict, planned: list[dict], live: list[dict]) -> tuple[str, str]:
         return "KEEP", f"covers {ALONE_MULTIPLE}x its shipping"
     short = f"below {_dollars(need)} ({ALONE_MULTIPLE}x shipping) on its own"
 
-    # What would really be bid on with this seller. A planned book with
-    # unknown shipping is dropped, so it can't help carry the others.
-    peers = [p for p in planned if p["seller"] == b["seller"]
-             and (p["must_have"] or p["shipping"] is not None)]
-    peers += [p for p in live if p["seller"] == b["seller"]]
+    # What could really be won from this seller. A planned book with unknown
+    # shipping is dropped, so it can't help carry the others.
+    listed = [p for p in planned + live if p["seller"] == b["seller"]]
+    peers = [p for p in listed if not p["outbid"]
+             and (p.get("must_have", True) or p["shipping"] is not None)]
     chances: dict[Any, float] = {}
     for p in peers:
         key = ("group", p["group"]) if p["group"] else p["item_id"]
@@ -166,11 +185,14 @@ def _verdict(b: dict, planned: list[dict], live: list[dict]) -> tuple[str, str]:
     top = max(p["shipping"] for p in peers if p["shipping"] is not None)
     group_need = round(GROUP_MULTIPLE * top, 2)
     size = f"{n} bid{'s' * (n != 1)} with this seller, {_dollars(total)} total"
+    lost = sum(p["outbid"] for p in listed)
+    if lost:
+        size += f", not counting {lost} already above {'its' if lost == 1 else 'their'} max"
     if not b["seller"] or n < GROUP_MIN_BIDS or round(total, 2) < group_need:
         return "DROP", (f"{short}; {size} (needs {GROUP_MIN_BIDS} bids and "
                         f"{_dollars(group_need)})")
 
-    said = [p["combines"] for p in peers]
+    said = [p["combines"] for p in listed]
     no = next((words for answer, words in said if answer == "no"), None)
     if no:
         return "DROP", f'{short}; seller doesn\'t combine shipping: "{no}"'

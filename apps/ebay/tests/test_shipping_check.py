@@ -10,10 +10,12 @@ NOW = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)
 YES = "We combine shipping on multiple wins."
 
 
-def listing(seller="bob", shipping=6.0, text=YES):
+def listing(seller="bob", shipping=6.0, text=YES, price=1.0):
     options = [] if shipping is None else [
         {"shippingCostType": "FIXED", "shippingCost": {"value": str(shipping), "currency": "USD"}}]
     return {"itemId": "v1|1|0", "title": "x", "seller": {"username": seller},
+            "buyingOptions": ["AUCTION"],
+            "currentBidPrice": {"value": str(price), "currency": "USD"},
             "shippingOptions": options, "description": f"<p>{text}</p>"}
 
 
@@ -158,9 +160,38 @@ def test_an_ebay_failure_stops_the_check():
     ("Not a problem to combine shipping", None),  # shown to the user, never guessed
     ("A combined grade of 9.0. Free shipping.", None),
     ("", None), (None, None),
+    # BUI-1672: one flat price for any number of books.
+    ("SHIPPING RATES USA: $6.99 for single comics with no limit Canada: $15", "yes"),
+    ("Flat shipping $5 for any number of books.", "yes"),
+    ("USA: $6.99 for single comics.", None),
+    ("USA: $6.99 per comic with no limit.", None),
+    ("USA: $6.99 for single comics with no limit, not slabs.", None),
+    ("Canada: $15.99 for single comics with no limit.", None),
+    ("Bids start at $1 for all comics with no limit.", None),
+    ("USA: $6.99 for single comics with no limit. We do not combine shipping.", "no"),
 ])
 def test_combining_reads_the_sellers_words(text, answer):
     assert sc.combining(text)[0] == answer
+
+
+def test_a_live_snipe_above_its_max_does_not_count():
+    got = check({"1": 10, "2": 10}, {"90": listing(price=22.5)}, snipes=[snipe()])
+    assert got["1"]["verdict"] == "DROP"
+    assert "2 bids with this seller, $20 total, not counting 1 already above its max" in got["1"]["why"]
+    assert verdicts({"1": 10, "2": 10}, {"90": listing(price=20)}, snipes=[snipe()])["1"] == "KEEP"
+
+
+def test_a_planned_bid_above_its_max_is_dropped_and_does_not_count():
+    got = check({"1": 10, "2": 10, "3": 50}, {"3": listing(price=60)})
+    assert (got["3"]["verdict"], got["3"]["why"]) == ("DROP", "already at $60, above its $50 max")
+    assert got["1"]["verdict"] == got["2"]["verdict"] == "DROP"
+
+
+def test_an_outbid_must_have_is_for_the_user_and_does_not_count():
+    got = check({"1": 10, "2": 10, "3": 50}, {"3": listing(price=60)}, tiers={"3": "must_have"})
+    assert (got["3"]["verdict"], got["3"]["why"]) == (
+        "CHECK", "Must-Have; already at $60, above its $50 max")
+    assert got["1"]["verdict"] == "DROP"
 
 
 def test_drops_come_first_and_cells_are_escaped():
