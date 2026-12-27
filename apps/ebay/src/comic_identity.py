@@ -2638,6 +2638,35 @@ def _slab_ed_vintage_price(year, grade, price, price_floor):
     return None
 
 
+_SLAB_ED_PRINTING_NUMBERS = {
+    "1st": 1, "first": 1, "2nd": 2, "second": 2, "3rd": 3, "third": 3,
+    "4th": 4, "fourth": 4, "5th": 5, "fifth": 5, "6th": 6, "7th": 7, "8th": 8, "9th": 9,
+}
+_SLAB_ED_PRINTING_NUMBER = "|".join(_SLAB_ED_PRINTING_NUMBERS)
+_SLAB_ED_PRINTING = re.compile(  # the first group reads "1st or 2nd Printing"
+    rf"\b(?:({_SLAB_ED_PRINTING_NUMBER})\s*(?:or|and|/|&|,)\s*)?"
+    rf"({_SLAB_ED_PRINTING_NUMBER})[\s\-()]*(?:print(?:ing)?s?|ptg|prtg)\b", re.I)
+
+
+def stated_printing(text):
+    """The one printing number *text* names ("2nd Printing Variant Cover" is
+    2), or None when it names none or more than one."""
+    found = {_SLAB_ED_PRINTING_NUMBERS[g.lower()]
+             for m in _SLAB_ED_PRINTING.finditer(str(text or "")) for g in m.groups() if g}
+    return found.pop() if len(found) == 1 else None
+
+
+def slab_printing_reason(title, specifics, variant=None):
+    """Why eBay's "Variant Type" field names another printing than the target
+    book, else None. *variant* is the target's own; unmarked means 1st. A field
+    that names no printing, or that the listing title contradicts, is unclear
+    and drops nothing."""
+    listed = stated_printing((specifics or {}).get("Variant Type"))
+    if listed is None or stated_printing(title) not in (None, listed):
+        return None
+    return None if listed == (stated_printing(variant) or 1) else f"printing: {listed}"
+
+
 def slab_edition_reason(title, target, specifics=None, *, grade=None, price=None, price_floor=None):
     """Return why a slab listing is not the target's original edition, else None.
 
