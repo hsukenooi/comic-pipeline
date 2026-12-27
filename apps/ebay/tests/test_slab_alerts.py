@@ -1061,3 +1061,41 @@ def test_scan_with_no_usable_tier_fails_instead_of_going_quiet(server, monkeypat
     with pytest.raises(sa.SlabAlertError, match=message):
         _scan(server)
     assert server["tg"] == [] and server["posts"] == []
+
+
+# --- Later printings named only in eBay's "Variant Type" field ---------------
+
+
+@pytest.mark.parametrize("field,title,variant,kept", [
+    ("2nd Printing Variant Cover", "", None, False),  # eBay 377730008515
+    ("Third Print", "", None, False),
+    (None, "", None, True),
+    ("Variant Cover", "", None, True),
+    ("Direct Edition", "", None, True),
+    ("1st Printing", "", None, True),
+    ("1st or 2nd Printing", "", None, True),  # names two: unclear
+    ("2nd Printing", " 1st Print", None, True),  # the title contradicts it
+    ("2nd Printing Variant Cover", "", "2nd Printing", True),
+    ("3rd Printing", "", "2nd Printing", False),
+    ("2nd Printing", "", "Newsstand", False),
+])
+def test_variant_type_drops_only_a_clearly_different_printing(field, title, variant, kept):
+    c = _passed(variant=variant)
+    c["title"] += title
+    item = full_item()
+    if field:
+        item["localizedAspects"].append({"name": "Variant Type", "value": field})
+    stats = {}
+    assert bool(sa.check_copies([c], CFG, lambda _id: item, stats=stats)) is kept
+    assert stats.get("edition_dropped", {}) == ({} if kept else {"printing": 1})
+
+
+def test_scan_counts_and_remembers_a_printing_drop(server, monkeypatch):
+    item = full_item()
+    item["localizedAspects"].append({"name": "Variant Type", "value": "2nd Printing Variant Cover"})
+    s = _scan_with(server, item, {"fetch": [], "fmv": []})
+    assert s["alerts"] == 0 and s["edition_dropped"] == {"printing": 1}
+    assert [d["dropped_reason"] for d in _drop_posts(server)] == ["printing: 2"]
+    _hunt(monkeypatch, dict(BOOK, variant="2nd Printing"))  # carried from the hunt list
+    monkeypatch.setattr(sa, "_lock", lambda path: None)
+    assert _scan_with(server, item, {"fetch": [], "fmv": []})["alerts"] == 1

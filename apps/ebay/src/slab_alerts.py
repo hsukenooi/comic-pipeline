@@ -29,7 +29,8 @@ One scan, run once a day by `com.comics.slab-alerts`:
   8. Checks. The vintage price floor (BUI-1437: pre-1975, CGC 9.6+, under
      half of market) drops Buy It Now copies only (BUI-1592): an auction's
      price is just its current bid. `slab_checks.check_listing` runs on the
-     full item. A weak seller drops the copy; no returns is shown in the
+     full item. A copy whose eBay "Variant Type" field names another printing
+     than the hunted book is dropped (`edition_dropped.printing`). A weak seller drops the copy; no returns is shown in the
      alert, never dropped.
   9. Send. One Telegram message (HTML) per copy: Buy It Now first, largest
      discount first, then auctions by end time. The book name links to eBay.
@@ -123,7 +124,7 @@ import priced_finals
 import slab_checks
 import slab_deals
 import slab_finals
-from comic_identity import slab_edition_reason
+from comic_identity import slab_edition_reason, slab_printing_reason
 from seller_scan import _server_base
 from shipped_submit import ping_heartbeat
 
@@ -493,7 +494,8 @@ def _keyword(title: str, issue: str) -> str:
     return f"{slab_deals._LEADING_ARTICLE_RE.sub('', title)} #{issue} CGC"
 
 
-_EDITION_RULES = {"signature", "marker", "lot", "mmyy", "pubyear", "vintage_price"}
+_EDITION_RULES = {"signature", "marker", "lot", "mmyy", "pubyear", "vintage_price",
+                  "printing"}
 # BUI-1437: a pre-1975 CGC 9.6+ listed under this fraction of market is
 # treated as a wrong edition (rule 8 price floor). Not for auctions (BUI-1592):
 # their price is only the current bid.
@@ -507,7 +509,7 @@ def _unarticled(title: str) -> str:
 def _log_drop(item_id: str, book: str, reason: str, stats: dict | None) -> None:
     """Log a slab-edition drop to stderr and tally it by rule in
     stats["edition_dropped"]: signature, marker, lot, mmyy, pubyear,
-    vintage_price, or adjacency (any series/issue-adjacency reason)."""
+    vintage_price, printing, or adjacency (any series/issue-adjacency reason)."""
     print(f"edition drop: {item_id} {book}: {reason}", file=sys.stderr)
     if stats is not None:
         by = stats.setdefault("edition_dropped", {})
@@ -564,7 +566,7 @@ def scan_book(book: dict, cfg: dict, prev_rows: dict[str, dict], now: datetime,
             "end_date": c.get("end_date_iso"), "url": c.get("url"),
             "page_quality": c.get("page_quality") or "unknown",
             "min_grade": float(book["min_grade"]), "ceiling": float(book["ceiling"]),
-            "year": year, "issue": issue, "series": title,
+            "year": year, "issue": issue, "series": title, "variant": book.get("variant"),
         }
         copy["expected"], copy["ship_used"] = expected_price(copy, cfg)
         obs = {k: copy[k] for k in ("item_id", "comic_id", "title", "grade", "listing_type",
@@ -704,7 +706,8 @@ def check_copies(copies: list[dict], cfg: dict, fetch,
         reason = slab_edition_reason(
             c.get("title") or "",
             {"title": _unarticled(c["series"]), "issue": c["issue"], "year": c["year"]},
-            _specifics(item), **vintage)
+            _specifics(item), **vintage) or slab_printing_reason(
+                c.get("title"), _specifics(item), c.get("variant"))
         if reason:
             _log_drop(c["item_id"], c["book"], reason, stats)
             drop(c, reason)

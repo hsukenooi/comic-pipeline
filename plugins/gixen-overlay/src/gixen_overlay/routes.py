@@ -2964,7 +2964,7 @@ async def api_slab_watch(request: Request):
     one function call away.
 
     Returns ``{threshold, count, items: [{comic_id, title, issue, year,
-    raw_high, reason: "threshold"|"hand", certifier, min_grade, ceiling,
+    variant, raw_high, reason: "threshold"|"hand", certifier, min_grade, ceiling,
     wish_tier}]}`` (`min_grade`/`ceiling` are the BUI-1416 targets, null when
     unset; `wish_tier` is the BUI-1497 want tier, and `ebay-slab-alerts` scans
     `must_have` books only). `certifier` is
@@ -3037,6 +3037,7 @@ async def api_slab_watch(request: Request):
             "title": comic_row["title"],
             "issue": comic_row["issue"],
             "year": comic_row["year"],
+            "variant": comic_row["variant"],
             "raw_high": raw_high,
             "reason": reason,
             "certifier": "cgc",

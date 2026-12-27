@@ -498,5 +498,6 @@ def test_slab_watch_carries_the_wish_tier(client):
         {"name": "Two Volumes #1", "id": None, "year": "1963", "tier": "must_have"},
     ])
     items = client.get("/api/comics/slab-watch").json()["items"]
+    assert all(i["variant"] is None for i in items)
     assert {i["title"]: i["wish_tier"] for i in items} == {
         "Key Book": "must_have", "Plain Book": "fill_in", "Two Volumes": None}
