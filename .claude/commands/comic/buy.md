@@ -164,6 +164,7 @@ Hsu Ken prefers standard editions: "The latter costs more and to me the distinct
 
 - **Both Editions Listed** – When the grades are within 0.5 of each other, recommend the standard copy and mark the newsstand copy `backup` in Notes. Close End Times is the exception.
 - **Newsstand Cheaper** – At a similar grade, recommend the newsstand copy when its price plus shipping is lower. For an auction, use the current bid and say it can still change.
+- **Shipping Rule Still Applies** – Step 5's shipping rule checks whichever copy you bid on.
 - **Shipping Unknown** – Step 1's table has no shipping column. When shipping could decide a standard/newsstand pair, ask the identifier agent (identify.md § Follow-ups) for those item IDs' `shipping` from one `ebay-fetch --json <id> <id>` call. It's in USD, and `0` means free. A `null` or missing value is unknown unless the user gives the cost. Unknown is never free. If either copy's shipping is unknown, don't apply Newsstand Cheaper: recommend the standard copy. If the newsstand price alone is lower, put the price gap and "shipping unknown" in Notes so the user can check at the gate.
 - **Newsstand Only** – Keep the listing and treat it like any other. Never drop a book for being a newsstand copy.
 - **No Premium** – Never raise a max bid because a copy is newsstand. When both editions are listed at a similar grade, the newsstand copy's max bid is never above the standard copy's. This cap wins over Step 3's tier minimum: compare against the standard copy's final max bid, after its own minimum. If the newsstand number is higher, lower it and record that as a `change`. Show only the lowered number, never the raised one. For example, a $25 newsstand minimum against a $15 standard bid becomes $15. A newsstand-only listing still gets the minimum.
@@ -324,8 +325,9 @@ Compute the elapsed time between `identified_at` and now:
 
 - **Fresh run (elapsed < ~2h):** use those columns as-is here — do **not**
   re-fetch listings or re-ask the identifier subagent for prices (the common
-  case: the whole run completes in minutes). The one exception is the shipping
-  lookup (§ Standard over newsstand above): take only `shipping` from it.
+  case: the whole run completes in minutes). The exceptions are the shipping
+  lookup (§ Standard over newsstand above), where you take only `shipping`, and
+  Step 5's shipping check, which does its own lookup.
 - **Stale run (elapsed ≥ ~2h):** before presenting max bids, either:
   1. **Re-fetch** `current_price` / `bid_count` / `end_date_iso` for every
      surviving row (re-run identify.md's fetch for just those item_ids, or a
@@ -418,9 +420,30 @@ if a working-list item has no matching brief row, or a refused row
 was not recorded: go back and record it rather than patching `overrides.json`
 or `rows.json` by hand.
 
-**Gate: user approves the full batch** (the item_id + max_bid list) before any add is attempted — same approval point `snipe-add.md` gates on, just moved ahead of one CLI call instead of N.
+**3. Check shipping (standing rule, 2026-12-27).** Hsu Ken won a $5 book alone with its seller and paid more to ship it than to buy it. Run this on every batch, even one book:
 
-**3. Call the batch add, with verification folded in:**
+```bash
+ebay-shipping-check rows.json --working-list working_list.json
+```
+
+It looks up each listing's shipping, adds the live snipes with the same sellers, and prints a verdict per book. `apps/ebay/src/shipping_check.py` owns the rule:
+
+- **Alone** – A book passes when its max bid is at least 4x its shipping.
+- **In a Group** – A cheaper book needs three or more bids with that seller, totaling at least 5x the seller's highest shipping, and a seller who combines shipping. Copies in one bid group count once.
+- **Unknown Shipping** – Drop the book, unless it's a Must-Have.
+- **Must-Have** – Always kept. Show its total with shipping.
+
+Show the whole table at the gate below, and never work out a verdict yourself:
+
+- **DROP** – Leave the book out by default. Say which books were dropped and why. The user can overrule any drop.
+- **CHECK** – The group is big enough, but the listing doesn't say whether the seller combines shipping, or another bid's shipping is unknown. Keep the book in the batch, and ask the user to confirm or drop it. Never present it as confirmed.
+- **Shipping the User Gives** – If the user reads a cost off a listing, re-run with `--shipping <item_id>=<cost>`. Calculated shipping always reads as unknown, so this is the way to clear it.
+
+A non-zero exit means the check didn't run. Fix the cause and re-run it. Never add the batch unchecked.
+
+**Gate: user approves the full batch** (the item_id + max_bid list, with the shipping table) before any add is attempted — same approval point `snipe-add.md` gates on, just moved ahead of one CLI call instead of N. Record each book left out as a `skip` in `decisions.json`, then re-run Step 4's `--record-decisions` command and `gixen build-batch`. If the user also skipped a book the check had kept, or changed a bid, run the shipping check again: the rest of that seller's group may no longer pass.
+
+**4. Call the batch add, with verification folded in:**
 
 ```bash
 gixen add-batch <rows.json> --verify --json-out <results.json>
@@ -468,7 +491,7 @@ ebay-watchlist --record "$ITEM_ID" --outcome "$OUTCOME"  # OUTCOME: sniped, skip
 - `sniped`: the row landed (`added`/`updated`) in Step 5. A `failed`, `blocked`, `not_attempted`, or `indeterminate` row is not recorded.
 - `over_cap`: the user declined at the Step 4 or Step 5 gate because the bid or current price exceeded the max bid.
 - `non_comic`: identify or the Step 1 gate dropped it as a non-comic.
-- `skipped`: any other user decision to pass (owned at Step 2, condition gate, refused book, BIN).
+- `skipped`: any other user decision to pass (owned at Step 2, condition gate, refused book, BIN, shipping rule).
 
 A non-zero exit from `--record` (exit 6 means a corrupt seen-store) is reported to the user, never ignored. This step does not depend on Step 6's verdicts.
 
