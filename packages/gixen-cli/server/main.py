@@ -266,6 +266,12 @@ _SYNC_BACKOFF_FIRST = 30
 # first delay reproduces the pre-BUI-562 SYNC_INTERVAL * 2**n exactly.
 _SYNC_BACKOFF_FIRST_UNEXPECTED = SYNC_INTERVAL * 2
 
+# BUI-1676: gateway statuses that mean the host is down for now, not that our
+# code is wrong. They arrive as requests.HTTPError, not GixenError, so
+# _sync_loop would otherwise put them on the slow schedule. 500 stays out:
+# Gixen also serves it for a stale session (BUI-115), so it is ambiguous.
+_SYNC_OUTAGE_STATUSES = frozenset({502, 503, 504})
+
 # ---------------------------------------------------------------------------
 # BUI-604: per-snipe outcome watchdog state
 # ---------------------------------------------------------------------------
@@ -1296,6 +1302,14 @@ def _sync_backoff_delay(consecutive_failures: int, *, first_delay: int) -> int:
     return min(first_delay * (2 ** exponent), _SYNC_BACKOFF_MAX)
 
 
+def _is_outage_response(error: BaseException) -> bool:
+    """True for an HTTP error whose status says the host is down (BUI-1676)."""
+    return (
+        isinstance(error, requests.HTTPError)
+        and getattr(error.response, "status_code", None) in _SYNC_OUTAGE_STATUSES
+    )
+
+
 # Background sync loop — primarily for the local sniper, which needs fresh
 # auction_end_at to fire bids at the right time. The dashboard does its own
 # pull-on-visit (_ensure_fresh_sync) and doesn't depend on this loop, but the
@@ -1369,12 +1383,17 @@ async def _sync_loop() -> None:
             # writes for the next cycle's commit to absorb; there is nothing to
             # roll back. Per-caller rollback net superseded — see
             # docs/solutions/conventions/shared-singleton-connection-rollback-on-unexpected-exception.md.
-            logger.exception("_sync_loop: unexpected error, continuing")
             consecutive_failures += 1
             last_error = e
-            # A bug on our side, not a flapping host — keep the old, slower
-            # schedule rather than re-raising a traceback every 30 seconds.
-            first_delay = _SYNC_BACKOFF_FIRST_UNEXPECTED
+            if _is_outage_response(e):
+                # BUI-1676: same flapping host as a connection failure. The
+                # warning below names the status, so no traceback.
+                first_delay = _SYNC_BACKOFF_FIRST
+            else:
+                logger.exception("_sync_loop: unexpected error, continuing")
+                # A bug on our side, not a flapping host — keep the old, slower
+                # schedule rather than re-raising a traceback every 30 seconds.
+                first_delay = _SYNC_BACKOFF_FIRST_UNEXPECTED
             if consecutive_failures >= _SYNC_FAILURE_PING_THRESHOLD:
                 await _report_sync_failure(e)
 
