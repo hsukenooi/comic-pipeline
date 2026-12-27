@@ -2964,8 +2964,10 @@ async def api_slab_watch(request: Request):
     one function call away.
 
     Returns ``{threshold, count, items: [{comic_id, title, issue, year,
-    raw_high, reason: "threshold"|"hand", certifier, min_grade, ceiling}]}``
-    (`min_grade`/`ceiling` are the BUI-1416 targets, null when unset). `certifier` is
+    raw_high, reason: "threshold"|"hand", certifier, min_grade, ceiling,
+    wish_tier}]}`` (`min_grade`/`ceiling` are the BUI-1416 targets, null when
+    unset; `wish_tier` is the BUI-1497 want tier, and `ebay-slab-alerts` scans
+    `must_have` books only). `certifier` is
     always ``"cgc"`` for now (BUI-950's stated default grader to fetch) —
     there is no per-book grader override yet, so this is a flat constant,
     not a stored field; widen it if/when a book needs a different grader.
@@ -2979,6 +2981,8 @@ async def api_slab_watch(request: Request):
         wish_items = cmd_wish_list_from_cache()
     except (FileNotFoundError, json.JSONDecodeError):
         wish_items = []
+
+    tier_items = [i for i in wish_items if isinstance(i.get("name"), str)]
 
     threshold = _read_slab_watch_min_fmv()
     db = request.app.state.db
@@ -3038,6 +3042,13 @@ async def api_slab_watch(request: Request):
             "certifier": "cgc",
             "min_grade": comic_row["slab_min_grade"],
             "ceiling": comic_row["slab_ceiling"],
+            # Not `it["tier"]`: the join above is loose on year, and a wish for
+            # another volume must not lend this book its tier.
+            "wish_tier": wish_tier_for(
+                comic_row["title"], comic_row["issue"], tier_items,
+                year=str(comic_row["year"]) if comic_row["year"] else None,
+                variant=comic_row["variant"],
+            ),
         }
 
     items = list(resolved.values())

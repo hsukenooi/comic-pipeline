@@ -484,3 +484,19 @@ def test_post_slab_watch_targets_round_trip_and_get_returns_them(client):
 def test_post_slab_watch_422s_on_out_of_range_targets(client, body):
     cid = _upsert(client)
     assert client.post(f"/api/comics/{cid}/slab-watch", json=body).status_code == 422
+
+
+def test_slab_watch_carries_the_wish_tier(client):
+    """ebay-slab-alerts scans only `must_have` books."""
+    for title, year in (("Key Book", 1965), ("Plain Book", 1990), ("Two Volumes", 2018)):
+        _upsert(client, title=title, issue="1", year=year, grade=9.8, fmv_high=250)
+    _seed_wish_list(client.store, [
+        {"name": "Key Book #1", "id": None, "year": "1965", "tier": "must_have"},
+        {"name": "Plain Book #1", "id": None},
+        # Joins the 2018 row (year never gates the watch set), but its tier
+        # belongs to the 1963 book.
+        {"name": "Two Volumes #1", "id": None, "year": "1963", "tier": "must_have"},
+    ])
+    items = client.get("/api/comics/slab-watch").json()["items"]
+    assert {i["title"]: i["wish_tier"] for i in items} == {
+        "Key Book": "must_have", "Plain Book": "fill_in", "Two Volumes": None}
