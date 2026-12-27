@@ -429,14 +429,15 @@ ebay-shipping-check rows.json --working-list working_list.json
 It looks up each listing's shipping, adds the live snipes with the same sellers, and prints a verdict per book. `apps/ebay/src/shipping_check.py` owns the rule:
 
 - **Alone** – A book passes when its max bid is at least 4x its shipping.
-- **In a Group** – A cheaper book needs three or more bids with that seller, totaling at least 5x the seller's highest shipping, and a seller who combines shipping. Copies in one bid group count once.
+- **In a Group** – A cheaper book needs three or more bids with that seller, totaling at least 5x the seller's highest shipping, and a seller who combines shipping. Copies in one bid group count once. A bid below the auction's current price can't win, so it doesn't count.
 - **Unknown Shipping** – Drop the book, unless it's a Must-Have.
 - **Must-Have** – Always kept. Show its total with shipping.
+- **Already Outbid** – A planned bid below the current price is DROP, or CHECK on a Must-Have: raise it or leave it out.
 
 Show the whole table at the gate below, and never work out a verdict yourself:
 
 - **DROP** – Leave the book out by default. Say which books were dropped and why. The user can overrule any drop.
-- **CHECK** – The group is big enough, but the listing doesn't say whether the seller combines shipping, or another bid's shipping is unknown. Keep the book in the batch, and ask the user to confirm or drop it. Never present it as confirmed.
+- **CHECK** – The listing doesn't say whether the seller combines shipping, another bid's shipping is unknown, or a Must-Have is already outbid. The table says which. Keep the book in the batch, and ask the user to confirm or drop it. Never present it as confirmed.
 - **Shipping the User Gives** – If the user reads a cost off a listing, re-run with `--shipping <item_id>=<cost>`. Calculated shipping always reads as unknown, so this is the way to clear it.
 
 A non-zero exit means the check didn't run. Fix the cause and re-run it. Never add the batch unchecked.
