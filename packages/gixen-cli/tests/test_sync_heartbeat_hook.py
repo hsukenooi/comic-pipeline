@@ -373,6 +373,20 @@ def test_loop_pings_failure_from_second_consecutive_on_both_branches(
     assert rec.calls[0][1] == "GixenLoginError: bad session"
 
 
+def test_loop_pings_a_repeated_503_despite_its_fast_retry(monkeypatch, tmp_path):
+    """BUI-1676: a 503 retries like a connection failure, and must report like one."""
+    from gixen_client import _CurlResponse
+
+    errors = []
+    for _ in range(2):
+        with pytest.raises(m.requests.HTTPError) as exc:
+            _CurlResponse(503, "").raise_for_status()
+        errors.append(exc.value)
+    rec = _FailRecorder()
+    _run_loop(monkeypatch, tmp_path, errors, rec)
+    assert rec.calls == [("HTTPError", "HTTPError: HTTP 503")]
+
+
 def test_loop_survives_a_raising_failure_plugin(monkeypatch, tmp_path):
     rec = _FailRecorder(raise_on_call=True)
     _run_loop(
