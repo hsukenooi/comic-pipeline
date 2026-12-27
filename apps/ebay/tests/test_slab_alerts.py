@@ -14,7 +14,7 @@ NOW = datetime(2026, 11, 17, 12, 0, tzinfo=timezone.utc)
 CFG = {"margin": 0.10, "tax_rate": 0.0, "default_shipping": 15.0, "max_books": 0,
        "max_item_fetches": 40}
 BOOK = {"comic_id": 7, "title": "Amazing Spider-Man", "issue": "23", "year": 1965,
-        "min_grade": 6.0, "ceiling": 1500.0}
+        "min_grade": 6.0, "ceiling": 1500.0, "wish_tier": "must_have"}
 
 
 def summary(item_id="111111111111", title="Amazing Spider-Man #23 CGC 6.5 1965",
@@ -1029,3 +1029,35 @@ def test_drop_stamps_post_after_alert_stamps(server):
     wrong["localizedAspects"].append({"name": "Grade", "value": "7.0"})
     _scan_with(server, wrong, {"fetch": [], "fmv": []})
     assert "dropped_reason" in server["posts"][-1][1]["copies"][0]
+
+
+# --- Must-Have books only ---------------------------------------------------
+
+
+def _hunt(monkeypatch, *books):
+    real = sa._get
+    monkeypatch.setattr(sa, "_get", lambda base, path, params=None: (
+        {"items": list(books)} if path == "/api/comics/slab-watch"
+        else real(base, path, params)))
+
+
+def test_scan_searches_must_have_books_only(server, monkeypatch):
+    _hunt(monkeypatch, BOOK, *(dict(BOOK, comic_id=20 + i, title=f"Other {i}", wish_tier=t)
+                               for i, t in enumerate(("want", "fill_in", None))))
+    searched = []
+    s = sa.scan(dry_run=True, now=NOW, fetch=lambda _id: full_item(),
+                search=lambda kw, **k: searched.append(kw) or [],
+                fmv=lambda rows, probe: {}, out=lambda _t: None)
+    assert searched == ["Amazing Spider-Man #23 CGC"]
+    assert s["books"] == 1 and s["not_must_have"] == 3
+
+
+@pytest.mark.parametrize("book,message", [
+    ({k: v for k, v in BOOK.items() if k != "wish_tier"}, "deploy it first"),
+    (dict(BOOK, wish_tier="want"), "none of the 1"),
+])
+def test_scan_with_no_usable_tier_fails_instead_of_going_quiet(server, monkeypatch, book, message):
+    _hunt(monkeypatch, book)
+    with pytest.raises(sa.SlabAlertError, match=message):
+        _scan(server)
+    assert server["tg"] == [] and server["posts"] == []

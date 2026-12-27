@@ -6,7 +6,9 @@ One scan, run once a day by `com.comics.slab-alerts`:
   1. Button presses are not read here (BUI-1562). `ebay-slab-buttons`
      (slab_buttons.py) runs every five minutes and alone calls `getUpdates`.
   2. Hunt list. `GET /api/comics/slab-watch` items with both `min_grade` and
-     `ceiling` set.
+     `ceiling` set whose wish-list tier is Must-Have. The other books are not
+     searched or priced; the summary counts them as `not_must_have`. A server
+     too old to send `wish_tier`, or no Must-Have book at all, fails the scan.
   3. Search. One eBay Browse search per book, screened by
      `slab_deals.screen_listings` (CGC blue label, the right book).
   4. Price. Every copy is priced all-in: item + shipping, plus tax at
@@ -342,6 +344,17 @@ def hunt_list(base: str) -> list[dict]:
     return [i for i in items if isinstance(i, dict) and i.get("comic_id")
             and i.get("title") and i.get("issue") is not None
             and i.get("min_grade") is not None and i.get("ceiling") is not None]
+
+
+def must_haves(books: list[dict]) -> list[dict]:
+    """The hunt-list books tiered Must-Have on the wish list. Fails rather
+    than returning none: an empty scan would read as a quiet day."""
+    if any("wish_tier" not in b for b in books):
+        raise SlabAlertError("the comics server does not send wish_tier; deploy it first")
+    kept = [b for b in books if b["wish_tier"] == "must_have"]
+    if books and not kept:
+        raise SlabAlertError(f"none of the {len(books)} hunt-list books is a Must-Have")
+    return kept
 
 
 # --- Pricing and gates ------------------------------------------------------
@@ -830,7 +843,9 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
     buttons = read_buttons()
     if not dry_run:
         _lock(_state_file())
-    books = hunt_list(base)
+    hunted = hunt_list(base)
+    books = must_haves(hunted)
+    not_must_have = len(hunted) - len(books)
     if cfg["max_books"]:
         books = books[:cfg["max_books"]]
     listed = _get(base, "/api/comics/slab-alerts")
@@ -865,7 +880,8 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
               if passed else [])
     drops = stats.pop("drops", [])
     messages = render(alerts, now, buttons=buttons)
-    summary = {"books": len(books), "copies": len(observations), "eligible": len(eligible),
+    summary = {"books": len(books), "not_must_have": not_must_have,
+               "copies": len(observations), "eligible": len(eligible),
                "unpriced": sum(1 for c in eligible if c.get("unpriced")),
                "fmv_failed": sum(1 for c in eligible if c.get("fmv_failed")),
                "priced_pass": len(passed), **stats, "alerts": len(messages),
@@ -909,7 +925,8 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(
         prog="ebay-slab-alerts",
-        description="Scan the slab hunt list and send one Telegram alert per CGC copy: "
+        description="Scan the Must-Have books on the slab hunt list and send one "
+                    "Telegram alert per CGC copy: "
                     "Buy It Now at or under the margin below market, or an auction in "
                     "its last day still under its max bid. Never bids or buys.",
         epilog="Env: SLAB_ALERT_MARGIN (0.10), SLAB_ALERT_TAX_RATE (0.08), "
