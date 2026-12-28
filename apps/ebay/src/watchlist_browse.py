@@ -3,7 +3,9 @@
 The My eBay watchlist page is only trusted for which items are watched. Type,
 end time, price, bids, and seller come from the Browse API, which `ebay-fetch`
 already uses, so a change to the page's layout can't misreport a price or an end
-time. Rows keep the shape the Trading API reader returned.
+time. Rows keep the shape the Trading API reader returned, with one difference:
+a live Buy It Now listing has no `end_time`. The Trading API gave its next
+monthly renewal date, which is not when it ends.
 """
 
 from __future__ import annotations
@@ -22,6 +24,15 @@ class BrowseError(Exception):
     """A listing could not be read, so the watchlist would be incomplete."""
 
 
+def _price(value):
+    """'26.00' as '26.0', the way the Trading API wrote it. Watchlist Sniper
+    compares stored prices as text, so a new format would re-report old skips."""
+    try:
+        return str(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
 def to_row(item_id, data):
     auction = "AUCTION" in (data.get("buyingOptions") or [])
     money = (data.get("currentBidPrice") if auction else None) or data.get("price") or {}
@@ -30,8 +41,8 @@ def to_row(item_id, data):
         "title": data.get("title"),
         "listing_type": "Auction" if auction else "FixedPriceItem",
         "end_time": data.get("itemEndDate"),
-        "current_price": money.get("value"),
-        "bid_count": data.get("bidCount") if auction else None,
+        "current_price": _price(money.get("value")),
+        "bid_count": (data.get("bidCount") or 0) if auction else None,
         "seller": (data.get("seller") or {}).get("username"),
         "url": f"https://www.ebay.com/itm/{item_id}",
     }

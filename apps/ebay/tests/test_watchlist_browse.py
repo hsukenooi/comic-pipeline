@@ -1,6 +1,7 @@
 """watchlist_browse: rows match the Trading reader's shape, gaps are never silent (BUI-1482)."""
 import pytest
 
+import ebay_watchlist as ew
 import watchlist_browse as wb
 
 AUCTION = {"title": "X-Men #1", "buyingOptions": ["AUCTION"], "itemEndDate": "2026-12-30T03:00:00.000Z",
@@ -29,15 +30,25 @@ def test_rows_keep_order_and_shape(browse):
     rows, missing = wb.fetch_rows(["2", "1", "2"])
     assert missing == []
     assert rows[0] == {"item_id": "2", "title": "X-Men #1", "listing_type": "Auction",
-                       "end_time": "2026-12-30T03:00:00.000Z", "current_price": "31.00", "bid_count": 4,
+                       "end_time": "2026-12-30T03:00:00.000Z", "current_price": "31.0", "bid_count": 4,
                        "seller": "shop", "url": "https://www.ebay.com/itm/2"}
-    assert rows[1]["listing_type"] == "FixedPriceItem" and rows[1]["current_price"] == "1200.00"
+    assert rows[1]["listing_type"] == "FixedPriceItem" and rows[1]["current_price"] == "1200.0"
     assert rows[1]["bid_count"] is None and rows[1]["end_time"] is None
 
 
 def test_auction_with_no_bids_uses_the_start_price(browse):
     browse[0]["1"] = ({**AUCTION, "currentBidPrice": None, "bidCount": 0}, 200)
-    assert wb.fetch_rows(["1"])[0][0]["current_price"] == "99.00"
+    assert wb.fetch_rows(["1"])[0][0]["current_price"] == "99.0"
+
+
+def test_auction_without_a_bid_count_has_zero_bids(browse):
+    browse[0]["1"] = ({k: v for k, v in AUCTION.items() if k != "bidCount"}, 200)
+    assert wb.fetch_rows(["1"])[0][0]["bid_count"] == 0
+
+
+def test_live_buy_it_now_without_an_end_time_is_kept(browse):
+    browse[0]["1"] = (BIN, 200)
+    assert len(ew.filter_items(wb.fetch_rows(["1"])[0], "bin")) == 1
 
 
 def test_gone_listings_are_named(browse):

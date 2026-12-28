@@ -219,6 +219,21 @@ def test_at_most_three_sessions_a_night_and_the_rest_wait(tmp_path):
     assert "9" not in by_id(s)  # no line for a Buy It Now item until it is priced
 
 
+def test_buy_it_now_without_an_end_time_waits_for_auctions_and_is_reported_once(tmp_path):
+    """BUI-1482: the Browse API gives a live Buy It Now listing no end time."""
+    ids = ["1", "2", "3"]
+    shop = Shop(watch(*ids), {i: thing(i) for i in ids}, bin_=[{**bin_row("9"), "end_time": None}])
+    shop.listings["9"] = thing("9", listing_type="BIN", end_date_iso=None)
+    s, model = night(shop, tmp_path)
+    assert model.sessions == 3 and "9" not in by_id(s)  # the auctions took all three
+
+    s, model = night(shop, tmp_path, Model({"action": "buy", "comps": [1]}))
+    assert model.sessions == 1 and by_id(s)["9"].end is None and report(s)
+
+    s, model = night(shop, tmp_path)
+    assert model.sessions == 0 and report(s) == ""
+
+
 def test_cached_until_the_price_changes(tmp_path):
     shop = Shop(watch("1"), {"1": thing("1")}, bin_=[bin_row("9")])
     shop.listings["9"] = thing("9", listing_type="BIN")

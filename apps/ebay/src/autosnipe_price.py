@@ -295,8 +295,8 @@ class Pricer:
             except Exception as e:  # noqa: BLE001 -- the auctions are still priced
                 self.note(f"Buy It Now items not read: {type(e).__name__}: {e}")
             todo = [b for b in todo if not self.use_cached(b)]
-            # Never priced first, then by end time.
-            todo.sort(key=lambda b: (b.skip_code in CODES, b.end or self.snipe.now))
+            # Never priced first, then by end time. No end time (Buy It Now) goes last.
+            todo.sort(key=lambda b: (b.skip_code in CODES, b.end is None, b.end or self.snipe.now))
             for b in todo:
                 if self.sessions >= MAX_SESSIONS or self.left() < MIN_ITEM_TIME:
                     self.note(f"{b.item_id} left for the next night")
