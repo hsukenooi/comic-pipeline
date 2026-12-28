@@ -63,7 +63,7 @@ SETTLE = timedelta(minutes=30)
 # At most one eBay lookup per interval, and a bounded batch per lookup.
 INTERVAL_S = 1800.0
 BATCH = 40
-# Generous: up to BATCH GraphQL calls (15 s timeout each) plus Trading pages.
+# Generous: up to BATCH GraphQL calls (15 s timeout each).
 LOOKUP_TIMEOUT_S = 600
 _EBAY_STATUSES = ("WINNING", EBAY_BID_STATUS_OUTBID)
 _TOMBSTONES = tuple(t.strip().strip("'") for t in TOMBSTONE_STATUSES_SQL.split(","))

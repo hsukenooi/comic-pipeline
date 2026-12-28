@@ -5,22 +5,18 @@ gives an exact tie to the earlier bidder, so a tie is a phantom win. This
 script asks eBay directly. The comics server shells out to it
 (server/win_confirm.py) and reverses a Gixen WON only on a positive OUTBID.
 
-Two sources, tried in order per item:
-
-1. Auction GraphQL `itemBiddingActivity` (needs the user token to carry
-   `sell.auction.read`). It answers WINNING, OUTBID, or null (no bid of ours)
-   plus the final price, for about 90 days after an auction ends.
-   `userBiddingActivity` is FORBIDDEN on this keyset and is never called.
-2. Trading `GetMyeBayBuying` WonList/LostList (DurationInDays 60), which works
-   on the base-scope token. A LostList entry is a definitive OUTBID and a
-   WonList entry a definitive WINNING. Absence from both is NOT evidence:
-   the item stays unresolved.
+Source: Auction GraphQL `itemBiddingActivity` (needs the user token to carry
+`sell.auction.read`). It answers WINNING, OUTBID, or null (no bid of ours)
+plus the final price, for about 90 days after an auction ends.
+`userBiddingActivity` is FORBIDDEN on this keyset and is never called. The
+Trading `GetMyeBayBuying` fallback was removed (BUI-1482): eBay retires the
+Trading API on 2027-06-30.
 
 Output (`--json`): one object per requested item, in request order:
 
     {"item_id": "...", "resolved": true|false,
      "status": "WINNING"|"OUTBID"|null, "final_price": 12.5|null,
-     "currency": "USD"|null, "source": "itemBiddingActivity"|"GetMyeBayBuying"|null}
+     "currency": "USD"|null, "source": "itemBiddingActivity"|null}
 
 `resolved: false` means eBay gave no definitive answer (failed or missing
 lookup); a caller must change nothing for it. Exit codes:
@@ -28,7 +24,7 @@ lookup); a caller must change nothing for it. Exit codes:
     0  ran (some items may be unresolved)
     2  usage error
     3  user token missing/expired (run `ebay-auth login`)
-    5  every source failed (network, HTTP, or auth/scope error)
+    5  the source failed (network, HTTP, or auth/scope error)
 """
 
 import argparse
@@ -36,24 +32,16 @@ import importlib.metadata
 import json
 import sys
 import time
-import xml.etree.ElementTree as ET
 
 import requests
 
 import ebay_user_token as eut
 
 GRAPHQL_ENDPOINT = "https://graphqlapi.ebay.com/graphql"
-TRADING_ENDPOINT = "https://api.ebay.com/ws/api.dll"
-NS = {"e": "urn:ebay:apis:eBLBaseComponents"}
-COMPAT_LEVEL = "1349"
-DURATION_DAYS = 60  # the Trading WonList/LostList maximum
-PER_PAGE = 200
-MAX_PAGES = 25
 GRAPHQL_PAUSE_S = 0.3
 EXIT_USAGE = 2
 EXIT_NETWORK = 5
 SOURCE_GRAPHQL = "itemBiddingActivity"
-SOURCE_TRADING = "GetMyeBayBuying"
 STATUSES = ("WINNING", "OUTBID")
 
 _AMT = "original { value currency } converted { value currency }"
@@ -155,158 +143,25 @@ def fetch_graphql_item(token, item_id):
     return parse_graphql_item(item_id, body)
 
 
-def _trading_body(won_page, lost_page):
-    """Request each list at its own page; a None page omits that list."""
-    def lst(tag, page):
-        if page is None:
-            return ""
-        return (
-            f"<{tag}><Include>true</Include><DurationInDays>{DURATION_DAYS}</DurationInDays>"
-            f"<Pagination><EntriesPerPage>{PER_PAGE}</EntriesPerPage>"
-            f"<PageNumber>{page}</PageNumber></Pagination></{tag}>"
-        )
-    return (
-        '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<GetMyeBayBuyingRequest xmlns="urn:ebay:apis:eBLBaseComponents">'
-        f"{lst('WonList', won_page)}{lst('LostList', lost_page)}"
-        "<DetailLevel>ReturnAll</DetailLevel></GetMyeBayBuyingRequest>"
-    )
-
-
-def _money(el):
-    """(value, currency) for a money element. A missing or non-positive value
-    is (None, None), never 0.0: a sold item has a price or none is known."""
-    if el is None:
-        return None, None
-    value = _to_float(el.text)
-    if value is None or value <= 0:
-        return None, None
-    return value, el.get("currencyID")
-
-
-def _list_entries(container):
-    """{item_id: (price, currency)} for every Item under a Won/LostList.
-
-    Price is the Item's SellingStatus/CurrentPrice when positive, else the
-    enclosing Transaction's TransactionPrice/TotalPrice/AmountPaid, else None.
-    """
-    out = {}
-    if container is None:
-        return out
-    parents = {c: p for p in container.iter() for c in p}
-    for item in container.iter(f"{{{NS['e']}}}Item"):
-        iid = item.findtext("e:ItemID", namespaces=NS)
-        if not iid:
-            continue
-        price, currency = _money(item.find("e:SellingStatus/e:CurrentPrice", NS))
-        parent = parents.get(item)
-        if price is None and parent is not None:
-            for path in ("e:TransactionPrice", "e:TotalPrice", "e:AmountPaid"):
-                price, currency = _money(parent.find(path, NS))
-                if price is not None:
-                    break
-        out[iid] = (price, currency)
-    return out
-
-
-def _pages(container):
-    if container is None:
-        return 1
-    try:
-        return int(container.findtext("e:PaginationResult/e:TotalNumberOfPages", "1", NS) or 1)
-    except ValueError:
-        return 1
-
-
-def parse_trading_page(content):
-    """Return (won, lost, won_pages, lost_pages) for one GetMyeBayBuying response."""
-    try:
-        root = ET.fromstring(content)
-    except ET.ParseError:
-        raise SourceUnavailable("unparseable XML from GetMyeBayBuying") from None
-    ack = root.findtext("e:Ack", namespaces=NS)
-    if ack not in ("Success", "Warning"):
-        codes = [e.findtext("e:ErrorCode", namespaces=NS) for e in root.findall("e:Errors", NS)]
-        raise SourceUnavailable(f"GetMyeBayBuying Ack={ack} (errors {codes})")
-    won_el, lost_el = root.find("e:WonList", NS), root.find("e:LostList", NS)
-    return _list_entries(won_el), _list_entries(lost_el), _pages(won_el), _pages(lost_el)
-
-
-def fetch_trading_lists(token):
-    """Return (won, lost), each list paged to its own end. Raises SourceUnavailable."""
-    won, lost, page = {}, {}, 1
-    won_pages = lost_pages = 1  # real totals are learned from page 1
-    while True:
-        try:
-            resp = requests.post(
-                TRADING_ENDPOINT,
-                data=_trading_body(
-                    page if page <= won_pages else None,
-                    page if page <= lost_pages else None,
-                ).encode(),
-                headers={
-                    "X-EBAY-API-CALL-NAME": "GetMyeBayBuying",
-                    "X-EBAY-API-SITEID": "0",
-                    "X-EBAY-API-COMPATIBILITY-LEVEL": COMPAT_LEVEL,
-                    "X-EBAY-API-IAF-TOKEN": token,
-                    "Content-Type": "text/xml",
-                },
-                timeout=60,
-            )
-        except requests.RequestException as exc:
-            raise SourceUnavailable(f"network error calling {TRADING_ENDPOINT}: {type(exc).__name__}") from None
-        if resp.status_code != 200:
-            raise SourceUnavailable(f"HTTP {resp.status_code} from {TRADING_ENDPOINT}")
-        w, lo, wp, lp = parse_trading_page(resp.content)
-        won.update(w)
-        lost.update(lo)
-        if page == 1:
-            won_pages, lost_pages = wp, lp
-        if page >= min(max(won_pages, lost_pages), MAX_PAGES):
-            return won, lost
-        page += 1
-
-
-def trading_result(item_id, won, lost):
-    """A LostList entry is OUTBID, a WonList entry WINNING. Absence from both,
-    or presence in both, is unresolved: absence is never evidence."""
-    in_won, in_lost = item_id in won, item_id in lost
-    if in_won == in_lost:
-        return _unresolved(item_id)
-    price, currency = (lost if in_lost else won)[item_id]
-    return {
-        "item_id": item_id, "resolved": True,
-        "status": "OUTBID" if in_lost else "WINNING",
-        "final_price": price, "currency": currency, "source": SOURCE_TRADING,
-    }
-
-
 def lookup(token, item_ids, *, sleep=time.sleep, log=lambda m: print(m, file=sys.stderr)):
-    """Return (results in request order, any_source_worked)."""
+    """Return (results in request order, source_worked).
+
+    An item with no answer stays unresolved: absence is never evidence.
+    source_worked is False only when GraphQL was refused for the whole run
+    (auth/scope, network, HTTP) before any item got an answer.
+    """
     results = {iid: _unresolved(iid) for iid in item_ids}
-    graphql_ok = trading_ok = False
-    graphql_live = True
+    graphql_ok = False
     for i, iid in enumerate(item_ids):
-        if not graphql_live:
-            break
         try:
             results[iid] = fetch_graphql_item(token, iid)
             graphql_ok = True
         except SourceUnavailable as exc:
-            log(f"ebay-bid-status: itemBiddingActivity unavailable, using the Trading fallback: {exc}")
-            graphql_live = False
-        if graphql_live and i + 1 < len(item_ids):
+            log(f"ebay-bid-status: itemBiddingActivity unavailable: {exc}")
+            break
+        if i + 1 < len(item_ids):
             sleep(GRAPHQL_PAUSE_S)
-    pending = [iid for iid in item_ids if not results[iid]["resolved"]]
-    if pending:
-        try:
-            won, lost = fetch_trading_lists(token)
-            trading_ok = True
-            for iid in pending:
-                results[iid] = trading_result(iid, won, lost)
-        except SourceUnavailable as exc:
-            log(f"ebay-bid-status: GetMyeBayBuying unavailable: {exc}")
-    return [results[iid] for iid in item_ids], (graphql_ok or trading_ok or not pending)
+    return [results[iid] for iid in item_ids], graphql_ok
 
 
 def main(argv=None):
@@ -326,7 +181,7 @@ def main(argv=None):
         return exc.exit_code
     results, ok = lookup(token, item_ids)
     if not ok:
-        print("ebay-bid-status: every eBay source failed", file=sys.stderr)
+        print("ebay-bid-status: itemBiddingActivity failed for every item", file=sys.stderr)
         return EXIT_NETWORK
     print(json.dumps(results))
     return 0
