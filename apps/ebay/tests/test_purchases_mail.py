@@ -18,14 +18,14 @@ ORDER = "00-00000-00001"
 MS = 1_795_000_000_000
 
 
-def block(item, price=None, order=ORDER, title=None):
+def block(item, price=None, order=ORDER, title=None, seller="seller_a"):
     link = f'<a href="https://www.ebay.com/itm/{item}?mkevt=1">'
     twice = lambda v: f"<td>{v}</td><td>{v}</td>"  # noqa: E731
     return (f"{link}<h3>{title or 'Book &amp; Co #' + item[-2:]}</h3></a>{link}<img></a><table>"
             + (f"<tr><h4>Price:</h4>{twice(price)}</tr>" if price else "")
             + f"<tr><h4>Item ID:</h4>{twice(item)}</tr><tr><h4>Order number:</h4>{twice(order)}</tr>"
-            f'<tr><h4>Seller:</h4><a href="https://www.ebay.com/ulk/usr/seller_a">seller_a</a>'
-            f'<a href="https://www.ebay.com/ulk/usr/seller_a">seller_a</a></tr></table>')
+            f'<tr><h4>Seller:</h4><a href="https://www.ebay.com/ulk/usr/{seller}?mkevt=1">{seller[:6]}…</a>'
+            f'<a href="https://www.ebay.com/ulk/usr/{seller}?mkevt=1">{seller[:6]}…</a></tr></table>')
 
 
 def confirmation(items, *, subtotal, shipping="$6.00", total, txn="900", count=None, extra="", more=False):
@@ -146,6 +146,35 @@ def test_incomplete_mail_is_settled_when_the_server_holds_the_whole_order():
     recorded = [recorded_row(f"1000000000{i:02d}", str(i)) for i in range(12)]
     *_, problems = run(eleven_plus(2), recorded=recorded)
     assert problems == []
+
+
+def test_item_hidden_past_ten_under_a_second_order_number_is_found():
+    other = "00-00000-00002"
+    msg = mail(block("100000000000") + block("100000000077", order=other), subject="An update on your order", n=5)
+    rows, _w, _r, problems = run(eleven_plus(1), msg)
+    assert problems == []
+    assert (rows[-1]["order_id"], rows[-1]["price"]) == (other, 7.0)
+
+
+def two_orders(seller):
+    return mail(confirmation([("100000000001", "$30.00"),
+                              ("100000000002", "$10.00", "00-00000-00002", None, seller)],
+                             subtotal="$40.00", total="$46.00", count=2))
+
+
+def test_two_orders_from_one_seller_share_the_shipping():
+    rows, _w, _r, problems = run(two_orders("seller_a"))
+    assert [(r["order_id"][-1], r["shipping"], r["shipping_estimated"]) for r in rows] == [
+        ("1", 4.5, True), ("2", 1.5, True)]
+    assert problems == []
+
+
+def test_shipping_is_never_split_between_sellers():
+    rows, _w, _r, problems = run(two_orders("seller_b"))
+    assert [(r["seller"], r["shipping"], r["total"], r["shipping_estimated"]) for r in rows] == [
+        ("seller_a", None, 30.0, True), ("seller_b", None, 10.0, True)]
+    assert len(problems) == 1 and "2 sellers (seller_a, seller_b); $6.00 shipping" in problems[0]
+    assert "00-00000-00001 + 00-00000-00002" in problems[0]
 
 
 def recorded_row(item, txn, order=ORDER, **kw):

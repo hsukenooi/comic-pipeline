@@ -21,6 +21,10 @@ Rules:
 * Mail gives one shipping (and tax) figure per order. It is split across the
   items by price, in cents, the last item taking the rounding remainder: the
   rule `ebay-purchases-pull` uses. A split figure sets `shipping_estimated`.
+* One confirmation can cover several orders. From one seller, the shipping is
+  split across all of them, so the seller's total is right. From several
+  sellers (not seen in live mail), nobody's share is knowable: the shipping and
+  tax are left off and the email is reported.
 * An order whose parts do not add up to the total charged is reported.
 * **eBay lists at most 10 items per confirmation.** Later items are named from
   the shipping updates, which carry no price. One missing item is priced by
@@ -41,6 +45,7 @@ import re
 import sys
 from email.utils import parseaddr
 from html.parser import HTMLParser
+from urllib.parse import unquote
 
 import requests
 
@@ -60,6 +65,7 @@ COMPARED = ("price", "shipping", "tax", "total", "quantity", "refunded", "cancel
 _ITEM_LINK = re.compile(r"ebay\.com/itm/(\d{6,20})")
 _ORDER_LINK = re.compile(r"[?&]itemId=(\d+)&transactionId=(\d+)")
 _AMOUNT = re.compile(r"^(-?)\s*([A-Z]{0,3})\s*([$£€])\s*([\d,]+\.\d{2})$")
+_SELLER_LINK = re.compile(r"ebay\.com/(?:ulk/)?usr/([^?/#]+)")
 _COUNT = re.compile(r"\((\d+) items?\)")
 _INVISIBLE = re.compile("[\u034f\u200b-\u200d\u2060\ufeff]")
 _LABELS = {"Price:": "price", "Item ID:": "item_id", "Order number:": "order_id",
@@ -130,6 +136,8 @@ def _items(tokens):
                 if cur is None or cur["item_id"] != linked or cur.get("order_id"):
                     cur = {"item_id": linked, "title": None}
                     blocks.append(cur)
+            elif pending == "seller" and cur is not None and (m := _SELLER_LINK.search(value)):
+                cur["seller"], pending = unquote(m.group(1)), None  # the text shortens long names
             continue
         if value in _LABELS:
             pending, linked = _LABELS[value], None
@@ -202,9 +210,10 @@ def parse_mail(html):
     return None
 
 
-def _order_rows(mail, sent_at, named, problems):
-    """Purchase rows for one confirmation. `named` maps order number to the
-    items its shipping updates list."""
+def _order_rows(mail, sent_at, named, confirmed, problems):
+    """Purchase rows for one confirmation. `named` holds the item list of each
+    shipping update. Eleventh and later items can sit under an order number the
+    confirmation never shows, so an update sharing any order with it counts."""
     lines = {}
     for i in mail["items"]:
         key = (i["order_id"], i["item_id"])
@@ -214,22 +223,34 @@ def _order_rows(mail, sent_at, named, problems):
         else:
             lines[key] = {**i, "quantity": 1}
     lines = list(lines.values())
-    order = lines[0]["order_id"]
+    orders = {x["order_id"] for x in lines}
     count = mail["count"] or len(mail["items"])
     if len(lines) == 1 and not mail["truncated"]:
         lines[0]["price"], lines[0]["quantity"] = mail["subtotal"], count
     left = round(mail["subtotal"] - sum(x["price"] for x in lines), 2)
     listed = {x["item_id"] for x in lines}
-    missing = [i for o in {x["order_id"] for x in lines} for i in named.get(o, {}).values()
-               if i["item_id"] not in listed]
+    missing = list({(i["order_id"], i["item_id"]): i for items in named
+                    if orders & {i["order_id"] for i in items} for i in items
+                    if i["item_id"] not in listed
+                    and (i["order_id"], i["item_id"]) not in confirmed}.values())
     if mail["truncated"] and count == len(mail["items"]) + 1 and len(missing) == 1 and left > 0:
         lines.append({**missing[0], "price": left, "quantity": 1})
         left, missing = 0.0, []
 
+    orders |= {i["order_id"] for i in missing} | {x["order_id"] for x in lines}
+    order = " + ".join(sorted(orders))
+    sellers = sorted({x.get("seller") or "?" for x in lines + missing})
+    ship_total, tax_total = mail["shipping"], mail["tax"]
+    if len(sellers) > 1 and (ship_total or tax_total):
+        problems.append((orders, f"order {order}: one email covers {len(sellers)} sellers "
+                                 f"({', '.join(sellers)}); ${ship_total or 0:.2f} shipping and "
+                                 f"${tax_total or 0:.2f} tax cannot be split by seller, so neither "
+                                 "is recorded", None))
+        ship_total = tax_total = None
     weights = [x["price"] for x in lines] + ([left] if left > 0 else [])
     split = lambda amount: (_allocate(amount, weights) if amount is not None  # noqa: E731
                             else [None] * len(weights))
-    shipping, tax = split(mail["shipping"]), split(mail["tax"])
+    shipping, tax = split(ship_total), split(tax_total)
     rows = []
     for x, ship, t in zip(lines, shipping, tax):
         txn = mail["txns"].get(x["item_id"])
@@ -244,14 +265,14 @@ def _order_rows(mail, sent_at, named, problems):
         })
 
     if mail["shipping"] is None:
-        problems.append((order, f"order {order}: no shipping line; spend may understate it", None))
+        problems.append((orders, f"order {order}: no shipping line; spend may understate it", None))
     parts = round(mail["subtotal"] + (mail["shipping"] or 0.0) + (mail["tax"] or 0.0), 2)
     if abs(parts - mail["charged"]) > 0.01:
-        problems.append((order, f"order {order}: item, shipping, and tax lines come to {parts:.2f} "
+        problems.append((orders, f"order {order}: item, shipping, and tax lines come to {parts:.2f} "
                                 f"but {mail['charged']:.2f} was charged", None))
     if abs(left) > 0.01 or count > sum(x["quantity"] for x in lines):
         names = "; ".join(f"{i['item_id']} {i['title']}" for i in missing) or "not named in any email"
-        problems.append((order, f"order {order}: {count} item(s) bought, {len(lines)} priced in the "
+        problems.append((orders, f"order {order}: {count} item(s) bought, {len(lines)} priced in the "
                                 f"email; ${left:.2f} before shipping is not recorded. Missing: {names}", count))
     return rows
 
@@ -259,9 +280,9 @@ def _order_rows(mail, sent_at, named, problems):
 def read_messages(messages):
     """(rows, refunds, cancelled, problems) from Gmail messages. `refunds` maps
     order number to dollars; `cancelled` holds (order number, item id);
-    `problems` holds (order number or None, text, item count or None); a count
+    `problems` holds (order numbers, text, item count or None); a count
     marks an incomplete order, settled if the server already holds that many."""
-    orders, refunds, cancelled, named, problems = [], {}, set(), {}, []
+    orders, refunds, cancelled, named, problems = [], {}, set(), [], []
     for message in messages:
         headers = headers_of(message)
         if parseaddr(headers.get("From", ""))[1].lower() != EBAY_SENDER:
@@ -276,7 +297,7 @@ def read_messages(messages):
             if mail and mail["kind"] == "order" and not sent_at:
                 raise MailError("no date")
         except MailError as exc:
-            problems.append((None, f"unreadable email {message.get('id')}: {exc}", None))
+            problems.append((set(), f"unreadable email {message.get('id')}: {exc}", None))
             continue
         if mail is None:
             continue
@@ -288,11 +309,11 @@ def read_messages(messages):
         elif mail["kind"] == "cancel":
             cancelled |= {(i["order_id"], i["item_id"]) for i in mail["items"]}
         else:
-            for i in mail["items"]:
-                named.setdefault(i["order_id"], {})[i["item_id"]] = i
+            named.append(mail["items"])
+    confirmed = {(i["order_id"], i["item_id"]) for _, mail in orders for i in mail["items"]}
     rows = {}
     for sent_at, mail in sorted(orders, key=lambda o: o[0]):
-        for r in _order_rows(mail, sent_at, named, problems):
+        for r in _order_rows(mail, sent_at, named, confirmed, problems):
             rows.setdefault((r["order_id"], r["item_id"]), r)
     return list(rows.values()), refunds, cancelled, problems
 
@@ -330,11 +351,11 @@ def reconcile(rows, refunds, cancelled, problems, recorded):
         lines = by_order.get(order)
         if not lines:
             problems = problems + [
-                (order, f"refund of ${amount:.2f} on order {order}, which is not recorded", None)]
+                ({order}, f"refund of ${amount:.2f} on order {order}, which is not recorded", None)]
             continue
         total = round(sum(r["total"] for r in lines), 2)
         if amount > total + 0.005:
-            problems = problems + [(None, f"order {order}: refund {amount:.2f} exceeds the recorded "
+            problems = problems + [({order}, f"order {order}: refund {amount:.2f} exceeds the recorded "
                                           f"lines ({total:.2f}); capped", None)]
         if amount <= sum(r.get("refunded") or 0.0 for r in lines) + 0.01:
             continue  # already recorded
@@ -350,7 +371,8 @@ def reconcile(rows, refunds, cancelled, problems, recorded):
     held = {}
     for r in recorded:
         held[r["order_id"]] = held.get(r["order_id"], 0) + (r.get("quantity") or 1)
-    standing = [text for order, text, count in problems if count is None or held.get(order, 0) < count]
+    standing = [text for orders, text, count in problems
+                if count is None or sum(held.get(o, 0) for o in orders) < count]
     if rows:
         first = min(r["purchased_at"] for r in rows)[:10]
         seen = {(r["order_id"], r["item_id"]) for r in rows}
