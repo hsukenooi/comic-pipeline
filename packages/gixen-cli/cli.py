@@ -1532,6 +1532,8 @@ _DEFAULT_RECORD_WINS_TIMEOUT = 1800.0  # seconds
 _RECORD_WINS_HEARTBEAT = "/api/heartbeat/record-wins"
 
 
+_HELD_FILE_ENV = "RECORD_WINS_HELD_FILE"
+_DEFAULT_HELD_FILE = "~/.comics-server/record-wins-held.json"
 _ALERT_PYTHON_ENV = "RECORD_WINS_ALERT_PYTHON"
 _DEFAULT_ALERT_PYTHON = "~/.local/share/uv/tools/ebay-tools/bin/python"
 _ALERT_CODE = "import sys, slab_alerts; sys.exit(0 if slab_alerts.notify_failure(sys.argv[1]) else 1)"
@@ -1553,6 +1555,20 @@ def _notify(message: str) -> None:
         ok = False
     if not ok:
         print("ERROR BUI-1508: Telegram alert not sent", file=sys.stderr)
+
+
+def _save_held(item_ids: list) -> None:
+    """Leave the wins held on a self-collision for the Comics morning report
+    (BUI-1680). claude-config's comics-items step reads the file and lists each one
+    until it is recorded. Best effort: never changes the exit code."""
+    path = Path(os.environ.get(_HELD_FILE_ENV) or _DEFAULT_HELD_FILE).expanduser()
+    tmp = path.with_suffix(".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps({"item_ids": [str(i) for i in item_ids]}))
+        os.replace(tmp, path)
+    except OSError as e:
+        click.echo(f"warning: held wins not saved for the morning report: {e}", err=True)
 
 
 def _ping_record_wins(server_url: str, ok: bool, detail: str) -> None:
@@ -1601,6 +1617,7 @@ def record_wins_cmd():
     )
 
     summary: dict = {}
+    held: list = []
     if wins:
         timeout = _env_float(_RECORD_WINS_TIMEOUT_ENV, _DEFAULT_RECORD_WINS_TIMEOUT, minimum=1.0)
         ok, data, error = _server_request_result(
@@ -1638,6 +1655,7 @@ def record_wins_cmd():
             click.echo(f"record-wins: {len(held)} held (self-collision)")
             click.echo(f"WARNING: {held_msg}", err=True)
             _notify(held_msg)
+    _save_held(held)
 
     _ping_record_wins(
         server_url,

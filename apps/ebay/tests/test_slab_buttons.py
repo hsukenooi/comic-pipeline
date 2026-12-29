@@ -617,3 +617,73 @@ def test_main_heartbeat_and_exit_code(w, monkeypatch, result, argv, pings, code)
     else:
         sb.main(argv)
     assert seen == pings
+
+
+# --- ebay-slab-decide (BUI-1680) ----------------------------------------------
+
+
+def decide(w, action, bid=None, **kw):
+    kw.setdefault("fetch", lambda _id: w.item)
+    return sb.decide(action, ITEM, bid, run=w.run, now=lambda: NOW, sleep=lambda s: None, **kw)
+
+
+def test_decide_snipe_adds_once_and_never_calls_telegram(w, monkeypatch):
+    monkeypatch.setattr(sa, "telegram_call", lambda *a, **k: pytest.fail("called Telegram"))
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN")
+    assert decide(w, "snipe", 402) == (0, "Snipe added at $402")
+    assert w.attempt_when_added["state"] == "started" and w.ratings == [(ITEM, "act")]
+    assert decide(w, "snipe", 402) == (0, "Snipe already added at $402")
+    assert len(w.adds) == 1
+
+
+def test_decide_and_a_tap_share_one_attempt(w):
+    decide(w, "snipe", 402)
+    w.go(press(5))
+    assert len(w.adds) == 1 and w.texts == ["Snipe already added at $402"]
+
+
+def test_decide_refuses_another_price_and_a_failed_check(w):
+    code, text = decide(w, "snipe", 450)
+    assert code == 3 and "you were shown $450, but the latest alert for this copy says $402" in text
+    w.owned = {"match_status": "in_collection", "verdict": "Owned", "flags": []}
+    code, text = decide(w, "snipe", 402)
+    assert code == 3 and "you already own this book" in text and w.adds == []
+
+
+def test_decide_uncertain_add_is_not_success(w):
+    w.add_result, w.add_lands = None, False
+    code, text = decide(w, "snipe", 402)
+    assert code == 3 and text.startswith("Snipe uncertain")
+
+
+def test_decide_skip_and_bought_only_rate(w):
+    assert decide(w, "skip") == (0, "Recorded: skip")
+    assert decide(w, "bought") == (0, "Recorded: bought")
+    assert w.ratings == [(ITEM, "pass"), (ITEM, "act")] and w.adds == []
+
+
+def test_decide_says_when_the_rating_was_not_stored(w):
+    w.server_down = True
+    code, text = decide(w, "skip")
+    assert code == 1 and "not stored yet" in text and ITEM in w.state()["ratings"]
+
+
+def test_decide_waits_for_the_lock_then_gives_up(w):
+    lock = sa.try_lock(w.state_path)
+    with pytest.raises(sa.SlabAlertError, match="run is active"):
+        decide(w, "snipe", 402, wait=10)
+    lock.close()
+    assert w.adds == []
+
+
+def test_decide_dry_run_changes_nothing(w):
+    assert decide(w, "snipe", 402, dry_run=True) == (0, "Would add a snipe at $402")
+    assert w.adds == [] and w.ratings == [] and not w.state_path.exists()
+
+
+@pytest.mark.parametrize("argv", [["snipe", ITEM], ["skip", ITEM, "--max-bid", "5"],
+                                  ["snipe", "https://x", "--max-bid", "5"]])
+def test_decide_rejects_bad_arguments(argv):
+    with pytest.raises(SystemExit) as e:
+        sb.decide_main(argv)
+    assert e.value.code == 2

@@ -39,6 +39,18 @@ sends nothing, writes nothing, and sends no offset, so no tap is confirmed.
 Exit codes: 0 ok (a refused snipe is ok), 1 the run failed or left a rating or
 a reply for the next run.
 
+`ebay-slab-decide` (BUI-1680) is the same decision without Telegram. Hsu Ken
+answers a slab post in the Comics project in words, and a session on the Mac Mini
+runs one of these. It shares the state file, the lock, and every check above:
+
+    ebay-slab-decide snipe <item id> --max-bid <dollars in the post>
+    ebay-slab-decide bought <item id>      rating act, no bid
+    ebay-slab-decide skip <item id>        rating pass
+
+It prints the result. Exit 0: done. Exit 3: the snipe was not added, or is
+uncertain; the text says which. Exit 1: it could not run, or the rating was not
+stored.
+
 Env: COMICS_SERVER_URL (required), SLAB_ALERT_READ_BUTTONS (0 = do nothing),
 SLAB_BUTTONS_STATE_FILE (default ~/.comics-server/slab-buttons-state.json),
 SLAB_ALERT_STATE_FILE (the scan's file, read once to carry the offset over),
@@ -54,6 +66,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, NoReturn
@@ -77,6 +90,8 @@ RATING_TTL = timedelta(days=7)
 ATTEMPT_TTL = timedelta(days=90)
 MAX_REPLY_TRIES = 24  # about two hours of runs
 BUY = "Run /comic:buy."
+# How outcome() starts when the snipe is there, for ebay-slab-decide's exit code.
+DONE = ("Snipe added at ", "Snipe already added", "Would add a snipe")
 
 
 class Refused(Exception):
@@ -302,7 +317,7 @@ class Buttons:
         if shown is None:
             raise Refused("the max bid on the button could not be read")
         if shown != bid:
-            raise Refused(f"this button says {money(shown)}, but the latest alert "
+            raise Refused(f"you were shown {money(shown)}, but the latest alert "
                           f"for this copy says {money(bid)}")
         return int(bid)
 
@@ -602,6 +617,65 @@ def run_once(*, dry_run: bool, **kw: Any) -> list[str] | None:
         return job.problems
     finally:
         lock.close()
+
+
+def decide(action: str, item_id: str, bid: int | None = None, *, dry_run: bool = False,
+           wait: float = 120, sleep=time.sleep, **kw: Any) -> tuple[int, str]:
+    """(exit code, what to tell him) for one answer given in words."""
+    base = _server_base()
+    if not base:
+        raise sa.SlabAlertError("COMICS_SERVER_URL is not set")
+    state_path = _state_file()
+    while (lock := sa.try_lock(state_path)) is None:  # the button job, every 5 minutes
+        if wait <= 0:
+            raise sa.SlabAlertError("another slab snipe run is active; try again in a few minutes")
+        sleep(5)
+        wait -= 5
+    try:
+        job = Buttons(base, "", "", state_path, dry_run=dry_run, **kw)
+        if not job.load():
+            raise sa.SlabAlertError("a slab scan is running; try again in a few minutes")
+        rating = "pass" if action == "skip" else "act"
+        job.state["ratings"][item_id] = {"rating": rating, "at": job.now().isoformat()}
+        job.save()
+        job.store_ratings()
+        text = (None if action == "bought" else
+                job.outcome({"action": rating, "item_id": item_id, "button_bid": bid}, []))
+        done = text is None or text.startswith(DONE)
+        text = text or f"Recorded: {action}"
+        if job.problems:
+            text += f" ({'; '.join(job.problems)})"
+        return (3 if not done else 1 if job.problems else 0), text
+    finally:
+        lock.close()
+
+
+def _item_id(raw: str) -> str:
+    if not re.fullmatch(r"\d{6,20}", raw):
+        raise argparse.ArgumentTypeError(f"{raw!r} is not an eBay item ID")
+    return raw
+
+
+def decide_main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(
+        prog="ebay-slab-decide",
+        description="Act on Hsu Ken's answer to a slab post. `snipe` places a REAL bid, so "
+                    "run it only when he said so for this item.")
+    p.add_argument("action", choices=("snipe", "bought", "skip"))
+    p.add_argument("item_id", type=_item_id, help="the number in the post's eBay link")
+    p.add_argument("--max-bid", type=int, help="the max bid in the post (snipe only)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="run the checks and print the outcome; add and record nothing")
+    args = p.parse_args(argv)
+    if (args.action == "snipe") != (args.max_bid is not None):
+        p.error("--max-bid goes with snipe, and only with snipe")
+    try:
+        code, text = decide(args.action, args.item_id, args.max_bid, dry_run=args.dry_run)
+    except (sa.SlabAlertError, StateError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(text)
+    sys.exit(code)
 
 
 def main(argv: list[str] | None = None) -> None:

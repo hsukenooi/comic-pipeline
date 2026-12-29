@@ -52,6 +52,8 @@ Statuses: `PENDING → WON/LOST/ENDED/FAILED`, plus the soft-delete tombstone. *
 - `locg collection check-batch` (BUI-504) or the `comics-api` wrapper (BUI-510) for ownership, and the `/api/comics/wish-list*` endpoints for wish-list — both hit the comics server's authoritative store on the Mac Mini, never a local offline cache (bare `locg collection check` is forbidden; see "Collection and wish-list live on the comics server" above).
 - the overlay's `/api/comics/*` endpoints for FMV linking (`bids → bid_fmvs → fmv → comics`).
 
+When Hsu Ken answers a slab post in the Comics project ("snipe", "bought", "skip"), run `ebay-slab-decide` on the Mac Mini (BUI-1680). `snipe` places a real bid. Usage: [scripts/launchd/README.md](scripts/launchd/README.md).
+
 The scan tools (`seller-scan`, `wishlist-sellers`) reject a certified (CGC/CBCS) listing by default — pass `--include-graded` (BUI-932, off by default) to surface slabs instead.
 
 The runnable skill bodies are in `.claude/commands/comic/`.
