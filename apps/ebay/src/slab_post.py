@@ -3,9 +3,9 @@
 
 `ebay-slab-alerts` pushes one Markdown file per scan that found a deal,
 `slab-deals/<date>_<time>.md`, to the `ticket-nightly-reports` branch of
-claude-config. That push starts a thread in the Comics project, which posts the
-file as written. Hsu Ken answers there in words, and a session on the Mac Mini
-runs `ebay-slab-decide` (slab_buttons.py).
+claude-config. The Comics project's "Slab Deals Post" task posts new files as
+written, daily at 5:15 PM Singapore time. Hsu Ken answers there in words, and a
+session on the Mac Mini runs `ebay-slab-decide` (slab_decide.py).
 
 The post is the whole record. A later session reads the eBay item ID from the
 link and the max bid from the bold line, so neither may be reworded.

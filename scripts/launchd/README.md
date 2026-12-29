@@ -158,16 +158,11 @@ Logs: `~/.comics-server/ebay-purchases-pull.log` and `.error.log`.
 
 ## Slab Deals in the Comics Project (BUI-1680)
 
-`SLAB_ALERT_DELIVERY` in `com.comics.slab-alerts.plist` says where `ebay-slab-alerts`
-sends its deals. The plist sets `both`. The default without it is `telegram`. The scan
-runs at 4:30 PM so its post is there for the project's 5:15 PM check.
-
-- `both` also pushes one post per scan, `slab-deals/<date>_<time>.md`, to the
-  `ticket-nightly-reports` branch of claude-config. The "Slab Deals Post"
-  scheduled task posts new files in the Comics project daily at 5:15 PM Singapore
-  time. A scan with no deals pushes nothing.
-- `project` pushes the post and sends nothing to Telegram, failures included. The
-  failure watch reports a failed scan from its exit code and heartbeat.
+`ebay-slab-alerts` runs at 4:30 PM from `com.comics.slab-alerts.plist`. It pushes one
+post per scan, `slab-deals/<date>_<time>.md`, to the `ticket-nightly-reports` branch of
+claude-config. The "Slab Deals Post" scheduled task posts new files in the Comics
+project daily at 5:15 PM Singapore time. A scan with no deals pushes nothing. A failed
+scan or push goes to the Automations project, through its exit code and heartbeat.
 
 Hsu Ken answers the post in words. A session on the Mac Mini then runs one of these,
 with the item ID from the post's eBay link and the max bid from its bold line. `snipe`
@@ -179,36 +174,11 @@ ebay-slab-decide bought <item id>
 ebay-slab-decide skip <item id>
 ```
 
-It shares its checks, state file, and one-add-per-item rule with `ebay-slab-buttons`.
 Exit 3 means the snipe was not added or is uncertain, and the text says which.
 
-## com.comics.slab-buttons.plist (BUI-1562)
-
-Runs `ebay-slab-buttons` every five minutes. It reads the Snipe and Skip
-presses on the slab alerts, and **a Snipe press adds a real Gixen snipe** at
-the max bid the button showed (`slab_alerts.alerted_max_bid`). It replies under
-the alert with the result. It is the only `getUpdates` reader:
-`ebay-slab-alerts` stopped reading in the same change. Its first run copies the
-Telegram offset from the scan's state file while holding the scan's lock.
-
-Deploy the comics server first. An older server ignores `alerted_max_bid`, so
-every Snipe press would reply "Run /comic:buy" and add nothing (the scan logs a
-warning when it sees that). Then rehearse and install:
-
-```bash
-ebay-slab-buttons --dry-run
-scripts/launchd/install.sh com.comics.slab-buttons
-```
-
-The dry run adds nothing, sends nothing, and leaves the presses unread. Between
-the CLI install and this step, presses wait in Telegram (it keeps them 24 h).
-To stop sniping from Telegram, set `SLAB_ALERT_READ_BUTTONS` to `0` in both slab
-plists and reinstall them.
-
-State: `~/.comics-server/slab-buttons-state.json` (offset, queued presses, and
-one record per item it ever tried to add). Do not delete it: the record is what
-stops a second add. Logs: `~/.comics-server/slab-buttons.log` and `.error.log`.
-Heartbeat: `slab-buttons`.
+State: `~/.comics-server/slab-buttons-state.json` (one record per item it ever tried
+to add, named for the retired Telegram button job). Do not delete it: the record is
+what stops a second add.
 
 ## com.comics.late-bids.plist (BUI-1656)
 
@@ -236,15 +206,15 @@ and `.error.log`. It has no heartbeat: a missed run loses research data only.
 
 It waits up to `REQUIRE_VOLUME_WAIT` seconds (default 60) for the mount. If the
 drive is still missing, it writes an `ERROR BUI-1501` line to the job's error
-log, sends a Telegram alert (the same `notify_failure` that `slab-alerts`
-uses), and exits 75 without running the command. Keep
+log and exits 75 without running the command. The failure watch reports that exit code
+in the Automations project. Keep
 the wrapper on the internal disk: a script stored on the drive cannot detect the
 drive's absence (bash exits 127 and nothing alerts).
 
 Only jobs that read the drive use the gate. None does now: the last one,
 `com.comics.grader-collect-fast`, was uninstalled on 2026-12-26 when its
 collection dates had passed (BUI-1663). `ebay-purchases-pull`,
-`sentinel-probe`, `slab-alerts`, `slab-buttons`, `slab-watch-collect`, and `unpriced-rerun` run
+`sentinel-probe`, `slab-alerts`, `slab-watch-collect`, and `unpriced-rerun` run
 `uv` tools installed from this repo on the internal disk, so they do not need
 the drive. Gating them would make them fail whenever the drive is out. If the
 repo or the `uv` tool envs ever move to the drive, wrap those jobs too.

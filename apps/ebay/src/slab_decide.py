@@ -1,65 +1,45 @@
 #!/usr/bin/env python3
-"""ebay-slab-buttons: act on the Snipe and Skip taps on slab alerts (BUI-1562).
+"""ebay-slab-decide: act on Hsu Ken's answer to a slab post (BUI-1562, BUI-1680).
 
-`com.comics.slab-buttons` runs this every five minutes. A Snipe tap places a
-REAL bid: it adds a Gixen snipe at the max bid the tapped button showed. This is
-the only job that calls Telegram `getUpdates`; `ebay-slab-alerts` only sends.
-
-One run:
-
-  1. Read. New taps and the next Telegram offset are saved to the state file in
-     one atomic write, before anything acts on them. A crash after that resumes
-     from the local queue, so one bad tap never holds the offset.
-  2. Ratings. Every tap records act or pass on the comics server. A rating the
-     server did not take stays queued for the next run.
-  3. Snipe. The bid is `alerted_max_bid` from the comics server, and only when
-     it equals the dollar amount on the tapped button. Then: book not owned,
-     auction live with MIN_TIME_LEFT or more, current bid under the max bid, no
-     snipe on Gixen. Any failed or unreadable check adds nothing.
-  4. Reply under the alert, and retry a failed reply on later runs.
-
-At most one add per eBay item, ever. `attempts[item_id]` is saved before
-`gixen add-batch` starts. While that record exists this job never adds the item
-again: a crash, a timeout, or an unclear failure is settled by reading
-`gixen list`, and reported as uncertain when the list does not settle it. Only a
-result that proves nothing reached Gixen (a policy block, a server that was down
-before the add, a row rejected before the network) clears the record.
-
-The cost: when Gixen definitely rejects an add, `add-batch` reports the same
-`failed` it reports for a lost response, so the reply says uncertain and that
-item's button never adds again. Run /comic:buy for it.
-
-One copy per book: a tap is refused while an earlier tap's snipe on another copy
-(same `comic_id`) is live, uncertain, won, or ended with an unknown result. A
-lost or removed copy does not block. /comic:buy can bid on both.
-
-`--dry-run` runs the read-only checks and prints the outcome. It adds nothing,
-sends nothing, writes nothing, and sends no offset, so no tap is confirmed.
-
-Exit codes: 0 ok (a refused snipe is ok), 1 the run failed or left a rating or
-a reply for the next run.
-
-`ebay-slab-decide` (BUI-1680) is the same decision without Telegram. Hsu Ken
-answers a slab post in the Comics project in words, and a session on the Mac Mini
-runs one of these. It shares the state file, the lock, and every check above:
+He answers a post in the Comics project in words, and a session on the Mac Mini
+runs one of these. `snipe` places a REAL bid:
 
     ebay-slab-decide snipe <item id> --max-bid <dollars in the post>
     ebay-slab-decide bought <item id>      rating act, no bid
     ebay-slab-decide skip <item id>        rating pass
 
+It records the rating (act or pass) on the comics server. A snipe then needs all
+of these, and any failed or unreadable check adds nothing: --max-bid equals the
+`alerted_max_bid` on the comics server, the book is not owned, the auction is live
+with MIN_TIME_LEFT or more, the current bid is under the max bid, and Gixen has no
+snipe on it.
+
+At most one add per eBay item, ever. `attempts[item_id]` is saved before
+`gixen add-batch` starts. While that record exists the item is never added again:
+a crash, a timeout, or an unclear failure is settled by reading `gixen list`, and
+reported as uncertain when the list does not settle it. Only a result that proves
+nothing reached Gixen (a policy block, a server that was down before the add, a
+row rejected before the network) clears the record.
+
+The cost: when Gixen definitely rejects an add, `add-batch` reports the same
+`failed` it reports for a lost response, so the answer is uncertain and that item
+is never added here again. Run /comic:buy for it.
+
+One copy per book: a snipe is refused while an earlier snipe on another copy
+(same `comic_id`) is live, uncertain, won, or ended with an unknown result. A
+lost or removed copy does not block. /comic:buy can bid on both.
+
 It prints the result. Exit 0: done. Exit 3: the snipe was not added, or is
 uncertain; the text says which. Exit 1: it could not run, or the rating was not
-stored.
+stored. A rating the server did not take is sent again by the next run.
 
-Env: COMICS_SERVER_URL (required), SLAB_ALERT_READ_BUTTONS (0 = do nothing),
-SLAB_BUTTONS_STATE_FILE (default ~/.comics-server/slab-buttons-state.json),
-SLAB_ALERT_STATE_FILE (the scan's file, read once to carry the offset over),
-TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID as in slab_alerts.py.
+Env: COMICS_SERVER_URL (required), SLAB_BUTTONS_STATE_FILE (default
+~/.comics-server/slab-buttons-state.json, named for the retired Telegram button
+job. Its records still stop a second add).
 """
 from __future__ import annotations
 
 import argparse
-import html
 import json
 import math
 import os
@@ -74,28 +54,20 @@ from typing import Any, NoReturn
 import slab_alerts as sa
 from autosnipe import last_error_line, parse_time, run_cmd
 from seller_scan import _server_base
-from shipped_submit import ping_heartbeat
 
-HEARTBEAT_PATH = "/api/heartbeat/slab-buttons"
-CALLBACK_RE = re.compile(r"^sa:(act|pass):(\d{6,20})$")
-BUTTON_RE = re.compile(r"^Snipe \$(\d[\d,]*)$")
 # Gixen has no add cutoff, but an add can take a few minutes to land.
 MIN_TIME_LEFT = timedelta(minutes=5)
 ADD_TIMEOUT = 420  # above add-batch's own worst case (four 60 s calls + settle)
 CHECK_TIMEOUT = 180
-# Telegram may restart update ids at a random, lower number after a week
-# without updates. An offset this old was confirmed long ago, so it is dropped.
-OFFSET_TTL = timedelta(days=3)
 RATING_TTL = timedelta(days=7)
 ATTEMPT_TTL = timedelta(days=90)
-MAX_REPLY_TRIES = 24  # about two hours of runs
 BUY = "Run /comic:buy."
-# How outcome() starts when the snipe is there, for ebay-slab-decide's exit code.
+# How snipe() starts when the snipe is there, for the exit code.
 DONE = ("Snipe added at ", "Snipe already added", "Would add a snipe")
 
 
 class Refused(Exception):
-    """Nothing was added, and why. The message goes into the reply."""
+    """Nothing was added, and why."""
 
     def __init__(self, why: str, then: str = BUY):
         super().__init__(why)
@@ -116,55 +88,11 @@ def money(value: Any) -> str:
     return sa._usd(float(value))
 
 
-def button_bid(message: dict, data: str) -> int | None:
-    """Whole dollars on the tapped button, from the message Telegram returned.
-    None for an old "Act" button or a message Telegram no longer returns."""
-    markup = message.get("reply_markup")
-    rows = markup.get("inline_keyboard") if isinstance(markup, dict) else None
-    for row in rows if isinstance(rows, list) else []:
-        for b in row if isinstance(row, list) else []:
-            if isinstance(b, dict) and b.get("callback_data") == data:
-                m = BUTTON_RE.match(str(b.get("text") or ""))
-                return int(m.group(1).replace(",", "")) if m else None
-    return None
-
-
-def parse_taps(updates: Any, chat_id: str,
-               offset: int | None) -> tuple[list[dict], list[str], int | None]:
-    """(taps, callback ids to answer, next offset). Only an `sa:act|pass:<item
-    id>` press from our chat is a tap; every other update is passed over."""
-    taps: list[dict] = []
-    answers: list[str] = []
-    last = None
-    for u in updates if isinstance(updates, list) else []:
-        if not isinstance(u, dict) or not isinstance(u.get("update_id"), int):
-            continue
-        if offset is not None and u["update_id"] < offset:
-            continue  # handled before (a dry run reads without the offset)
-        last = max(last if last is not None else u["update_id"], u["update_id"])
-        cq = u.get("callback_query")
-        if not isinstance(cq, dict):
-            continue
-        if cq.get("id"):
-            answers.append(str(cq["id"]))
-        message = cq.get("message") if isinstance(cq.get("message"), dict) else {}
-        chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
-        data = str(cq.get("data") or "")
-        m = CALLBACK_RE.match(data)
-        if m is None or str(chat.get("id")) != str(chat_id):
-            continue
-        taps.append({"action": m.group(1), "item_id": m.group(2),
-                     "message_id": message.get("message_id"),
-                     "button_bid": button_bid(message, data)})
-    return taps, answers, (last + 1 if last is not None else None)
-
-
-class Buttons:
-    def __init__(self, base: str, token: str, chat_id: str, state_path: Path, *,
-                 dry_run: bool = False, run=run_cmd, fetch=None, now=None, out=print):
-        self.base, self.token, self.chat_id = base, token, chat_id
-        self.state_path, self.dry_run = state_path, dry_run
-        self.run_cmd, self.fetch, self.out = run, fetch, out
+class Decision:
+    def __init__(self, base: str, state_path: Path, *, dry_run: bool = False,
+                 run=run_cmd, fetch=None, now=None):
+        self.base, self.state_path, self.dry_run = base, state_path, dry_run
+        self.run_cmd, self.fetch = run, fetch
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.env = dict(os.environ, COMICS_SERVER_URL=base)
         self.state: dict[str, Any] = {}
@@ -186,93 +114,17 @@ class Buttons:
         except OSError as e:
             raise StateError(f"state file {self.state_path} not written: {e}") from e
 
-    def load(self) -> bool:
-        """Load the state, carrying the offset over from the scan's file on the
-        first run. False when an older scan may still be reading Telegram: it
-        holds its lock from before its read until it exits."""
+    def load(self) -> None:
         self.state = sa.load_state(self.state_path)
-        for key, kind in (("queue", list), ("attempts", dict), ("ratings", dict)):
-            if not isinstance(self.state.setdefault(key, kind()), kind):
+        for key in ("attempts", "ratings"):
+            if not isinstance(self.state.setdefault(key, {}), dict):
                 raise sa.SlabAlertError(f"state file {self.state_path} has a bad {key!r}")
-        if self.state.get("seeded"):
-            return True
-        scan_path = sa._state_file()
-        lock = None
-        if not self.dry_run:
-            lock = sa.try_lock(scan_path)
-            if lock is None:
-                return False
-        try:
-            offset = sa.load_state(scan_path).get("telegram_offset")
-            if isinstance(offset, int):
-                self.state["telegram_offset"] = offset
-                self.state["offset_at"] = datetime.fromtimestamp(
-                    scan_path.stat().st_mtime, timezone.utc).isoformat()
-            self.state["seeded"] = True
-            self.save()
-        finally:
-            if lock is not None:
-                lock.close()
-        return True
+        self.state["attempts"] = {i: a for i, a in self.state["attempts"].items()
+                                  if self._younger(a.get("at"), ATTEMPT_TTL)}
 
     def _younger(self, stamp: Any, ttl: timedelta) -> bool:
         at = parse_time(stamp)
         return at is not None and self.now() - at < ttl
-
-    def offset(self) -> int | None:
-        value = self.state.get("telegram_offset")
-        fresh = self._younger(self.state.get("offset_at"), OFFSET_TTL)
-        return value if isinstance(value, int) and fresh else None
-
-    # --- Telegram ----------------------------------------------------------
-
-    def read(self) -> None:
-        """Queue the new taps and advance the offset in one write."""
-        offset = self.offset()
-        payload: dict[str, Any] = {"timeout": 0}
-        if offset is not None and not self.dry_run:  # an offset confirms older updates
-            payload["offset"] = offset
-        updates = sa.telegram_call(self.token, "getUpdates", payload)
-        taps, answers, following = parse_taps(updates, self.chat_id, offset)
-        if following is None:
-            return
-        stamp = self.now().isoformat()
-        for tap in taps:
-            self.state["ratings"][tap["item_id"]] = {"rating": tap["action"], "at": stamp}
-            previous = next((q for q in reversed(self.state["queue"])
-                             if q["item_id"] == tap["item_id"]), None)
-            if previous == tap:
-                continue  # a double tap
-            self.state["queue"].append(tap)
-        self.state["telegram_offset"], self.state["offset_at"] = following, stamp
-        self.save()
-        if self.dry_run:
-            return
-        for cq_id in answers:
-            try:  # best effort: Telegram refuses to answer an old press
-                sa.telegram_call(self.token, "answerCallbackQuery",
-                                 {"callback_query_id": cq_id, "text": "Received"}, retries=1)
-            except sa.SlabAlertError:
-                pass
-
-    def send_reply(self, tap: dict) -> bool:
-        payload: dict[str, Any] = {"chat_id": self.chat_id, "parse_mode": "HTML",
-                                   "text": html.escape(tap["reply"][:1000], quote=False),
-                                   "disable_web_page_preview": True}
-        if tap.get("message_id"):
-            payload["reply_parameters"] = {"message_id": tap["message_id"],
-                                           "allow_sending_without_reply": True}
-        try:
-            sa.telegram_call(self.token, "sendMessage", payload)
-            return True
-        except sa.SlabAlertError as e:
-            tap["tries"] = tap.get("tries", 0) + 1
-            self.problems.append(f"reply for {tap['item_id']} not sent: {e}")
-            if tap["tries"] >= MAX_REPLY_TRIES:
-                self.problems.append(f"gave up on the reply for {tap['item_id']}: "
-                                     f"{tap['reply']}")
-                return True
-            return False
 
     # --- ratings -----------------------------------------------------------
 
@@ -306,16 +158,13 @@ class Buttons:
                 return r
         raise Refused("this alert is not on the comics server")
 
-    def max_bid(self, tap: dict, row: dict) -> int:
-        """The stored max bid, only when the tapped button showed the same one."""
+    def max_bid(self, shown: int, row: dict) -> int:
+        """The stored max bid, only when the post showed the same one."""
         if row.get("listing_type") != "Auction":
             raise Refused("this is a Buy It Now listing, not an auction")
         bid = row.get("alerted_max_bid")
         if not isinstance(bid, (int, float)) or isinstance(bid, bool) or bid < 1 or bid != int(bid):
             raise Refused("this alert has no stored max bid")
-        shown = tap.get("button_bid")
-        if shown is None:
-            raise Refused("the max bid on the button could not be read")
         if shown != bid:
             raise Refused(f"you were shown {money(shown)}, but the latest alert "
                           f"for this copy says {money(bid)}")
@@ -336,7 +185,7 @@ class Buttons:
         item = {"series": book["title"], "issue": str(book["issue"])}
         if book.get("year"):
             item["year"] = book["year"]
-        with tempfile.TemporaryDirectory(prefix="slab-buttons-") as d:
+        with tempfile.TemporaryDirectory(prefix="slab-decide-") as d:
             path = Path(d) / "items.json"
             path.write_text(json.dumps({"items": [item]}))
             rc, out, err = self.call(["locg", "collection", "check-batch", str(path)],
@@ -410,7 +259,7 @@ class Buttons:
         return next((r for r in mine if r.get("status") == "PENDING"), mine[0] if mine else None)
 
     def check_other_copies(self, item_id: str, comic_id: Any) -> None:
-        """Refuse when an earlier tap may still win, or has won, another copy
+        """Refuse when an earlier snipe may still win, or has won, another copy
         of this book. A win reaches the collection days later, so the ownership
         check alone does not catch it."""
         for other, attempt in self.state["attempts"].items():
@@ -449,7 +298,7 @@ class Buttons:
 
     def settle(self, item_id: str, why: str) -> str:
         """Report an attempt whose result is unknown, from `gixen list`. Never
-        adds. The attempt record stays, so no later tap adds either."""
+        adds. The attempt record stays, so no later run adds either."""
         attempt = self.state["attempts"][item_id]
         bid = attempt["max_bid"]
         try:
@@ -481,7 +330,7 @@ class Buttons:
             raise
 
         def refuse(why: str) -> NoReturn:
-            """Nothing reached Gixen: clear the record so a new tap can retry."""
+            """Nothing reached Gixen: clear the record so a new run can retry."""
             del attempts[item_id]
             self.save()
             raise Refused(why)
@@ -493,7 +342,7 @@ class Buttons:
         seller = (item.get("seller") or {}).get("username")
         if seller:
             entry["seller"] = seller
-        with tempfile.TemporaryDirectory(prefix="slab-buttons-") as d:
+        with tempfile.TemporaryDirectory(prefix="slab-decide-") as d:
             rows, results = Path(d) / "rows.json", Path(d) / "results.json"
             rows.write_text(json.dumps([entry]))
             rc, _, err = self.call(
@@ -517,8 +366,7 @@ class Buttons:
             refuse(str(error))  # add-batch rejected the row before any request
         return self.settle(item_id, str(error or f"gixen reported {status}"))
 
-    def snipe(self, tap: dict, later: list[dict]) -> str:
-        item_id = tap["item_id"]
+    def add_or_settle(self, item_id: str, shown: int) -> str:
         attempt = self.state["attempts"].get(item_id)
         if attempt:
             if attempt["state"] == "added":
@@ -529,11 +377,8 @@ class Buttons:
             if self.dry_run:
                 return "An earlier add is unsettled; a live run would check gixen list"
             return self.settle(item_id, "an earlier add did not finish cleanly")
-        last = next((t for t in reversed(later) if t["item_id"] == item_id), None)
-        if last is not None and last["action"] == "pass":
-            raise Refused("you tapped Skip after Snipe", then="")
         row = self.alert_row(item_id)
-        bid = self.max_bid(tap, row)
+        bid = self.max_bid(shown, row)
         self.check_not_owned(row)
         item = self.check_auction(item_id, bid)
         existing = self.find_snipe(item_id)  # last, so it is as fresh as it can be
@@ -545,78 +390,19 @@ class Buttons:
             return f"Would add a snipe at {money(bid)}"
         return self.add(item_id, bid, row, item)
 
-    def outcome(self, tap: dict, later: list[dict]) -> str | None:
-        """The reply for one tap, or None when a Skip needs none."""
-        attempt = self.state["attempts"].get(tap["item_id"])
-        if tap["action"] == "pass":
-            if attempt is None:
-                return None
-            return (f"Skip does not cancel the {money(attempt['max_bid'])} snipe. "
-                    "Remove it on the dashboard.")
+    def snipe(self, item_id: str, shown: int) -> str:
+        """What to tell him. Raises StateError when the record can't be written."""
         try:
-            return self.snipe(tap, later)
+            return self.add_or_settle(item_id, shown)
         except Refused as e:
             return f"No snipe added: {str(e).rstrip('.')}. {e.then}".strip()
         except StateError:
-            raise  # stop here; the next run resumes from the queue
-        except Exception as e:  # noqa: BLE001 - one bad tap must not block the rest
-            print(f"error: tap for {tap['item_id']}: {type(e).__name__}: {e}", file=sys.stderr)
-            if tap["item_id"] in self.state["attempts"]:
-                return self.settle(tap["item_id"], f"internal error {type(e).__name__}")
+            raise
+        except Exception as e:  # noqa: BLE001 - an add may have started
+            print(f"error: {item_id}: {type(e).__name__}: {e}", file=sys.stderr)
+            if item_id in self.state["attempts"]:
+                return self.settle(item_id, f"internal error {type(e).__name__}")
             return f"No snipe added: internal error ({type(e).__name__}). {BUY}"
-
-    # --- one run -----------------------------------------------------------
-
-    def run(self) -> None:
-        try:
-            self.read()
-        except sa.SlabAlertError as e:
-            self.problems.append(f"taps not read: {e}")
-        self.store_ratings()
-        queue = self.state["queue"]
-        taps = list(queue)
-        for i, tap in enumerate(taps):
-            if not tap.get("reply"):
-                reply = self.outcome(tap, taps[i + 1:])
-                self.out(f"{tap['item_id']} {tap['action']}: {reply or 'recorded'}")
-                if reply:
-                    tap["reply"] = reply
-                    self.save()  # settled: a later run only resends the reply
-            if self.dry_run:
-                continue
-            if not tap.get("reply") or self.send_reply(tap):
-                queue.remove(tap)
-            self.save()
-        old = [i for i, a in self.state["attempts"].items()
-               if not self._younger(a.get("at"), ATTEMPT_TTL)]
-        if old:
-            for i in old:
-                del self.state["attempts"][i]
-            self.save()
-
-
-def run_once(*, dry_run: bool, **kw: Any) -> list[str] | None:
-    """One run. Returns its problems, or None when another run holds the lock."""
-    if not sa.read_buttons():
-        return []
-    base = _server_base()
-    if not base:  # without it `gixen` would bypass the server and its checks
-        raise sa.SlabAlertError("COMICS_SERVER_URL is not set")
-    token, chat_id = sa.telegram_creds()
-    state_path = _state_file()
-    lock = sa.try_lock(state_path)
-    if lock is None:
-        print("another ebay-slab-buttons run is active; skipped", file=sys.stderr)
-        return None
-    try:
-        job = Buttons(base, token, chat_id, state_path, dry_run=dry_run, **kw)
-        if not job.load():
-            print("a slab scan is running; the first read waits for it", file=sys.stderr)
-            return None
-        job.run()
-        return job.problems
-    finally:
-        lock.close()
 
 
 def decide(action: str, item_id: str, bid: int | None = None, *, dry_run: bool = False,
@@ -626,23 +412,27 @@ def decide(action: str, item_id: str, bid: int | None = None, *, dry_run: bool =
     if not base:
         raise sa.SlabAlertError("COMICS_SERVER_URL is not set")
     state_path = _state_file()
-    while (lock := sa.try_lock(state_path)) is None:  # the button job, every 5 minutes
+    while (lock := sa.try_lock(state_path)) is None:  # another answer
         if wait <= 0:
             raise sa.SlabAlertError("another slab snipe run is active; try again in a few minutes")
         sleep(5)
         wait -= 5
     try:
-        job = Buttons(base, "", "", state_path, dry_run=dry_run, **kw)
-        if not job.load():
-            raise sa.SlabAlertError("a slab scan is running; try again in a few minutes")
+        job = Decision(base, state_path, dry_run=dry_run, **kw)
+        job.load()
         rating = "pass" if action == "skip" else "act"
         job.state["ratings"][item_id] = {"rating": rating, "at": job.now().isoformat()}
         job.save()
         job.store_ratings()
-        text = (None if action == "bought" else
-                job.outcome({"action": rating, "item_id": item_id, "button_bid": bid}, []))
-        done = text is None or text.startswith(DONE)
-        text = text or f"Recorded: {action}"
+        if action == "snipe":
+            text = job.snipe(item_id, bid)
+        else:
+            text = f"Recorded: {action}"
+            attempt = job.state["attempts"].get(item_id)
+            if action == "skip" and attempt:
+                text += (f". This does not cancel the {money(attempt['max_bid'])} snipe. "
+                         "Remove it on the dashboard.")
+        done = action != "snipe" or text.startswith(DONE)
         if job.problems:
             text += f" ({'; '.join(job.problems)})"
         return (3 if not done else 1 if job.problems else 0), text
@@ -656,7 +446,7 @@ def _item_id(raw: str) -> str:
     return raw
 
 
-def decide_main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(
         prog="ebay-slab-decide",
         description="Act on Hsu Ken's answer to a slab post. `snipe` places a REAL bid, so "
@@ -676,33 +466,6 @@ def decide_main(argv: list[str] | None = None) -> None:
         sys.exit(1)
     print(text)
     sys.exit(code)
-
-
-def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(
-        prog="ebay-slab-buttons",
-        description="Read the Snipe and Skip taps on slab alerts. A Snipe tap adds a real "
-                    "Gixen snipe at the max bid the button showed.",
-        epilog="Env: COMICS_SERVER_URL, SLAB_ALERT_READ_BUTTONS (0 = do nothing), "
-               "SLAB_BUTTONS_STATE_FILE, TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID.")
-    p.add_argument("--dry-run", action="store_true",
-                   help="Run the checks and print each outcome; add nothing, send nothing, "
-                        "write nothing, and leave the taps unread")
-    args = p.parse_args(argv)
-    try:
-        problems = run_once(dry_run=args.dry_run)
-    except Exception as e:  # noqa: BLE001 - every failure reaches the log and the watchdog
-        problems = [str(e) if isinstance(e, (sa.SlabAlertError, StateError))
-                    else f"{type(e).__name__}: {e}"]
-    if problems is None:
-        return
-    for problem in problems:
-        print(f"error: {problem}", file=sys.stderr)
-    if not args.dry_run:
-        ping_heartbeat(_server_base(), not problems, "; ".join(problems) or "ok",
-                       path=HEARTBEAT_PATH)
-    if problems:
-        sys.exit(1)
 
 
 if __name__ == "__main__":

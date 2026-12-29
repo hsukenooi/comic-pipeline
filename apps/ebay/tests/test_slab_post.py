@@ -1,4 +1,4 @@
-"""Tests for slab_post.py and the delivery switch (BUI-1680). Nothing here pushes."""
+"""Tests for slab_post.py (BUI-1680). Nothing here pushes."""
 from __future__ import annotations
 
 import subprocess
@@ -6,9 +6,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-import slab_alerts as sa
 import slab_post as sp
-from .test_slab_alerts import _scan, server  # noqa: F401 - the fixture
 
 NOW = datetime(2026, 12, 26, 8, 41, tzinfo=timezone.utc)
 
@@ -75,76 +73,3 @@ def test_publish_script_calls_project_report(tmp_path, monkeypatch):
     assert (tmp_path / "got").read_text() == '["2026-12-26_164100", ["ok"], "slab-deals"]'
     with pytest.raises(sp.PostError, match="HTTP 500"):
         sp.publish(["bad"], NOW)
-
-
-# --- the switch -------------------------------------------------------------
-
-
-@pytest.fixture
-def posts(monkeypatch):
-    out = []
-    monkeypatch.setattr(sp, "publish", lambda lines, now: out.append(lines) or "slab-deals/x.md")
-    return out
-
-
-def stamped(rec):
-    return [c for _, b in rec["posts"] for c in b["copies"] if "last_alerted_at" in c]
-
-
-def test_default_sends_only_to_telegram(server, posts):  # noqa: F811
-    _scan(server)
-    assert len(server["tg"]) == 1 and posts == []
-
-
-def test_both_sends_to_both(server, posts, monkeypatch):  # noqa: F811
-    monkeypatch.setenv("SLAB_ALERT_DELIVERY", "both")
-    s, _ = _scan(server)
-    assert len(server["tg"]) == len(posts) == len(stamped(server)) == 1
-    assert s["post"] == "slab-deals/x.md" and sa.partial_problems(s) == []
-
-
-def test_project_needs_no_telegram_and_a_quiet_scan_posts_nothing(server, posts, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(sa, "_lock", lambda path: None)  # held until exit; two scans here
-    monkeypatch.setenv("SLAB_ALERT_DELIVERY", "project")
-    monkeypatch.setattr(sa, "telegram_creds", lambda: pytest.fail("read Telegram creds"))
-    _scan(server)
-    assert server["tg"] == [] and len(posts) == len(stamped(server)) == 1
-    _scan(server, fmv_fn=lambda rows, probe: {})
-    assert len(posts) == 1
-
-
-def test_failed_push_is_partial_with_telegram_and_fails_without(server, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(sa, "_lock", lambda path: None)
-
-    def boom(lines, now):
-        raise sp.PostError(f"{sp.NOT_PUSHED}: HTTP 500")
-    monkeypatch.setattr(sp, "publish", boom)
-    monkeypatch.setenv("SLAB_ALERT_DELIVERY", "both")
-    s, _ = _scan(server)
-    assert len(server["tg"]) == 1 and len(stamped(server)) == 1
-    assert sa.partial_problems(s)[0] == "slab post not pushed: HTTP 500"
-    server["posts"].clear()
-    monkeypatch.setenv("SLAB_ALERT_DELIVERY", "project")
-    with pytest.raises(sa.SlabAlertError, match="not pushed"):
-        _scan(server)
-    assert stamped(server) == []  # it comes back next scan
-
-
-def test_dry_run_prints_the_post_and_pushes_nothing(server, posts, monkeypatch):  # noqa: F811
-    monkeypatch.setenv("SLAB_ALERT_DELIVERY", "project")
-    _, out = _scan(server, dry_run=True)
-    assert "**Buy [" in out[0] and posts == []
-
-
-def test_bad_setting_is_an_error_and_project_failures_skip_telegram(monkeypatch):
-    sent = []
-    monkeypatch.setattr(sa, "ping_heartbeat", lambda *a, **k: None)
-    monkeypatch.setattr(sa, "notify_failure", sent.append)
-    for value, count in (("project", 0), ("both", 1)):
-        monkeypatch.setenv("SLAB_ALERT_DELIVERY", value)
-        with pytest.raises(SystemExit):
-            sa._fail("x", dry_run=False, code=1)
-        assert len(sent) == count
-    monkeypatch.setenv("SLAB_ALERT_DELIVERY", "slack")
-    with pytest.raises(sa.SlabAlertError):
-        sa.delivery()
