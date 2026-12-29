@@ -114,9 +114,19 @@ def test_monthly_spend_excludes_cancelled(db):
     spend = [m for m in spend if m["currency"] == "USD"]
     assert spend[0] == {"month": "2026-11", "currency": "USD", "count": 2, "total": 325.0,
                         "gross": 325.0, "refunded": 0.0, "shipping_estimated_count": 0,
-                        "price": 300.0, "shipping": 10.0, "tax": 15.0}
+                        "shipping_unknown_count": 1, "price": 300.0, "shipping": 10.0, "tax": 15.0}
     assert {m["month"] for m in monthly_spend(db, months=1)} == {"2026-11"}
     assert len(list_purchases(db, month="2026-10")) == 1
+
+
+def test_spend_tells_unknown_shipping_from_free(db):
+    upsert_purchases(db, [
+        _purchase("100000000001-1", "100000000001", shipping=0.0),
+        _purchase("100000000002-1", "100000000002", shipping=None, shipping_estimated=True),
+    ])
+    m = monthly_spend(db)[0]
+    assert (m["shipping"], m["shipping_estimated_count"], m["shipping_unknown_count"]) == (0.0, 1, 1)
+    assert [r["shipping"] for r in sorted(list_purchases(db), key=lambda r: r["item_id"])] == [0.0, None]
 
 
 def test_refunds_net_out_of_spend(db):
@@ -242,3 +252,23 @@ def test_cancelled_purchase_not_in_pending_filter(db):
     pending = {r["item_id"] for r in list_purchases(db, collection_status="pending")}
     assert pending == {"100000000009"}
     assert {r["item_id"] for r in list_purchases(db)} == {"100000000008", "100000000009"}
+
+
+def test_real_line_item_takes_over_the_row_recorded_from_email(db):
+    """BUI-1482: a mail-keyed row is not counted twice when GetOrders reads it."""
+    upsert_purchases(db, [_purchase(line="111111111111-O1", transaction_id=None)])
+    db.execute("UPDATE purchases SET collection_status = 'recorded'")
+    assert upsert_purchases(db, [_purchase()]) == {"inserted": 0, "updated": 1}
+    row, = db.execute("SELECT * FROM purchases").fetchall()
+    assert (row["order_line_item_id"], row["transaction_id"]) == ("111111111111-1", "1")
+    assert row["collection_status"] == "recorded"
+
+
+@pytest.mark.parametrize("other", [
+    {"line": "111111111111-2"},  # same order and item, a second real line
+    {"line": "222222222222-3", "item": "222222222222"},
+    {"line": "111111111111-4", "order_id": "O2"},
+])
+def test_only_a_row_without_a_transaction_id_is_taken_over(db, other):
+    upsert_purchases(db, [_purchase()])
+    assert upsert_purchases(db, [_purchase(**other)])["inserted"] == 1

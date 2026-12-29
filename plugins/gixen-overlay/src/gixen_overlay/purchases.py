@@ -132,6 +132,11 @@ def upsert_purchases(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> di
     A known `purchase_type` already stored is never downgraded to `unknown`
     by a re-pull (GetOrders cannot tell the types apart, so the client always
     sends `unknown`).
+
+    A row read from email may have no transaction id, so its key is made from
+    the order number (BUI-1482, `ebay-purchases-mail`). When the real line item
+    arrives for the same order and item, it takes over that row instead of
+    counting the purchase twice.
     """
     inserted = updated = 0
     now = _now()
@@ -143,10 +148,17 @@ def upsert_purchases(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> di
         refunded = values["refunded"]  # None/absent: keep the stored value on update
         values["quantity"] = values["quantity"] or 1
         values["currency"] = values["currency"] or "USD"
-        existing = conn.execute(
-            "SELECT purchase_type, refunded FROM purchases WHERE order_line_item_id = ?",
-            (values["order_line_item_id"],),
-        ).fetchone()
+        find = "SELECT purchase_type, refunded FROM purchases WHERE order_line_item_id = ?"
+        existing = conn.execute(find, (values["order_line_item_id"],)).fetchone()
+        if existing is None and values["transaction_id"] and values["order_id"]:
+            adopted = conn.execute(
+                "UPDATE purchases SET order_line_item_id = ? WHERE id = ("
+                "SELECT id FROM purchases WHERE order_id = ? AND item_id = ? "
+                "AND transaction_id IS NULL ORDER BY id LIMIT 1)",
+                (values["order_line_item_id"], values["order_id"], values["item_id"]),
+            )
+            if adopted.rowcount:
+                existing = conn.execute(find, (values["order_line_item_id"],)).fetchone()
         if existing is None:
             values["refunded"] = round(refunded or 0.0, 2)
             cols = ", ".join(_PURCHASE_FIELDS)
@@ -243,7 +255,9 @@ def monthly_spend(conn: sqlite3.Connection, *, months: int | None = None) -> lis
     computed it, `refunded` is what eBay gave back, and `total` is the net
     (gross - refunded; a fully refunded line nets to 0 and still counts).
     `shipping_estimated_count` is the lines whose shipping was allocated from
-    the order total or is missing. Currencies are never summed together: a month with a non-USD
+    the order total or is missing. `shipping_unknown_count` is the lines with no
+    shipping figure at all (NULL; free shipping is 0), so `total` leaves their
+    shipping out. Currencies are never summed together: a month with a non-USD
     purchase gets a second entry. `months=N` keeps the newest N months."""
     rows = _rows(
         conn,
@@ -251,6 +265,7 @@ def monthly_spend(conn: sqlite3.Connection, *, months: int | None = None) -> lis
         "ROUND(SUM(total) - SUM(refunded), 2) AS total, "
         "ROUND(SUM(total), 2) AS gross, ROUND(SUM(refunded), 2) AS refunded, "
         "SUM(shipping_estimated) AS shipping_estimated_count, "
+        "SUM(shipping IS NULL) AS shipping_unknown_count, "
         "ROUND(SUM(price), 2) AS price, "
         "ROUND(SUM(COALESCE(shipping, 0)), 2) AS shipping, "
         "ROUND(SUM(COALESCE(tax, 0)), 2) AS tax "

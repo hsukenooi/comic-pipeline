@@ -156,6 +156,15 @@ scripts/launchd/install.sh com.comics.ebay-purchases-pull
 
 Logs: `~/.comics-server/ebay-purchases-pull.log` and `.error.log`.
 
+eBay retires the Trading API on 2027-06-30. `ebay-purchases-mail` (BUI-1482)
+builds the same records from eBay's order emails and is meant to take over this
+job. It is not scheduled. Compare the two without writing anything:
+
+```bash
+ebay-purchases-pull --days 30 --json > /tmp/purchases-trading.json
+ebay-purchases-mail --days 45 --against /tmp/purchases-trading.json
+```
+
 ## Slab Deals in the Comics Project (BUI-1680)
 
 `ebay-slab-alerts` runs at 4:30 PM from `com.comics.slab-alerts.plist`. It pushes one
