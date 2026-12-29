@@ -11,8 +11,8 @@ so a cheap book has to share it. For each planned bid:
    with a max bid of ALONE_MULTIPLE x its own shipping is kept either way.
 2. Not in a group, it is a one-off (BUI-1686): keep it only when its shipping
    is under ONE_OFF_SHARE of the price it should sell for. That price is not
-   the max bid: past wins cost about EXPECTED_SHARE of FMV with shipping. A
-   book with no FMV is CHECK, or DROP when even its max bid is too low.
+   the max bid: past wins sold for about EXPECTED_SHARE of the middle of the
+   FMV range, before shipping. A book with no FMV is CHECK, or DROP when even its max bid is too low.
 3. Unknown shipping: drop.
 4. A Must-Have is always kept, with its total shown.
 
@@ -51,7 +51,9 @@ GROUP_MIN_BIDS = 3
 GROUP_MULTIPLE = 5
 # BUI-1686. Neither the one-off rule nor the target was replayed on past bids.
 ONE_OFF_SHARE = 0.20
-EXPECTED_SHARE = 0.825
+# Item price alone, no shipping or tax: total spend over total FMV midpoint on 225
+# wins. Wins only, and just 8 one-book orders had an FMV, so it may need tuning.
+EXPECTED_SHARE = 0.777
 TARGET_BIDS = 10
 
 _SHIP = r"(?:shipping|shipment|shipments|postage|ship|s\s?&\s?h)"
@@ -190,10 +192,10 @@ def _one_off(b: dict, size: str) -> tuple[str, str]:
         return "KEEP", "free shipping"
     price = b["max_bid"]
     if b["fmv"] is not None:
-        price = min(price, round(EXPECTED_SHARE * b["fmv"] - ship, 2))
+        price = min(price, round(EXPECTED_SHARE * b["fmv"], 2))
     if price <= 0 or round(ship / price, 4) >= ONE_OFF_SHARE:
         what = "max bid" if price == b["max_bid"] else "expected price"
-        return "DROP", (f"shipping is {share} or more of its {_dollars(max(price, 0))} {what}; "
+        return "DROP", (f"shipping is {share} or more of its {_dollars(price)} {what}; "
                         f"{size}")
     if b["fmv"] is None:
         return "CHECK", f"no FMV, so its expected price is unknown; {size}"

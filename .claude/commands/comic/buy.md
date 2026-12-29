@@ -438,7 +438,7 @@ ebay-shipping-check rows.json --working-list working_list.json --fmv fmv_brief.j
 It looks up each listing's shipping, adds the live snipes with the same sellers, and prints a verdict per book. `apps/ebay/src/shipping_check.py` owns the rule:
 
 - **In a Group** – Three or more bids with one seller, totaling at least 5x the seller's highest shipping. A book passes when the seller combines shipping, or when its own max bid is at least 4x its shipping. Copies in one bid group count once. A bid below the auction's current price can't win, so it doesn't count.
-- **One-Off** – Any other book. It passes only when shipping is under 20% of the price it should sell for. That price comes from past wins (82.5% of the middle of the FMV range, less shipping), never above the max bid.
+- **One-Off** – Any other book. It passes only when shipping is under 20% of the price it should sell for. That price comes from past wins (77.7% of the middle of the FMV range, before shipping), never above the max bid.
 - **Unknown Shipping** – Drop the book, unless it's a Must-Have.
 - **Must-Have** – Always kept. Show its total with shipping.
 - **Already Outbid** – A planned bid below the current price is DROP, or CHECK on a Must-Have: raise it or leave it out.

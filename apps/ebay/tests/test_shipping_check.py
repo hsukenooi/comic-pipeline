@@ -54,9 +54,9 @@ def test_the_book_that_started_this_is_dropped():
     assert (got["verdict"], got["why"]) == ("DROP", "shipping unknown")
 
 
-@pytest.mark.parametrize("fmv,verdict", [(43.6, "DROP"), (43.7, "KEEP")])
+@pytest.mark.parametrize("fmv,verdict", [(38.6, "DROP"), (38.7, "KEEP")])
 def test_a_one_off_needs_shipping_under_a_fifth_of_its_expected_price(fmv, verdict):
-    # $6 shipping needs a price over $30: 0.825 x FMV - $6.
+    # $6 shipping needs a price over $30: 0.777 x FMV.
     assert verdicts({"1": 100}, fmv={"1": fmv}) == {"1": verdict}
     assert verdicts({"1": 100, "2": 1}, fmv={"1": fmv})["1"] == verdict  # two bids: no group
 
