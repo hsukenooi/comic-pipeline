@@ -1,4 +1,4 @@
-"""Tests for slab_alerts.py (BUI-1419): pricing, gates, seen-set, Telegram,
+"""Tests for slab_alerts.py (BUI-1419): pricing, gates, seen-set,
 and the scan wiring with every network edge faked."""
 from __future__ import annotations
 
@@ -256,8 +256,7 @@ def test_checks_flag_no_returns_and_drop_weak_seller():
     fetched = {"111111111111": full_item(returns=False), "111111111112": full_item(pct="90")}
     out = sa.check_copies([a, b], CFG, fetched.get)
     assert [c["item_id"] for c in out] == ["111111111111"]
-    ((shown, message),) = sa.render(out, NOW)
-    assert shown is out[0] and "No returns" in message["text"]
+    assert "takes no returns" in sa.slab_post.render(out)[2]
 
 
 def test_checks_failed_fetch_never_alerts():
@@ -299,11 +298,11 @@ def test_checks_reprice_from_item_shipping_regates_seen_set():
     assert out[0]["expected"] == 925.0
 
 
-# --- messages (BUI-1561) ------------------------------------------------------
+# --- order and max bid (BUI-1561) ------------------------------------------------------
 
 
 def _ready(**kw):
-    """A copy as render() sees it: gated and checked."""
+    """A copy as pick() sees it: gated and checked."""
     flags = kw.pop("flags", [])
     c = _passed(checks={"verdict": "pass", "flags": flags})
     c.update(max_bid=1070, **kw)
@@ -315,58 +314,12 @@ def _auction(hours=7.5, **kw):
     return _ready(listing_type="Auction", end_date=end, **kw)
 
 
-def test_buy_it_now_message_and_buttons():
-    ((_, m),) = sa.render([_ready()], NOW)
-    assert m["text"] == (
-        '<a href="https://www.ebay.com/itm/111111111111">Amazing Spider-Man #23</a>'
-        " · CGC 6.5 · Buy It Now\n$910 all-in · market $1,200 · 24% under")
-    assert m["parse_mode"] == "HTML" and m["disable_web_page_preview"] is True
-    assert m["reply_markup"]["inline_keyboard"] == [[
-        {"text": "Open on eBay", "url": "https://www.ebay.com/itm/111111111111"},
-        {"text": "Skip", "callback_data": "sa:pass:111111111111"}]]
-
-
-def test_auction_message_has_no_deal_wording():
-    ((_, m),) = sa.render([_auction(price=304.0, flags=["returns not accepted"])], NOW)
-    assert m["text"].split("\n")[0].endswith(" · CGC 6.5 · auction ends in 7h")
-    assert m["text"].split("\n")[1] == (
-        "Snipe up to $1,070 · market $1,200 · current bid $304 · No returns")
-    assert "under" not in m["text"] and "all-in" not in m["text"]
-    assert m["reply_markup"]["inline_keyboard"] == [[
-        {"text": "Snipe $1,070", "callback_data": "sa:act:111111111111"},
-        {"text": "Skip", "callback_data": "sa:pass:111111111111"}]]
-    ((_, m),) = sa.render([_auction(hours=0.5, price=401.6)], NOW)
-    assert "ends in under 1h" in m["text"] and "current bid $401.60" in m["text"]
-
-
-def test_best_offer_message_shows_the_offer_not_the_ask():
-    c = _ready(best_offer=True, price=1000.0, expected=900.0, discount=0.25,
-               flags=["returns unknown"])
-    ((_, m),) = sa.render([c], NOW)
-    assert m["text"].split("\n")[1] == (
-        "Offer $890 (ask $1,000) · about $900 all-in · market $1,200 · 25% under")
-
-
-def test_message_escapes_html():
-    c = _ready(book="Tales & <Suspense> #39", url='https://e.com/i?a=1&b="2"')
-    ((_, m),) = sa.render([c], NOW)
-    assert m["text"].startswith(
-        '<a href="https://e.com/i?a=1&amp;b=&quot;2&quot;">Tales &amp; &lt;Suspense&gt; #39</a>')
-
-
-def test_send_only_keyboard_keeps_only_the_url_button():
-    (_, bin_m), (_, auction_m) = sa.render(
-        [_ready(), _auction(item_id="111111111112")], NOW, buttons=False)
-    assert [b["text"] for b in bin_m["reply_markup"]["inline_keyboard"][0]] == ["Open on eBay"]
-    assert "reply_markup" not in auction_m
-
-
-def test_send_order_and_cap_keeps_auctions(monkeypatch):
+def test_post_order_and_cap_keeps_auctions(monkeypatch):
     alerts = [_auction(hours=20, item_id="late"), _ready(item_id="small", discount=0.1),
               _auction(hours=2, item_id="soon"), _ready(item_id="big", discount=0.5)]
-    assert [c["item_id"] for c, _ in sa.render(alerts, NOW)] == ["big", "small", "soon", "late"]
+    assert [c["item_id"] for c in sa.pick(alerts)] == ["big", "small", "soon", "late"]
     monkeypatch.setattr(sa, "MAX_PER_SCAN", 3)  # a Buy It Now waits, not an auction
-    assert [c["item_id"] for c, _ in sa.render(alerts, NOW)] == ["big", "soon", "late"]
+    assert [c["item_id"] for c in sa.pick(alerts)] == ["big", "soon", "late"]
 
 
 @pytest.mark.parametrize("bid,alerts", [(976.0, True), (990.0, False), (1000.0, False)])
@@ -392,56 +345,6 @@ def test_reprice_from_item_shipping_recomputes_max_bid():
     assert out["max_bid"] == 1055
 
 
-# --- Telegram ---------------------------------------------------------------
-
-
-class Resp:
-    def __init__(self, status, data):
-        self.status_code, self._data = status, data
-
-    def json(self):
-        if isinstance(self._data, Exception):
-            raise self._data
-        return self._data
-
-
-def test_telegram_429_retry_then_ok(monkeypatch):
-    calls = iter([Resp(429, {"ok": False, "parameters": {"retry_after": 2}}),
-                  Resp(200, {"ok": True, "result": 5})])
-    monkeypatch.setattr(sa.requests, "post", lambda *a, **k: next(calls))
-    slept = []
-    assert sa.telegram_call("T", "sendMessage", {}, sleep=slept.append) == 5
-    assert slept == [2]
-
-
-def test_telegram_long_429_and_errors_hide_token(monkeypatch):
-    monkeypatch.setattr(sa.requests, "post",
-                        lambda *a, **k: Resp(429, {"parameters": {"retry_after": 600}}))
-    with pytest.raises(sa.SlabAlertError):
-        sa.telegram_call("T", "sendMessage", {}, sleep=lambda s: None)
-
-    def boom(url, **k):
-        raise sa.requests.exceptions.ConnectionError(f"failed {url}")
-    monkeypatch.setattr(sa.requests, "post", boom)
-    with pytest.raises(sa.SlabAlertError) as e:
-        sa.telegram_call("SECRET123", "getUpdates", {})
-    assert "SECRET123" not in str(e.value)
-    monkeypatch.setattr(sa.requests, "post", lambda *a, **k: Resp(502, ValueError()))
-    with pytest.raises(sa.SlabAlertError):
-        sa.telegram_call("T", "getUpdates", {})
-
-
-def test_telegram_creds_reads_only_two_lines(tmp_path, monkeypatch):
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
-    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
-    f = tmp_path / "env"
-    f.write_text('LINEAR_KEY=x\nTELEGRAM_BOT_TOKEN="abc"\nexport TELEGRAM_CHAT_ID=42\n')
-    assert sa.telegram_creds(f) == ("abc", "42")
-    f.write_text("LINEAR_KEY=x\n")
-    with pytest.raises(sa.SlabAlertError):
-        sa.telegram_creds(f)
-
-
 def test_bad_env_is_error(monkeypatch):
     monkeypatch.setenv("SLAB_ALERT_MARGIN", "1.5")
     with pytest.raises(sa.SlabAlertError):
@@ -456,12 +359,10 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setenv("COMICS_SERVER_URL", "http://srv")
     monkeypatch.setenv("SLAB_ALERT_TAX_RATE", "0")
     monkeypatch.setenv("SLAB_ALERT_STATE_FILE", str(tmp_path / "state.json"))
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "T")
-    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
     monkeypatch.setattr(sa.slab_deals, "_health_gate", lambda base: None)
     monkeypatch.setattr(sa, "check_price_key", lambda: None)
     monkeypatch.setattr(sa, "ping_heartbeat", lambda *a, **k: None)
-    rec = {"posts": [], "tg": [], "prev": []}
+    rec = {"posts": [], "pushed": [], "prev": []}
 
     def get(base, path, params=None):
         if path == "/api/comics/slab-watch":
@@ -472,10 +373,8 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setattr(sa, "_get", get)
     monkeypatch.setattr(sa, "_post", lambda base, path, body: rec["posts"].append((path, body)) or {})
 
-    def tg(token, method, payload, **k):
-        rec["tg"].append((method, payload))
-        return [] if method == "getUpdates" else {"message_id": 1}
-    monkeypatch.setattr(sa, "telegram_call", tg)
+    monkeypatch.setattr(sa.slab_post, "publish",
+                        lambda lines, now: rec["pushed"].append(lines) or "slab-deals/x.md")
     return rec
 
 
@@ -488,29 +387,25 @@ def _scan(rec, *, dry_run=False, fmv_fn=None, **kw):
     return summary_, out
 
 
-def test_scan_sends_a_message_then_marks_alerted(server):
+def test_scan_pushes_one_post_then_marks_alerted(server):
     s, _ = _scan(server)
-    assert s["books"] == 1 and s["alerts"] == 1
-    methods = [m for m, _ in server["tg"]]
-    assert methods == ["sendMessage"]  # ebay-slab-buttons alone reads getUpdates
-    message = server["tg"][0][1]
-    assert message["chat_id"] == "42" and "No returns" in message["text"]
-    assert s["deferred"] == 0
+    assert s["books"] == 1 and s["alerts"] == 1 and s["deferred"] == 0
+    (post,) = server["pushed"]
+    assert "takes no returns" in post[2] and s["post"] == "slab-deals/x.md"
     paths = [p for p, _ in server["posts"]]
     assert paths == ["/api/comics/slab-alerts", "/api/comics/slab-alerts"]
     mark = server["posts"][1][1]["copies"][0]
     assert mark["alerted_expected"] == 910.0 and mark["last_alerted_at"]
-    assert mark["alerted_max_bid"] is None  # Buy It Now: a tap must never bid
+    assert mark["alerted_max_bid"] is None  # Buy It Now: never a bid
 
 
-def test_auction_stamp_stores_the_button_price(server):
+def test_auction_stamp_stores_the_price_in_the_post(server):
     end = (NOW + timedelta(hours=5)).isoformat()
     sa.scan(dry_run=False, now=NOW, out=lambda *_: None, fetch=lambda _id: full_item(),
             search=lambda *a, **k: [summary(options=("AUCTION",), end=end)],
             fmv=lambda rows, probe: {r["item_id"]: fmv() for r in rows})
-    text = server["tg"][0][1]["reply_markup"]["inline_keyboard"][0][0]["text"]
     bid = server["posts"][-1][1]["copies"][0]["alerted_max_bid"]
-    assert isinstance(bid, int) and text == f"Snipe ${bid:,}"
+    assert isinstance(bid, int) and server["pushed"][0][0].endswith(f"up to ${bid:,}?**")
 
 
 def test_old_server_without_max_bid_column_warns(server, capsys, monkeypatch):
@@ -523,62 +418,28 @@ def test_old_server_without_max_bid_column_warns(server, capsys, monkeypatch):
     assert _scan(server)[0]["warnings"] == []
 
 
-def test_send_only_mode_has_no_buttons(server, monkeypatch):
-    monkeypatch.setenv("SLAB_ALERT_READ_BUTTONS", "0")
-    s, _ = _scan(server)
-    assert s["alerts"] == 1
-    assert [m for m, _ in server["tg"]] == ["sendMessage"]
-    assert "callback_data" not in json.dumps(server["tg"][0][1])
-
-
-def test_read_buttons_rejects_garbage(monkeypatch):
-    monkeypatch.setenv("SLAB_ALERT_READ_BUTTONS", "maybe")
-    with pytest.raises(sa.SlabAlertError):
-        sa.read_buttons()
-
-
 def test_scan_does_not_realert_unchanged_copy(server):
     server["prev"] = [{"item_id": "111111111111", "comic_id": 7, "ended_at": None,
                        "last_alerted_at": "x", "alerted_expected": 910.0,
                        "alerted_best_offer": 0, "alerted_last_day": 0}]
     priced = []
     s, _ = _scan(server, fmv_fn=lambda rows, probe: priced.extend(rows) or {})
-    assert s["alerts"] == 0 and priced == []
-    assert [m for m, _ in server["tg"]] == []
+    assert s["alerts"] == 0 and priced == [] and server["pushed"] == []
 
 
-def test_send_failure_leaves_copy_unalerted(server, monkeypatch):
-    def tg(token, method, payload, **k):
-        if method == "sendMessage":
-            raise sa.SlabAlertError("telegram sendMessage rate-limited")
-        return []
-    monkeypatch.setattr(sa, "telegram_call", tg)
-    with pytest.raises(sa.SlabAlertError):
-        _scan(server)
-    assert all("last_alerted_at" not in c for _, b in server["posts"] for c in b["copies"])
-
-
-def test_failure_midway_stamps_only_sent_copies_and_keeps_drops(server, monkeypatch):
-    ids = ["111111111111", "111111111112", "111111111113"]
-    sends = []
-
-    def tg(token, method, payload, **k):
-        if method != "sendMessage":
-            return []
-        sends.append(payload)
-        if len(sends) == 2:
-            raise sa.SlabAlertError("telegram sendMessage rate-limited")
-    monkeypatch.setattr(sa, "telegram_call", tg)
+def test_failed_push_leaves_copies_unalerted_and_keeps_drops(server, monkeypatch):
+    def boom(lines, now):
+        raise sa.slab_post.PostError("slab post not pushed: HTTP 500")
+    monkeypatch.setattr(sa.slab_post, "publish", boom)
     weak = "111111111114"
-    with pytest.raises(sa.SlabAlertError):
+    with pytest.raises(sa.SlabAlertError, match="HTTP 500"):
         sa.scan(dry_run=False, now=NOW,
-                search=lambda *a, **k: [summary(i) for i in [*ids, weak]],
+                search=lambda *a, **k: [summary(), summary(weak)],
                 fetch=lambda i: full_item(pct="90" if i == weak else "99.9"),
                 fmv=lambda rows, probe: {r["item_id"]: fmv() for r in rows},
                 out=lambda *_: None)
-    assert len(sends) == 2
     copies = [c for _, b in server["posts"] for c in b["copies"]]
-    assert [c["item_id"] for c in copies if c.get("last_alerted_at")] == ids[:1]
+    assert not any(c.get("last_alerted_at") for c in copies)
     assert [c["item_id"] for c in copies if c.get("dropped_reason")] == [weak]
 
 
@@ -587,7 +448,7 @@ def test_fmv_failure_is_hard(server):
         raise sa.SlabAlertError("comic-fmv exited 1")
     with pytest.raises(sa.SlabAlertError):
         _scan(server, fmv_fn=bad)
-    assert not any(m == "sendMessage" for m, _ in server["tg"])
+    assert server["pushed"] == []
 
 
 def test_dry_run_writes_nothing(server):
@@ -595,14 +456,14 @@ def test_dry_run_writes_nothing(server):
     s, out = _scan(server, dry_run=True,
                    fmv_fn=lambda rows, probe: probes.append(probe) or
                    {r["item_id"]: fmv() for r in rows})
-    assert server["posts"] == [] and server["tg"] == [] and probes == [True]
-    assert "Buy It Now" in out[0] and s["alerts"] == 1
+    assert server["posts"] == [] and server["pushed"] == [] and probes == [True]
+    assert out[0].startswith("**Buy [") and s["alerts"] == 1
 
 
-def test_low_confidence_sends_nothing(server):
+def test_low_confidence_posts_nothing(server):
     s, _ = _scan(server, fmv_fn=lambda rows, probe: {r["item_id"]: fmv(conf="LOW")
                                                      for r in rows})
-    assert s["alerts"] == 0 and [m for m, _ in server["tg"]] == []
+    assert s["alerts"] == 0 and server["pushed"] == []
     assert len(server["posts"]) == 1  # observations only
 
 
@@ -630,8 +491,7 @@ def test_run_fmv_nonzero_exit_is_hard(monkeypatch):
 REAL_CHECK_PRICE_KEY = sa.check_price_key
 
 
-def test_missing_key_stops_the_scan_before_any_search_and_sends_the_notice(
-        server, monkeypatch):
+def test_missing_key_stops_the_scan_before_any_search(server, monkeypatch, capsys):
     class P:
         returncode, stderr = 2, "Error: SOLD_COMPS_KEY not found."
     cmds, searches = [], []
@@ -642,10 +502,7 @@ def test_missing_key_stops_the_scan_before_any_search_and_sends_the_notice(
         search=lambda *a, **kw: searches.append(a) or [], **k))
     assert code == 1 and searches == [] and server["posts"] == []
     assert cmds == [["ebay-sold-comps", "--check-key"]]
-    (method, payload), = server["tg"]
-    assert method == "sendMessage"
-    assert payload["text"].startswith("Slab alerts scan failed.")
-    assert "SOLD_COMPS_KEY not found" in payload["text"]
+    assert "SOLD_COMPS_KEY not found" in capsys.readouterr().err
 
 
 def test_price_key_check_passes_and_handles_a_missing_command(monkeypatch):
@@ -661,7 +518,7 @@ def test_price_key_check_passes_and_handles_a_missing_command(monkeypatch):
         REAL_CHECK_PRICE_KEY()
 
 
-# --- failure notice -----------------------------------------------------------
+# --- failures: exit code and heartbeat ------------------------------------------
 
 
 def _main(monkeypatch, scan_fn, argv=()):
@@ -679,93 +536,61 @@ def _summary(**kw):
     return s
 
 
+@pytest.fixture
+def pings(monkeypatch):
+    seen = []
+    monkeypatch.setattr(sa, "ping_heartbeat",
+                        lambda base, ok, detail, path: seen.append((ok, detail, path)))
+    return seen
+
+
 @pytest.mark.parametrize("exc", [sa.SlabAlertError("GET /api/comics/slab-watch HTTP 500"),
                                  SystemExit(1), KeyError("copies")])
-def test_failed_scan_sends_notice(server, monkeypatch, exc):
+def test_failed_scan_exits_1_and_reports_why(server, monkeypatch, pings, exc):
     def bad(**k):
         raise exc
     assert _main(monkeypatch, bad) == 1
-    (method, payload), = server["tg"]
-    assert method == "sendMessage" and payload["text"].startswith("Slab alerts scan failed.")
-    assert "reply_markup" not in payload
+    ((ok, detail, _),) = pings
+    assert ok is False and detail.startswith("Error: ")
 
 
-def test_partial_scan_notice_has_counts(server, monkeypatch):
+def test_partial_scan_reports_counts(server, monkeypatch, pings):
     s = _summary(errors=["X #1: browse 503"], fetch_failed=2, unpriced=3, fmv_failed=1,
                  warnings=["1 ratings not stored: down"])
     assert _main(monkeypatch, lambda **k: s) == 2
-    text = server["tg"][0][1]["text"]
-    for part in ("ran partial", "1 of 3 searches failed", "browse 503", "2 getItem failed",
+    ((ok, detail, _),) = pings
+    assert ok is False
+    for part in ("Incomplete", "1 of 3 searches failed", "browse 503", "2 getItem failed",
                  "1 comic-fmv failed", "3 unpriced", "ratings not stored", "1 alerts sent"):
-        assert part in text
-
-
-def test_clean_scan_sends_no_notice(server, monkeypatch):
-    monkeypatch.setattr(sa, "scan", lambda **k: _summary(unpriced=2, grade_mismatch=1))
-    sa.main([])
-    assert server["tg"] == []
+        assert part in detail
 
 
 def _boom(**k):
     raise sa.SlabAlertError("boom")
 
 
-@pytest.mark.parametrize("scan_fn,argv,pings,code", [
-    (lambda **k: _summary(alerts=0), [], [True], None),
+@pytest.mark.parametrize("scan_fn,argv,expected,code", [
+    (lambda **k: _summary(alerts=0, unpriced=2, grade_mismatch=1), [], [True], None),
     (lambda **k: _summary(fetch_failed=1), [], [False], 2),
     (_boom, [], [False], 1),
     (lambda **k: _summary(), ["--dry-run"], [], None),
     (lambda **k: _summary(), ["--max-books", "1"], [], None),
     (_boom, ["--dry-run"], [], 1)])
-def test_main_heartbeat(server, monkeypatch, scan_fn, argv, pings, code):
-    seen = []
-    monkeypatch.setattr(sa, "ping_heartbeat",
-                        lambda base, ok, detail, path: seen.append((ok, path)))
+def test_main_heartbeat(server, monkeypatch, pings, scan_fn, argv, expected, code):
     if code:
         assert _main(monkeypatch, scan_fn, argv) == code
     else:
         monkeypatch.setattr(sa, "scan", scan_fn)
         sa.main(argv)
-    assert seen == [(ok, "/api/heartbeat/slab-alerts") for ok in pings]
-
-
-def test_failure_ping_survives_a_broken_notice(server, monkeypatch):
-    seen = []
-    monkeypatch.setattr(sa, "ping_heartbeat", lambda base, ok, detail, path: seen.append(ok))
-    monkeypatch.setattr(sa, "scan", _boom)
-
-    def notice(text):
-        raise PermissionError("tasks-to-linear.env")
-    monkeypatch.setattr(sa, "notify_failure", notice)
-    with pytest.raises(PermissionError):
-        sa.main([])
-    assert seen == [False]
-
-
-def test_notice_send_failure_goes_to_stderr(server, monkeypatch, capsys):
-    def tg(*a, **k):
-        raise sa.SlabAlertError("telegram sendMessage HTTP 401: Unauthorized")
-    monkeypatch.setattr(sa, "telegram_call", tg)
-
-    def bad(**k):
-        raise sa.SlabAlertError("comic-fmv exited 1")
-    assert _main(monkeypatch, bad) == 1
-    err = capsys.readouterr().err
-    assert "comic-fmv exited 1" in err and "failure notice not sent" in err
-
-
-def test_dry_run_failure_sends_no_notice(server, monkeypatch):
-    def bad(**k):
-        raise sa.SlabAlertError("boom")
-    assert _main(monkeypatch, bad, ["--dry-run"]) == 1
-    assert server["tg"] == []
+    assert [(ok, path) for ok, _, path in pings] == [
+        (ok, "/api/heartbeat/slab-alerts") for ok in expected]
 
 
 def test_scan_counts_unpriced_and_fetch_failed(server):
     s, _ = _scan(server, fmv_fn=lambda rows, probe: {
         r["item_id"]: sa.fmv_of_row(advisory_row()) for r in rows})
     assert s["unpriced"] == 1 and s["fmv_failed"] == 1 and s["alerts"] == 0
-    assert [m for m, _ in server["tg"]] == []
+    assert server["pushed"] == []
     assert sa.partial_problems(s)
     # dry run: the first scan still holds the process lock
     s = sa.scan(dry_run=True, now=NOW, search=lambda *a, **k: [summary("111111111119")],
@@ -833,7 +658,7 @@ def test_scan_vintage_price_floor_skips_auctions(server, monkeypatch, prev):
                 fmv=lambda rows, probe: {r["item_id"]: fmv() for r in rows},
                 out=lambda _s: None)
     assert s["alerts"] == 1 and s["edition_dropped"] == {"vintage_price": 1}
-    assert len(server["tg"]) == 1 and "111111111111" in server["tg"][0][1]["text"]
+    assert len(server["pushed"]) == 1 and "111111111111" in server["pushed"][0][0]
     assert [d["item_id"] for d in _drop_posts(server) if d["dropped_reason"]] == ["111111111112"]
 
 
@@ -1060,7 +885,7 @@ def test_scan_with_no_usable_tier_fails_instead_of_going_quiet(server, monkeypat
     _hunt(monkeypatch, book)
     with pytest.raises(sa.SlabAlertError, match=message):
         _scan(server)
-    assert server["tg"] == [] and server["posts"] == []
+    assert server["pushed"] == [] and server["posts"] == []
 
 
 # --- Later printings named only in eBay's "Variant Type" field ---------------

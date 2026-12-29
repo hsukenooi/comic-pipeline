@@ -198,7 +198,7 @@ SERIES_STOPWORDS = frozenset(
     "the of a and marvel dc comics comic limited series mini super heroes uncanny incredible "
     "mighty invincible amazing vol volume annual".split())
 
-# Telegram wording (BUI-1558). Each skip code maps to (reason, next step). Neither
+# Report wording (BUI-1558). Each skip code maps to (reason, next step). Neither
 # may carry seller text or a code name. A function gets the skip params and the
 # current bid.
 DEFECT_WORDS = {"moisture": "Water damage", "rust": "Rust", "loose_staple": "Loose staple",
@@ -1373,7 +1373,7 @@ def fetch_listings(item_ids):
 
 
 def format_message(snipe, error=None, *, news=None, quiet_ok=False):
-    """The Telegram text (HTML parse mode, so every field is escaped).
+    """The --message-out text (HTML, so every field is escaped).
 
     news is the skips to report (default: all). Nothing to say returns one short
     line, or "" with quiet_ok.

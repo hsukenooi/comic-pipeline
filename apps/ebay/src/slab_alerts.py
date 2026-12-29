@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""ebay-slab-alerts: Telegram alerts for CGC slabs worth buying (BUI-1419).
+"""ebay-slab-alerts: a daily post of the CGC slabs worth buying (BUI-1419).
 
 One scan, run once a day by `com.comics.slab-alerts`:
 
-  1. Button presses are not read here (BUI-1562). `ebay-slab-buttons`
-     (slab_buttons.py) runs every five minutes and alone calls `getUpdates`.
+  1. Never bids. Hsu Ken answers the post in words, and `ebay-slab-decide`
+     (slab_decide.py) acts on it (BUI-1680).
   2. Hunt list. `GET /api/comics/slab-watch` items with both `min_grade` and
      `ceiling` set whose wish-list tier is Must-Have. The other books are not
      searched or priced; the summary counts them as `not_must_have`. A server
@@ -32,13 +32,12 @@ One scan, run once a day by `com.comics.slab-alerts`:
      full item. A copy whose eBay "Variant Type" field names another printing
      than the hunted book is dropped (`edition_dropped.printing`). A weak seller drops the copy; no returns is shown in the
      alert, never dropped.
-  9. Send. One Telegram message (HTML) per copy: Buy It Now first, largest
-     discount first, then auctions by end time. The book name links to eBay.
-     Buttons: auction "Snipe $N" / "Skip", Buy It Now "Open on eBay" / "Skip".
-     This scan never bids: `ebay-slab-buttons` adds the snipe for a tap, at the
-     `alerted_max_bid` this scan stores when it stamps the alert. At most MAX_PER_SCAN copies
-     per scan, auctions picked first because they cannot wait; the rest alert
-     next scan (`deferred` in the summary). No message when nothing qualifies.
+  9. Post. One Markdown file per scan (slab_post.py), which the Comics project
+     posts: Buy It Now first, largest discount first, then auctions by end time.
+     `ebay-slab-decide` bids the `alerted_max_bid` this scan stores when it
+     stamps the alert. At most MAX_PER_SCAN copies per scan, auctions picked
+     first because they cannot wait; the rest alert next scan (`deferred` in
+     the summary). No post when nothing qualifies.
 
   10. Drop memory (BUI-1449). A copy dropped after getItem (edition or
      vintage-price reason, a slab_checks drop, grade_mismatch, or the
@@ -63,35 +62,26 @@ One scan, run once a day by `com.comics.slab-alerts`:
 
 Every copy seen is logged on the server (`POST /api/comics/slab-alerts`):
 first and last seen, and ended when a complete search no longer finds it.
-A copy's alert state is written only after Telegram accepts its message, so
-a failed send retries next scan rather than going silent, and the copies
-already sent are not sent again.
+A copy's alert state is written only after the post is pushed, so a failed push
+fails the scan and the copies come back next scan rather than going silent.
 
 Before the first search, `ebay-sold-comps --check-key` must pass (BUI-1657):
 without the sold-price key no copy can be priced, so the scan fails there
 instead of spending the day's eBay calls first.
 
 A failed scan (exit 1) or a partial one (exit 2: a search, getItem, or
-comic-fmv row failed) sends a short Telegram notice with the counts, so a
-broken scan never reads as a quiet one. If Telegram is the failure, the
-notice goes to stderr (the launchd log).
+comic-fmv row failed) says why on stderr (the launchd log). claude-config's
+failure-watch sees the exit code and the heartbeat, and opens a thread in the
+Automations project, so a broken scan never reads as a quiet one.
 
 A clean scan pings the `slab-alerts` heartbeat, quiet or not; a failed or
 partial one posts its failure (BUI-1664), so a scan that stops running shows
 up too. A clean `--max-books` scan does not ping: it covers part of the list.
 
-`--dry-run` prints the messages and writes nothing: no server writes, no
-heartbeat, no Telegram calls, and `comic-fmv --probe`.
-
-Delivery (BUI-1680): SLAB_ALERT_DELIVERY says where the deals go. `project`
-pushes one post per scan (slab_post.py) that opens a thread in the Comics
-project, and sends nothing to Telegram: a failed scan is then heard through the
-heartbeat and the exit code, which failure-watch turns into a thread in the
-Automations project. `both` does that and Telegram too. There, a post that was
-not pushed makes the scan partial, and the Telegram alerts still go.
+`--dry-run` prints the post and writes nothing: no server writes, no heartbeat,
+no push, and `comic-fmv --probe`.
 
 Env:
-    SLAB_ALERT_DELIVERY          default telegram. telegram, both, or project
     SLAB_ALERT_MARGIN            default 0.10 (alert at <= 90% of market)
     SLAB_ALERT_TAX_RATE          default 0.08 (no tax estimate existed before)
     SLAB_ALERT_DEFAULT_SHIPPING  default 15.0 (used when the listing shows none)
@@ -103,17 +93,10 @@ Env:
                                  looks up that many ended auctions per scan on
                                  sold-comps.com first, one PAID request each
     SLAB_ALERT_STATE_FILE        default ~/.comics-server/slab-alerts-state.json
-    SLAB_ALERT_READ_BUTTONS      default 1. 0 = send-only: no act/pass
-                                 buttons, and `ebay-slab-buttons` reads nothing
-                                 (getUpdates would consume another job's updates
-                                 on a shared bot). Set it for both jobs
-    TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID  (else read from
-                                 ~/.config/tasks-to-linear.env, those two lines only)
 """
 from __future__ import annotations
 
 import argparse
-import html
 import json
 import math
 import os
@@ -143,20 +126,19 @@ DEFAULT_SHIPPING = 15.0
 DEFAULT_MAX_ITEM_FETCHES = 40
 DEFAULT_DROP_TTL_DAYS = 7.0
 DEFAULT_MAX_FINAL_LOOKUPS = 0  # paid sold-comps.com lookups are opt-in
-MAX_PER_SCAN = 15  # one message per copy
+MAX_PER_SCAN = 15  # copies in one post
 LAST_DAY = timedelta(hours=24)
 ALERT_CONFIDENCE = {"MEDIUM", "MEDIUM-HIGH", "HIGH"}
 # comic-fmv's BUI-663 ledger-advisory row (fmv_runner.SOURCE_LEDGER_ADVISORY):
 # a failed live fetch priced from stored comps, with `max_bid` withheld.
 ADVISORY_SOURCES = {"ledger-advisory", "ledger_advisory"}
-TELEGRAM_ENV_FILE = Path.home() / ".config" / "tasks-to-linear.env"
 FMV_TIMEOUT = 3600
 HEARTBEAT_PATH = "/api/heartbeat/slab-alerts"
 _READ_TIMEOUT = 30
 
 
 class SlabAlertError(Exception):
-    """A hard failure: the scan stops and sends nothing."""
+    """A hard failure: the scan stops and posts nothing."""
 
 
 # --- Config -----------------------------------------------------------------
@@ -173,24 +155,6 @@ def _env_float(name: str, default: float, lo: float, hi: float) -> float:
     if not lo <= val <= hi:
         raise SlabAlertError(f"{name}={raw!r} is outside {lo}-{hi}")
     return val
-
-
-def read_buttons() -> bool:
-    """SLAB_ALERT_READ_BUTTONS: 1 (default) sends and reads buttons; 0 is send-only."""
-    raw = os.environ.get("SLAB_ALERT_READ_BUTTONS", "1").strip().lower()
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    raise SlabAlertError(f"SLAB_ALERT_READ_BUTTONS={raw!r} is not 0 or 1")
-
-
-def delivery() -> str:
-    """SLAB_ALERT_DELIVERY: telegram (default), both, or project."""
-    raw = os.environ.get("SLAB_ALERT_DELIVERY", "").strip().lower() or "telegram"
-    if raw not in ("telegram", "both", "project"):
-        raise SlabAlertError(f"SLAB_ALERT_DELIVERY={raw!r} is not telegram, both, or project")
-    return raw
 
 
 def config() -> dict[str, float]:
@@ -250,7 +214,7 @@ def save_state(path: Path, state: dict) -> None:
     with os.fdopen(fd, "w") as f:
         json.dump(state, f)
         f.flush()
-        os.fsync(f.fileno())  # ebay-slab-buttons relies on this before it bids
+        os.fsync(f.fileno())  # ebay-slab-decide relies on this before it bids
     os.replace(tmp, path)
 
 
@@ -279,56 +243,6 @@ def _lock(state_path: Path) -> None:
     if fh is None:
         raise SlabAlertError("another ebay-slab-alerts scan is running")
     _LOCK_HANDLE = fh
-
-
-def telegram_creds(env_file: Path = TELEGRAM_ENV_FILE) -> tuple[str, str]:
-    """TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from the environment, else the
-    two matching lines of the env file (nothing else in it is read)."""
-    vals = {k: os.environ.get(k) for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")}
-    if not all(vals.values()) and env_file.exists():
-        for line in env_file.read_text().splitlines():
-            line = line.strip()
-            if line.startswith("export "):
-                line = line[7:]
-            key, sep, val = line.partition("=")
-            if sep and key in vals and not vals[key]:
-                vals[key] = val.strip().strip('"').strip("'")
-    if not all(vals.values()):
-        raise SlabAlertError("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set")
-    return vals["TELEGRAM_BOT_TOKEN"], vals["TELEGRAM_CHAT_ID"]
-
-
-# --- Telegram ---------------------------------------------------------------
-
-
-def telegram_call(token: str, method: str, payload: dict, *, retries: int = 3,
-                  sleep=time.sleep) -> Any:
-    """POST one Bot API method. Honors a 429 `retry_after` up to 60 s, then
-    gives up. Errors never carry the token (it is in the URL)."""
-    url = f"https://api.telegram.org/bot{token}/{method}"
-    for attempt in range(retries):
-        try:
-            resp = requests.post(url, json=payload, timeout=_READ_TIMEOUT)
-        except requests.exceptions.RequestException as e:
-            raise SlabAlertError(
-                f"telegram {method} failed: {str(e).replace(token, '<token>')}") from None
-        try:
-            data = resp.json()
-        except ValueError:
-            data = {}
-        if resp.status_code == 429 and attempt < retries - 1:
-            params = data.get("parameters") if isinstance(data, dict) else None
-            wait = (params or {}).get("retry_after", 5)
-            if not isinstance(wait, (int, float)) or wait > 60:
-                raise SlabAlertError(f"telegram {method} rate-limited ({wait}s)")
-            sleep(wait)
-            continue
-        if not isinstance(data, dict) or not data.get("ok"):
-            desc = data.get("description") if isinstance(data, dict) else None
-            raise SlabAlertError(
-                f"telegram {method} HTTP {resp.status_code}: {desc or 'no description'}")
-        return data.get("result")
-    raise SlabAlertError(f"telegram {method} still rate-limited after {retries} tries")
 
 
 # --- Comics server ----------------------------------------------------------
@@ -632,7 +546,7 @@ def fmv_rows(copies: list[dict]) -> list[dict]:
 def price_gate(c: dict, cfg: dict) -> bool:
     """Set the copy's `max_bid` and `discount`, and say whether its price
     alerts. `max_bid` is computed only here, as whole dollars rounded down, so
-    the text, the button, and any later bid are one value that never exceeds
+    the post and any later bid are one value that never exceeds
     the cap. Call again after `expected` or `ship_used` changes."""
     cap = min(c["threshold"], c["ceiling"])
     c["max_bid"] = math.floor(item_cap(cap, c["ship_used"], cfg))
@@ -759,56 +673,10 @@ def check_copies(copies: list[dict], cfg: dict, fetch,
 _usd = slab_post.usd
 
 
-def _message_text(c: dict, now: datetime) -> str:
-    """The two HTML lines of one copy's alert."""
-    name = html.escape(c["book"])
-    if c.get("url"):
-        name = f'<a href="{html.escape(c["url"])}">{name}</a>'
-    head = [name, f"CGC {c['grade']:g}"]
-    market = f"market ${c['market']:,.0f}"
-    if c["listing_type"] == "Auction":
-        end = _end(c)
-        hours = int((end - now).total_seconds() // 3600) if end else None
-        head.append("auction" if hours is None else
-                    f"auction ends in {f'{hours}h' if hours >= 1 else 'under 1h'}")
-        body = [f"Snipe up to ${c['max_bid']:,}", market, f"current bid {_usd(c['price'])}"]
-    else:
-        head.append("Buy It Now")
-        body = [f"${c['expected']:,.0f} all-in", market, f"{c['discount']:.0%} under"]
-        if c.get("best_offer"):
-            # The all-in figure assumes an accepted offer, not the ask.
-            offer = math.floor(round(c["price"] * slab_deals.BEST_OFFER_ACCEPTED_RATIO, 2))
-            body[0] = f"Offer ${offer:,} (ask {_usd(c['price'])}) · about {body[0]}"
-    if "returns not accepted" in (c["checks"].get("flags") or []):
-        body.append("No returns")
-    return f"{' · '.join(head)}\n{' · '.join(body)}"
-
-
-def _keyboard(c: dict, buttons: bool) -> list[dict]:
-    """One row of buttons. `buttons` False (send-only) leaves no callbacks."""
-    skip = {"text": "Skip", "callback_data": f"sa:pass:{c['item_id']}"}
-    if c["listing_type"] == "Auction":
-        snipe = {"text": f"Snipe ${c['max_bid']:,}",
-                 "callback_data": f"sa:act:{c['item_id']}"}
-        return [snipe, skip] if buttons else []
-    row = [{"text": "Open on eBay", "url": c["url"]}] if c.get("url") else []
-    return row + [skip] if buttons else row
-
-
-def render(alerts: list[dict], now: datetime, *,
-           buttons: bool = True) -> list[tuple[dict, dict]]:
-    """[(copy, sendMessage payload without chat_id)] in send order, at most
-    MAX_PER_SCAN. A copy left out is not marked alerted: it alerts next scan."""
-    picked = sorted(alerts, key=_urgency_order)[:MAX_PER_SCAN]
-    messages = []
-    for c in sorted(picked, key=_send_order):
-        payload: dict[str, Any] = {"text": _message_text(c, now), "parse_mode": "HTML",
-                                   "disable_web_page_preview": True}
-        row = _keyboard(c, buttons)
-        if row:
-            payload["reply_markup"] = {"inline_keyboard": [row]}
-        messages.append((c, payload))
-    return messages
+def pick(alerts: list[dict]) -> list[dict]:
+    """The copies to post, in post order, at most MAX_PER_SCAN. A copy left out
+    is not marked alerted: it alerts next scan."""
+    return sorted(sorted(alerts, key=_urgency_order)[:MAX_PER_SCAN], key=_send_order)
 
 
 def _default_fetch():
@@ -859,8 +727,6 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
         raise SlabAlertError(str(e)) from e
     check_price_key()
     warnings: list[str] = []
-    buttons = read_buttons()
-    where = delivery()
     if not dry_run:
         _lock(_state_file())
     hunted = hunt_list(base)
@@ -871,10 +737,10 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
     listed = _get(base, "/api/comics/slab-alerts")
     prev_rows = {str(r["item_id"]): r for r in (listed.get("copies") or [])
                  if isinstance(r, dict) and r.get("item_id")}
-    if buttons and any("alerted_max_bid" not in r for r in prev_rows.values()):
-        # An older server ignores the field, so a Snipe tap would find no price.
+    if any("alerted_max_bid" not in r for r in prev_rows.values()):
+        # An older server ignores the field, so ebay-slab-decide would find no price.
         warnings.append("the comics server does not store alerted_max_bid; deploy it, "
-                        "or Snipe taps will add nothing")
+                        "or ebay-slab-decide will add nothing")
         print(f"warning: {warnings[-1]}", file=sys.stderr)
     observations, eligible, errors = [], [], []
     stats: dict[str, Any] = {"fetch_failed": 0, "grade_mismatch": 0,
@@ -899,19 +765,17 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
     alerts = (check_copies(passed, cfg, fetch or _default_fetch(), prev_rows, now, stats)
               if passed else [])
     drops = stats.pop("drops", [])
-    messages = render(alerts, now, buttons=buttons)
-    post = slab_post.render([c for c, _ in messages]) if where != "telegram" else []
+    picked = pick(alerts)
+    post = slab_post.render(picked)
     summary = {"books": len(books), "not_must_have": not_must_have,
                "copies": len(observations), "eligible": len(eligible),
                "unpriced": sum(1 for c in eligible if c.get("unpriced")),
                "fmv_failed": sum(1 for c in eligible if c.get("fmv_failed")),
-               "priced_pass": len(passed), **stats, "alerts": len(messages),
-               "deferred": len(alerts) - len(messages),
+               "priced_pass": len(passed), **stats, "alerts": len(picked),
+               "deferred": len(alerts) - len(picked),
                "errors": errors, "warnings": warnings}
     if dry_run:
-        texts = [m["text"] for _, m in messages] if where != "project" else []
-        out("\n\n".join([*texts, *(["\n".join(post)] if post else [])])
-            or "No copies qualify; no message would be sent.")
+        out("\n".join(post) or "No copies qualify; nothing would be posted.")
         summary.update(_finals(base, prev_rows, now, cfg, dry_run=True))
         out(json.dumps(summary))
         return summary
@@ -922,29 +786,20 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
         if post:
             try:
                 summary["post"] = slab_post.publish(post, now)
-            except slab_post.PostError as e:
-                if where == "project":  # nothing told him, so nothing is stamped
-                    raise SlabAlertError(str(e)) from e
-                errors.append(str(e))
-        if messages:
-            if where != "project":
-                token, chat_id = telegram_creds()
-            for c, message in messages:
-                if where != "project":
-                    telegram_call(token, "sendMessage", {"chat_id": chat_id, **message})
-                # Stamped per copy, so a later failure never re-sends this one.
+            except slab_post.PostError as e:  # nothing told him, so nothing is stamped
+                raise SlabAlertError(str(e)) from e
+            for c in picked:
                 _post(base, "/api/comics/slab-alerts", {"copies": [
                     {"item_id": c["item_id"], "last_alerted_at": now.isoformat(),
                      "alerted_expected": c["expected"],
                      "alerted_best_offer": c["best_offer"],
                      "alerted_last_day": in_last_day(c, now),
-                     # The price a Snipe tap (BUI-1562) or ebay-slab-decide bids:
-                     # what the button and the post say.
+                     # The price ebay-slab-decide bids: what the post says.
                      "alerted_max_bid": (c["max_bid"] if c["listing_type"] == "Auction"
                                          else None),
                      "dropped_reason": None, "dropped_at": None, "dropped_price": None}]})
                 sent.add(c["item_id"])
-    finally:  # after the sends, so bookkeeping never delays an alert
+    finally:  # after the post, so bookkeeping never delays an alert
         drops = [d for d in drops if d["item_id"] not in sent]
         if drops:
             _post(base, "/api/comics/slab-alerts", {"copies": drops})
@@ -957,18 +812,17 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(
         prog="ebay-slab-alerts",
-        description="Scan the Must-Have books on the slab hunt list and send one "
-                    "Telegram alert per CGC copy: "
+        description="Scan the Must-Have books on the slab hunt list and post the "
+                    "CGC copies worth buying to the Comics project: "
                     "Buy It Now at or under the margin below market, or an auction in "
                     "its last day still under its max bid. Never bids or buys.",
         epilog="Env: SLAB_ALERT_MARGIN (0.10), SLAB_ALERT_TAX_RATE (0.08), "
                "SLAB_ALERT_DEFAULT_SHIPPING (15), SLAB_ALERT_MAX_BOOKS (0 = all), "
                "SLAB_ALERT_MAX_ITEM_FETCHES (40), SLAB_ALERT_DROP_TTL_DAYS (7), "
                "SLAB_ALERT_MAX_FINAL_LOOKUPS (0 = no paid lookups), "
-               "SLAB_ALERT_STATE_FILE, "
-               "TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID.")
+               "SLAB_ALERT_STATE_FILE.")
     p.add_argument("--dry-run", action="store_true",
-                   help="Print the messages; write nothing and call no Telegram API "
+                   help="Print the post; write and push nothing "
                         "(comic-fmv runs with --probe)")
     p.add_argument("--max-books", type=int, default=None,
                    help="Scan only the first N hunt-list books (overrides SLAB_ALERT_MAX_BOOKS)")
@@ -999,11 +853,8 @@ def partial_problems(summary: dict) -> list[str]:
         return []
     out = []
     if errors:
-        searches = [e for e in errors if not e.startswith(slab_post.NOT_PUSHED)]
-        if searches:
-            out.append(f"{len(searches)} of {summary.get('books', '?')} searches failed "
-                       f"({'; '.join(searches)[:300]})")
-        out += [e for e in errors if e.startswith(slab_post.NOT_PUSHED)]
+        out.append(f"{len(errors)} of {summary.get('books', '?')} searches failed "
+                   f"({'; '.join(errors)[:300]})")
     for key, label in (("fetch_failed", "getItem failed"),
                        ("fmv_failed", "comic-fmv failed (error or advisory)"),
                        ("unpriced", "unpriced"), ("grade_mismatch", "grade mismatch")):
@@ -1014,27 +865,10 @@ def partial_problems(summary: dict) -> list[str]:
     return out
 
 
-def notify_failure(text: str) -> bool:
-    """One short Telegram notice that the scan failed or ran partial, so a
-    broken scan never reads as a quiet one. A Telegram failure goes to
-    stderr (the launchd log) instead. True when Telegram accepted it."""
-    try:
-        token, chat_id = telegram_creds()
-        telegram_call(token, "sendMessage",
-                      {"chat_id": chat_id, "text": text[:1000],
-                       "disable_web_page_preview": True}, retries=2)
-        return True
-    except SlabAlertError as e:
-        print(f"failure notice not sent: {e}", file=sys.stderr)
-        return False
-
-
 def _fail(msg: str, *, dry_run: bool, code: int) -> None:
     print(msg, file=sys.stderr)
     if not dry_run:
         ping_heartbeat(_server_base(), False, msg, path=HEARTBEAT_PATH)
-        if os.environ.get("SLAB_ALERT_DELIVERY", "").strip().lower() != "project":
-            notify_failure(f"Slab alerts scan {'failed' if code == 1 else 'ran partial'}. {msg}")
     sys.exit(code)
 
 

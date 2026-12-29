@@ -68,7 +68,6 @@ def test_the_six_named_jobs_are_declared():
         "ezship-bound-submit",
         "ebay-purchases-pull",
         "slab-alerts",
-        "slab-buttons",
     }
 
 
