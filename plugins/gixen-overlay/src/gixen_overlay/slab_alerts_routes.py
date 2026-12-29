@@ -122,7 +122,7 @@ async def api_list_slab_alerts(
 
 @router.post("/api/comics/slab-alerts/ratings")
 async def api_rate_slab_alerts(req: RatingBatch) -> dict[str, Any]:
-    """Record Act/Pass ratings from the Telegram buttons. Idempotent.
+    """Record Act/Pass ratings from `ebay-slab-decide`. Idempotent.
     Returns `{recorded, unknown}` (unknown item ids are not stored)."""
     rows = [r.model_dump() for r in req.ratings]
     async with _write_locked():

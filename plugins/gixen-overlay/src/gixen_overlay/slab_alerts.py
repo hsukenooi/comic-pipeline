@@ -19,15 +19,14 @@ dashboard reads:
   shipping). The scan skips a copy whose price still equals `dropped_price`.
   Sending `dropped_reason: null` clears the memory. Older DBs gain the three
   columns through an idempotent ALTER in `create_slab_alert_tables`.
-* `alerted_max_bid` (BUI-1562) is the whole-dollar max bid the last alert's
-  Snipe button showed. `ebay-slab-buttons` bids exactly this and never
-  recomputes it. NULL means no snipe: a Buy It Now copy, or an alert sent
-  before the column existed.
+* `alerted_max_bid` (BUI-1562) is the whole-dollar max bid the last post showed.
+  `ebay-slab-decide` bids exactly this and never recomputes it. NULL means no
+  snipe: a Buy It Now copy, or an alert sent before the column existed.
 * `final_price` and `final_checked_at` (BUI-1563) are what an alerted auction
   sold for and when the scan last looked. A null price with a check time means
   no source had one. `list_slab_alerts` derives `ended_below_max` from
   `final_price` and `alerted_max_bid`.
-* `rating` (`act` / `pass`) and `rated_at` come from the Telegram buttons.
+* `rating` (`act` / `pass`) and `rated_at` come from `ebay-slab-decide`.
 
 Upsert semantics: only the keys a client sends change. Nothing here bids,
 buys, or sends a message.

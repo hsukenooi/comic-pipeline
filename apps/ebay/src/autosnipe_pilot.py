@@ -694,15 +694,17 @@ class Pilot:
     def sniped(self):
         return [b for b in self.chosen if not b.skip and (b.status in LANDED or self.snipe.dry_run)]
 
-    def lines(self):
+    def lines(self, md=False):
         """New snipes, and what has not been said before. Copies that failed a check
         are in the JSON summary only."""
-        e, out = html.escape, []
+        e, out = str if md else html.escape, []
         for b in self.sniped():
             hours = (b.end - self.now()).total_seconds() / 3600
             ends = f"{hours:.0f}h" if hours < 48 else f"{hours / 24:.0f}d"
             verb = "Would snipe" if self.snipe.dry_run else "Sniping"
-            out.append(f"{verb} <a href=\"{e(b.url)}\">{e(self.short)}</a> (photo grade "
+            name = (f"[{self.short}]({b.url})" if md
+                    else f"<a href=\"{e(b.url)}\">{e(self.short)}</a>")
+            out.append(f"{verb} {name} (photo grade "
                        f"{float(b.photo_grade):.1f}) at {money(b.fmv['max_bid'])}, ends in {ends}")
         told = set(self.state.get("told", []))
         return out + [e(text) for key, text in self.raised.items() if key not in told]

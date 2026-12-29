@@ -8,9 +8,7 @@
     <key>ProgramArguments</key>
     <array>
         <!-- BUI-1419: one scan of the slab hunt list. Searches eBay, prices with comic-fmv graded mode,
-             and sends at most one Telegram message. Never bids or buys.
-             Telegram creds come from ~/.config/tasks-to-linear.env (only the
-             TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID lines are read). -->
+             and pushes one post for the Comics project. Never bids or buys. -->
         <string>/Users/hsukenooi/.local/bin/ebay-slab-alerts</string>
     </array>
     <key>EnvironmentVariables</key>
@@ -32,16 +30,19 @@
         <string>0</string>
         <key>SLAB_ALERT_MAX_ITEM_FETCHES</key>
         <string>20</string>
-        <!-- 1 puts Snipe/Skip buttons on the alerts. com.comics.slab-buttons
-             reads the presses (BUI-1562); keep this value the same there. -->
-        <key>SLAB_ALERT_READ_BUTTONS</key>
-        <string>1</string>
     </dict>
-    <!-- Once a day (86400 s): every hunt-list book twice a day would exceed
-         the ~50 calls/day budget. StartInterval counts time awake, so a
-         sleeping Mini runs it on wake. -->
-    <key>StartInterval</key>
-    <integer>86400</integer>
+    <!-- Once a day: every hunt-list book twice a day would exceed the ~50
+         calls/day budget. 16:30 local time, because the Comics project posts
+         new deals at 17:15 (BUI-1680). A StartInterval would restart its 24
+         hours at each install and could land after that. A slot missed while
+         the Mini sleeps runs once at wake. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>16</integer>
+        <key>Minute</key>
+        <integer>30</integer>
+    </dict>
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>

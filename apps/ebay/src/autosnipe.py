@@ -79,6 +79,7 @@ from pathlib import Path
 from condition_defects import (DEFECT_LABELS, GRADE_FLOOR, GRADE_FLOOR_CODE, below_grade_floor,
                                grade_value)
 from ebay_fetch import usd_price
+from slab_post import SGT
 
 CONFIG_DEFAULT = Path.home() / ".config" / "comic-autosnipe" / "env"
 DEFAULTS = {
@@ -197,7 +198,7 @@ SERIES_STOPWORDS = frozenset(
     "the of a and marvel dc comics comic limited series mini super heroes uncanny incredible "
     "mighty invincible amazing vol volume annual".split())
 
-# Telegram wording (BUI-1558). Each skip code maps to (reason, next step). Neither
+# Report wording (BUI-1558). Each skip code maps to (reason, next step). Neither
 # may carry seller text or a code name. A function gets the skip params and the
 # current bid.
 DEFECT_WORDS = {"moisture": "Water damage", "rust": "Rust", "loose_staple": "Loose staple",
@@ -1372,7 +1373,7 @@ def fetch_listings(item_ids):
 
 
 def format_message(snipe, error=None, *, news=None, quiet_ok=False):
-    """The Telegram text (HTML parse mode, so every field is escaped).
+    """The --message-out text (HTML, so every field is escaped).
 
     news is the skips to report (default: all). Nothing to say returns one short
     line, or "" with quiet_ok.
@@ -1422,6 +1423,37 @@ def format_message(snipe, error=None, *, news=None, quiet_ok=False):
     return "\n".join(lines)
 
 
+def report_lines(snipe, news):
+    """[{key, line}] in Markdown for the Comics morning report (BUI-1680): the
+    snipes that landed, the skips that need him, the pilot, and the alerts. It goes
+    in the JSON summary, which claude-config's comics-items step reads."""
+    def link(b):
+        name = " ".join(str(b.name).split()).replace("[", "(").replace("]", ")")
+        return f"[{name}](https://www.ebay.com/itm/{b.item_id})"
+
+    out = []
+    for b in snipe.sniped():
+        ends = (f", ends {b.end.astimezone(SGT):%a %b %-d, %-I:%M %p} Singapore time"
+                if b.end else "")
+        own = f", you own {issue_list(b.owned)}" if b.owned else ""
+        out.append({"key": f"sniped:{b.item_id}", "line":
+                    f"{link(b)} – sniped, max bid {money(b.fmv.get('max_bid'))}{ends}{own}."})
+    for b in news:
+        reason, step = plain_skip(b)
+        if step != NOTHING:  # a book with nothing to do does not need him
+            out.append({"key": f"watch:{b.item_id}", "line":
+                        f"{link(b)} – not sniped: {reason}. Next: {step}."})
+    if snipe.pilot:
+        try:
+            pilot = snipe.pilot.lines(md=True)
+        except Exception:  # noqa: BLE001 -- as in format_message
+            pilot = ["The one-book pilot could not report tonight. Check the log."]
+        out += [{"key": f"pilot:{n}", "line": line} for n, line in enumerate(pilot, 1)]
+    out += [{"key": f"alert:{n}", "line": line}
+            for n, line in enumerate(dict.fromkeys(snipe.alerts), 1)]
+    return out
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="comic-autosnipe", description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true",
@@ -1454,7 +1486,9 @@ def main(argv=None):
     elif message:
         print(message, flush=True)
     if args.json_out:
-        Path(args.json_out).write_text(json.dumps({**snipe.summary(), "error": error}, indent=2))
+        Path(args.json_out).write_text(json.dumps(
+            {**snipe.summary(), "error": error, "at": datetime.now(timezone.utc).isoformat(),
+             "report": [] if error else report_lines(snipe, news)}, indent=2))
     # Last, so a skip counts as reported only once its message is written.
     if not error and not snipe.dry_run:
         snipe.save_skip_state(state, news)
