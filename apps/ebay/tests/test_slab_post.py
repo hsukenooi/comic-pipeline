@@ -11,7 +11,6 @@ import slab_post as sp
 from .test_slab_alerts import _scan, server  # noqa: F401 - the fixture
 
 NOW = datetime(2026, 12, 26, 8, 41, tzinfo=timezone.utc)
-CFG = {"tax_rate": 0.08}
 
 
 def copy(**kw):
@@ -21,31 +20,35 @@ def copy(**kw):
             "end_date": "2026-12-27T01:26:09.000Z", "checks": {"flags": []}, **kw}
 
 
-def test_auction_post_leads_with_the_max_and_uses_singapore_time():
-    assert sp.render([copy()], CFG) == [
-        "**Worth a snipe up to $396: [Invincible #120](https://www.ebay.com/itm/327516765913), "
-        "CGC 9.8**", "",
-        "With $19.99 shipping and 8% tax, a win at that max costs $449, 10% under the $500 "
-        "market price. The bid is $315 now. It ends Sun, Dec 27 at 9:26 AM Singapore time. "
-        "Say **snipe** or **skip**."]
+def test_auction_post_asks_one_question_and_leaves_out_the_noise():
+    assert sp.render([copy(sales=12, pricing_basis="direct")]) == [
+        "**Snipe [Invincible #120](https://www.ebay.com/itm/327516765913), CGC 9.8, up to $396?**",
+        "", "Market price is about $500, from 12 sales at this grade. It ends Sun, Dec 27 at "
+        "9:26 AM Singapore time. Say **snipe** or **skip**."]
 
 
 def test_buy_it_now_and_offer_posts_never_say_snipe():
-    bin_ = copy(listing_type="BIN", price=580.0, shipping=0.0, ship_used=0.0, expected=626.4,
-                market=675.0, discount=0.072, end_date=None,
+    bin_ = copy(listing_type="BIN", price=580.0, market=675.0, end_date=None,
                 checks={"flags": ["returns not accepted"]})
-    head, _, body = sp.render([bin_], CFG)
-    assert head.startswith("**Worth buying now at $580:") and "free shipping" in body
-    assert "$626, 7% under the $675" in body and "takes no returns" in body
-    offer = "\n".join(sp.render([{**bin_, "best_offer": True, "price": 100.0}], CFG))
-    assert "Worth an offer of $89" in offer and "asking price is $100" in offer
-    assert "snipe" not in body + offer and "**bought**" in offer
+    head, _, body = sp.render([bin_])
+    assert head.startswith("**Buy [Invincible") and head.endswith("at $580?**")
+    assert "takes no returns" in body
+    offer = "\n".join(sp.render([{**bin_, "best_offer": True, "price": 100.0}]))
+    assert offer.startswith("**Offer $89 on [") and "asking price is $100" in offer
+    assert "nipe" not in head + body + offer and "**bought**" in offer
 
 
-def test_unknown_shipping_reads_as_an_estimate_and_copies_are_numbered():
-    lines = sp.render([copy(shipping=None, ship_used=15.0), copy()], CFG)
-    assert lines[0].startswith("**1.** **Worth") and "With about $15 shipping" in lines[2]
-    assert lines[4].startswith("**2.** ")
+@pytest.mark.parametrize("kw, text", [
+    ({"sales": 1, "pricing_basis": "lone_sale"}, "$500, from 1 sale at this grade."),
+    ({"sales": 9, "pricing_basis": "ladder"}, "$500, estimated from sales at other grades."),
+    ({}, "about $500. It ends")])
+def test_market_says_what_it_rests_on(kw, text):
+    assert text in sp.render([copy(**kw)])[2]
+
+
+def test_several_copies_are_numbered():
+    lines = sp.render([copy(), copy()])
+    assert lines[0].startswith("**1.** **Snipe") and lines[4].startswith("**2.** ")
 
 
 def test_publish_names_the_file_in_singapore_time_and_reports_the_reason():
@@ -130,7 +133,7 @@ def test_failed_push_is_partial_with_telegram_and_fails_without(server, monkeypa
 def test_dry_run_prints_the_post_and_pushes_nothing(server, posts, monkeypatch):  # noqa: F811
     monkeypatch.setenv("SLAB_ALERT_DELIVERY", "project")
     _, out = _scan(server, dry_run=True)
-    assert "Worth buying now" in out[0] and posts == []
+    assert "**Buy [" in out[0] and posts == []
 
 
 def test_bad_setting_is_an_error_and_project_failures_skip_telegram(monkeypatch):

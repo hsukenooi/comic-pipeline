@@ -654,6 +654,7 @@ def gate(copies: list[dict], fmvs: dict[str, dict], cfg: dict) -> list[dict]:
             c["fmv_failed"] = not row or bool(row.get("fmv_failed"))
             continue
         c["market"] = market
+        c["sales"], c["pricing_basis"] = row.get("n"), row.get("pricing_basis")
         c["threshold"] = round((1 - cfg["margin"]) * market, 2)
         if price_gate(c, cfg):
             out.append(c)
@@ -899,7 +900,7 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
               if passed else [])
     drops = stats.pop("drops", [])
     messages = render(alerts, now, buttons=buttons)
-    post = slab_post.render([c for c, _ in messages], cfg) if where != "telegram" else []
+    post = slab_post.render([c for c, _ in messages]) if where != "telegram" else []
     summary = {"books": len(books), "not_must_have": not_must_have,
                "copies": len(observations), "eligible": len(eligible),
                "unpriced": sum(1 for c in eligible if c.get("unpriced")),

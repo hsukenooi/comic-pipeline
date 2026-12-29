@@ -46,48 +46,46 @@ def _name(c: dict) -> str:
     return f"[{c['book']}](https://www.ebay.com/itm/{c['item_id']}), CGC {c['grade']:g}"
 
 
-def _extras(c: dict, cfg: dict) -> str:
-    """What the all-in price adds to the item price."""
-    tax = f"{cfg['tax_rate']:.0%} tax"
-    if not c["ship_used"]:
-        return f"With free shipping and {tax}"
-    about = "" if c.get("shipping") is not None else "about "
-    return f"With {about}{usd(c['ship_used'])} shipping and {tax}"
+def _market(c: dict) -> str:
+    """The market price and what it rests on, because the max bid depends on it."""
+    n, basis = c.get("sales"), c.get("pricing_basis")
+    if basis == "ladder":
+        rests = ", estimated from sales at other grades"
+    elif basis in ("direct", "lone_sale") and isinstance(n, int) and n > 0:
+        rests = f", from {n} {'sale' if n == 1 else 'sales'} at this grade"
+    else:
+        rests = ""
+    return f"Market price is about ${c['market']:,.0f}{rests}."
 
 
-def deal(c: dict, cfg: dict) -> list[str]:
-    """One copy: the verdict in bold, why, and what to say back."""
-    market = f"${c['market']:,.0f}"
-    no_returns = ("The seller takes no returns."
-                  if "returns not accepted" in ((c.get("checks") or {}).get("flags") or []) else "")
+def deal(c: dict) -> list[str]:
+    """One copy: the question in bold, then only what helps him answer it. The
+    current bid, shipping, and tax are left out at his request (2026-12-29): most
+    bids come at the end, and the max bid already allows for the other two."""
+    facts = [_market(c)]
     if c["listing_type"] == "Auction":
-        at_max = (c["max_bid"] + c["ship_used"]) * (1 + cfg["tax_rate"])
+        head = f"**Snipe {_name(c)}, up to ${c['max_bid']:,}?**"
         end = datetime.fromisoformat(c["end_date"].replace("Z", "+00:00")).astimezone(SGT)
-        head = f"**Worth a snipe up to ${c['max_bid']:,}: {_name(c)}**"
-        why = (f"{_extras(c, cfg)}, a win at that max costs ${at_max:,.0f}, "
-               f"{1 - at_max / c['market']:.0%} under the {market} market price. "
-               f"The bid is {usd(c['price'])} now.")
-        when = f"It ends {end:%a, %b %-d at %-I:%M %p} Singapore time."
+        facts.append(f"It ends {end:%a, %b %-d at %-I:%M %p} Singapore time.")
         ask = "Say **snipe** or **skip**."
     else:
-        when = ""
         if c.get("best_offer"):
             offer = int(round(c["price"] * BEST_OFFER_ACCEPTED_RATIO, 2))
-            head = f"**Worth an offer of ${offer:,}: {_name(c)}**"
-            when = f"The asking price is {usd(c['price'])}."
+            head = f"**Offer ${offer:,} on {_name(c)}?**"
+            facts.append(f"The asking price is {usd(c['price'])}.")
         else:
-            head = f"**Worth buying now at {usd(c['price'])}: {_name(c)}**"
-        why = (f"{_extras(c, cfg)}, that is ${c['expected']:,.0f}, "
-               f"{c['discount']:.0%} under the {market} market price.")
+            head = f"**Buy {_name(c)}, at {usd(c['price'])}?**"
         ask = "You buy it on eBay. Then say **bought** or **skip**."
-    return [head, "", " ".join(x for x in (why, when, no_returns, ask) if x)]
+    if "returns not accepted" in ((c.get("checks") or {}).get("flags") or []):
+        facts.append("The seller takes no returns.")
+    return [head, "", " ".join([*facts, ask])]
 
 
-def render(copies: list[dict], cfg: dict) -> list[str]:
+def render(copies: list[dict]) -> list[str]:
     """The post. Several copies are numbered, so he can answer "snipe 2"."""
     out: list[str] = []
     for n, c in enumerate(copies, 1):
-        lines = deal(c, cfg)
+        lines = deal(c)
         if len(copies) > 1:
             lines[0] = f"**{n}.** {lines[0]}"
         out += ([""] if out else []) + lines
