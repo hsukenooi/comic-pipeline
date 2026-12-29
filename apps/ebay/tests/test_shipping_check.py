@@ -19,8 +19,9 @@ def listing(seller="bob", shipping=6.0, text=YES, price=1.0):
             "shippingOptions": options, "description": f"<p>{text}</p>"}
 
 
-def check(bids, listings=None, tiers=None, snipes=(), stated=None):
-    """`bids` is {item_id: max_bid} or {item_id: (max_bid, group)}."""
+def check(bids, listings=None, tiers=None, snipes=(), stated=None, fmv=None):
+    """`bids` is {item_id: max_bid} or {item_id: (max_bid, group)}.
+    A book's FMV is far above its bid unless `fmv` says otherwise."""
     rows = []
     for i, b in bids.items():
         bid, group = b if isinstance(b, tuple) else (b, None)
@@ -32,7 +33,8 @@ def check(bids, listings=None, tiers=None, snipes=(), stated=None):
         got = (listings or {}).get(item_id, listing())
         return (None, got) if isinstance(got, int) else (got, 200)
     planned, live = sc.load_bids(rows, working, list(snipes), NOW, fetch=fetch,
-                                 stated=stated or {})
+                                 stated=stated or {},
+                                 fmv={i: 1000.0 for i in bids} if fmv is None else fmv)
     return {b["item_id"]: b for b in sc.judge(planned, live)}
 
 
@@ -52,9 +54,36 @@ def test_the_book_that_started_this_is_dropped():
     assert (got["verdict"], got["why"]) == ("DROP", "shipping unknown")
 
 
-@pytest.mark.parametrize("bid,verdict", [(23.99, "DROP"), (24, "KEEP")])
-def test_alone_needs_four_times_shipping(bid, verdict):
+@pytest.mark.parametrize("fmv,verdict", [(43.6, "DROP"), (43.7, "KEEP")])
+def test_a_one_off_needs_shipping_under_a_fifth_of_its_expected_price(fmv, verdict):
+    # $6 shipping needs a price over $30: 0.825 x FMV - $6.
+    assert verdicts({"1": 100}, fmv={"1": fmv}) == {"1": verdict}
+    assert verdicts({"1": 100, "2": 1}, fmv={"1": fmv})["1"] == verdict  # two bids: no group
+
+
+@pytest.mark.parametrize("bid,verdict", [(30, "DROP"), (30.01, "KEEP")])
+def test_the_expected_price_is_never_above_the_max_bid(bid, verdict):
     assert verdicts({"1": bid}) == {"1": verdict}
+
+
+@pytest.mark.parametrize("bid,verdict", [(30, "DROP"), (31, "CHECK")])
+def test_a_one_off_with_no_fmv_is_for_the_user(bid, verdict):
+    assert verdicts({"1": bid}, fmv={}) == {"1": verdict}
+
+
+def test_a_big_enough_book_passes_in_a_group_on_its_max_bid():
+    got = check({"1": 24, "2": 5, "3": 5}, fmv={})
+    assert (got["1"]["verdict"], got["1"]["why"]) == ("KEEP", "covers 4x its shipping")
+
+
+def test_sellers_below_the_target_are_listed_with_the_bids_that_stand():
+    rows = [{"item_id": str(i), "max_bid": 10, "group": 0, "seller": "bob", "verdict": "KEEP",
+             "outbid": False} for i in range(8)]
+    live = [{**rows[0], "item_id": "90"}]
+    assert sc.below_target(rows, live) == [("bob", 9)]
+    assert sc.below_target(rows + [{**rows[0], "item_id": "8"}], live) == []
+    dropped = [{**rows[0], "seller": "ann", "verdict": "DROP"}]
+    assert sc.below_target(dropped, []) == []
 
 
 def test_free_shipping_always_passes():
@@ -142,7 +171,8 @@ def test_must_have_with_unknown_shipping_is_kept_but_leaves_the_group_in_doubt()
 
 
 def test_shipping_the_user_gives_replaces_unknown():
-    assert verdicts({"1": 24}, {"1": listing(shipping=None)}, stated={"1": 6.0}) == {"1": "KEEP"}
+    assert verdicts({"1": 24}, {"1": listing(shipping=None)}, stated={"1": 6.0}) == {"1": "DROP"}
+    assert verdicts({"1": 31}, {"1": listing(shipping=None)}, stated={"1": 6.0}) == {"1": "KEEP"}
 
 
 def test_an_ebay_failure_stops_the_check():
@@ -204,17 +234,24 @@ def test_drops_come_first_and_cells_are_escaped():
 def run_main(tmp_path, monkeypatch, *extra, get=lambda *a: []):
     (tmp_path / "r.json").write_text(json.dumps([{"item_id": "1", "max_bid": 5}]))
     (tmp_path / "w.json").write_text(json.dumps([{"item_id": "1", "wish_tier": None}]))
+    (tmp_path / "f.json").write_text('a table line\n' + json.dumps(
+        {"item_id": "1", "fmv_low": 20, "fmv_high": 40}) + "\n" + json.dumps(
+        {"item_id": "2", "fmv_low": None, "fmv_high": None}))
     monkeypatch.setenv("COMICS_SERVER_URL", "http://s")
     monkeypatch.setattr(sc.sa, "_get", get)
     monkeypatch.setattr(sc, "load_config", lambda: ("a", "b", "c"))
     monkeypatch.setattr(sc, "get_token", lambda *a: "t")
     monkeypatch.setattr(sc, "fetch_item_with_status", lambda *a: (listing(), 200))
-    sc.main([str(tmp_path / "r.json"), "--working-list", str(tmp_path / "w.json"), *extra])
+    sc.main([str(tmp_path / "r.json"), "--working-list", str(tmp_path / "w.json"),
+             "--fmv", str(tmp_path / "f.json"), *extra])
 
 
 def test_main_prints_the_table(tmp_path, monkeypatch, capsys):
-    run_main(tmp_path, monkeypatch, "--shipping", "1=1")
-    assert "1 keep, 0 check, 0 drop" in capsys.readouterr().out
+    run_main(tmp_path, monkeypatch, "--shipping", "1=0.5", "--plan-out", str(tmp_path / "p.json"))
+    out = capsys.readouterr().out
+    assert "1 keep, 0 check, 0 drop" in out and "- bob: 1" in out
+    [saved] = json.loads((tmp_path / "p.json").read_text())
+    assert (saved["verdict"], saved["fmv"], saved["shipping"]) == ("KEEP", 30, 0.5)
 
 
 @pytest.mark.parametrize("extra", [("--shipping", "2=1"), ("--shipping", "1=free")])

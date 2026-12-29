@@ -189,20 +189,31 @@ State: `~/.comics-server/slab-buttons-state.json` (one record per item it ever t
 to add, named for the retired Telegram button job). Do not delete it: the record is
 what stops a second add.
 
-## com.comics.late-bids.plist (BUI-1656)
+## com.comics.late-bids.plist (BUI-1656, BUI-1686)
 
-Runs `ebay-late-bids` every ten minutes. For raw auctions `comic-fmv` priced
-with a range topping $50 or more, it saves the current bid about six hours, one
-hour, and 15 minutes before the end, and once, the other copies for sale. It
-uses free eBay lookups only (at most four per auction), and never bids.
+Runs `scripts/late-bids-and-leftovers.sh` every five minutes. It has two steps:
+
+1. `ebay-leftovers` cancels the snipes that losses leave stranded with a seller. It
+   covers only snipes `/comic:buy` registered, never a Must-Have, and stops for a
+   seller once a book is won from them. `apps/ebay/src/leftovers.py` has the rules.
+2. `ebay-late-bids` covers raw auctions `comic-fmv` priced with a range topping $50 or
+   more. It saves the current bid about six hours, one hour, and 15 minutes before the
+   end, and once, the other copies for sale. It never bids.
+
+Both use free eBay lookups only.
+
+**Turning Cancels On** – `LEFTOVERS_LIVE` in the plist is `0`, a dry run that only
+records what it would cancel. Check those lines first. Then set it to `1` and reinstall:
 
 ```bash
-ebay-late-bids
+ebay-leftovers
 scripts/launchd/install.sh com.comics.late-bids
 ```
 
-Data: `~/.comics-server/late-bids.jsonl`. Logs: `~/.comics-server/late-bids.log`
-and `.error.log`. It has no heartbeat: a missed run loses research data only.
+Data: `~/.comics-server/leftovers.jsonl` (one line per cancel, with its reason),
+`leftovers-plan.json` (the registered snipes), and `late-bids.jsonl`. Logs:
+`late-bids.log` and `late-bids.error.log` in the same folder. The job has no heartbeat.
+A failed step exits non-zero, and the failure watch reports it.
 
 ## External drive gate (BUI-1501)
 

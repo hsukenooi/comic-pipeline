@@ -148,6 +148,15 @@ act on the raw verdict of a flagged row.
 
 Remove skipped comics from the working list before Step 2.5.
 
+### Aim for about 10 bids per seller (BUI-1686)
+
+More bids with one seller is what lowers shipping: about $7.40 a book at one or two bids, and $1.57 at 11 to 20. At this gate, before anything is spent on grading and pricing, count the auctions left per seller. Count copies of one book once. For each seller with fewer than 10, show the count and suggest one of these:
+
+- **Look for More** – Run `/comic:seller-scan` on the seller, and add the matches the user picks to this run.
+- **Wait** – Leave the seller's books out until they list more. Say when the first auction ends, because waiting loses those books.
+
+It's a target, not a minimum. The user can overrule it, and a Must-Have never waits. Never drop a book only because its seller is below 10.
+
 ### Duplicate listings of the same comic → Gixen bid group (BUI-363)
 
 When the working list has **2+ listings of the same comic** and the user wants
@@ -420,24 +429,26 @@ if a working-list item has no matching brief row, or a refused row
 was not recorded: go back and record it rather than patching `overrides.json`
 or `rows.json` by hand.
 
-**3. Check shipping (standing rule, 2026-12-27).** Hsu Ken won a $5 book alone with its seller and paid more to ship it than to buy it. Run this on every batch, even one book:
+**3. Check shipping (standing rule, 2026-12-27, extended 2026-12-29).** Hsu Ken won a $5 book alone with its seller and paid more to ship it than to buy it. Run this on every batch, even one book:
 
 ```bash
-ebay-shipping-check rows.json --working-list working_list.json
+ebay-shipping-check rows.json --working-list working_list.json --fmv fmv_brief.json --plan-out shipping_plan.json
 ```
 
 It looks up each listing's shipping, adds the live snipes with the same sellers, and prints a verdict per book. `apps/ebay/src/shipping_check.py` owns the rule:
 
-- **Alone** – A book passes when its max bid is at least 4x its shipping.
-- **In a Group** – A cheaper book needs three or more bids with that seller, totaling at least 5x the seller's highest shipping, and a seller who combines shipping. Copies in one bid group count once. A bid below the auction's current price can't win, so it doesn't count.
+- **In a Group** – Three or more bids with one seller, totaling at least 5x the seller's highest shipping. A book passes when the seller combines shipping, or when its own max bid is at least 4x its shipping. Copies in one bid group count once. A bid below the auction's current price can't win, so it doesn't count.
+- **One-Off** – Any other book. It passes only when shipping is under 20% of the price it should sell for. That price comes from past wins (82.5% of the middle of the FMV range, less shipping), never above the max bid.
 - **Unknown Shipping** – Drop the book, unless it's a Must-Have.
 - **Must-Have** – Always kept. Show its total with shipping.
 - **Already Outbid** – A planned bid below the current price is DROP, or CHECK on a Must-Have: raise it or leave it out.
 
+Below the table it lists each seller under the target of about 10 bids, counting live snipes. Repeat Step 2's suggestion for them. The target never changes a verdict.
+
 Show the whole table at the gate below, and never work out a verdict yourself:
 
 - **DROP** – Leave the book out by default. Say which books were dropped and why. The user can overrule any drop.
-- **CHECK** – The listing doesn't say whether the seller combines shipping, another bid's shipping is unknown, or a Must-Have is already outbid. The table says which. Keep the book in the batch, and ask the user to confirm or drop it. Never present it as confirmed.
+- **CHECK** – The listing doesn't say whether the seller combines shipping, another bid's shipping is unknown, a one-off has no FMV, or a Must-Have is already outbid. The table says which. Keep the book in the batch, and ask the user to confirm or drop it. Never present it as confirmed.
 - **Shipping the User Gives** – If the user reads a cost off a listing, re-run with `--shipping <item_id>=<cost>`. Calculated shipping always reads as unknown, so this is the way to clear it.
 
 A non-zero exit means the check didn't run. Fix the cause and re-run it. Never add the batch unchecked.
@@ -459,6 +470,14 @@ A non-zero exit code means at least one row did not land — or, for `indetermin
 **Indeterminate rows (BUI-697):** `status: "indeterminate"` means the add call **timed out** and the end-of-batch reconcile against `/api/comics/snipes` still could not confirm it — the write may well have committed. Never report it as failed, and never take a dependent action on it (re-add, `gixen edit`, `gixen remove`, or editing the rows file) before re-reading live state; doing exactly that is what put ASM #61 live at $1.09 instead of $20 on 2026-08-07. `rows[].reconcile` records what the automatic reconcile saw. Follow `snipe-add.md` § Handling an indeterminate row.
 
 **Policy advisories and blocks (BUI-621/BUI-623):** `summary.advisories` is a total count and each row's `advisories` array carries the full KTD4 detail (`{code, severity, message, data}`) for that row — non-fatal server-side checks run before the write. By default a failing check only surfaces as an advisory and the row still lands, but any check whose `POLICY_BLOCK_<CODE>` env var is on (`packages/gixen-cli/CLAUDE.md` § "Policy checks") 409s the write instead: that row reports `status: "blocked"` (🚫 in the human table) rather than `added`/`updated`, `summary.blocked` counts it, and it drives the non-zero exit code called out above — but it does **not** halt the rest of the batch, unlike a mid-batch server failure. A batch whose rows all landed can still carry `summary.advisories > 0`; the human table the CLI printed already marks the affected rows and prints an end-of-run count. Handle every advisory and every block the same way `snipe-add.md` § Handling Policy Advisories describes before telling the user the batch is done: an advisory's write already landed (`gixen edit`/`gixen remove`/acknowledge), but a blocked row never landed at all, so its remediation is instead to lower the bid and re-add, or clear the blocking condition — never `gixen edit`/`gixen remove`, which assume a live snipe a blocked row doesn't have.
+
+**5. Register the batch for automatic cancels (BUI-1686).** Run this right after the add, whenever a row landed:
+
+```bash
+ebay-leftovers --register shipping_plan.json --results <results.json>
+```
+
+It never bids. It saves to this machine, so it only works on the Mac Mini, where the job runs. After a loss, the job cancels what no longer passes the shipping check with that seller, until a book is won there. It never cancels a Must-Have, a book the user kept against a DROP, or a snipe that was live before this batch or changed after it. If this command fails, tell the user that the batch won't be canceled automatically. The bids themselves are fine.
 
 When at least one row landed (`added`/`updated`), remind the user:
 > Run `/comic:collection-add` after auctions close to record wins. Check `locg collection status` for pending push count before uploading.
