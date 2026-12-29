@@ -242,3 +242,23 @@ def test_cancelled_purchase_not_in_pending_filter(db):
     pending = {r["item_id"] for r in list_purchases(db, collection_status="pending")}
     assert pending == {"100000000009"}
     assert {r["item_id"] for r in list_purchases(db)} == {"100000000008", "100000000009"}
+
+
+def test_real_line_item_takes_over_the_row_recorded_from_email(db):
+    """BUI-1482: a mail-keyed row is not counted twice when GetOrders reads it."""
+    upsert_purchases(db, [_purchase(line="111111111111-O1", transaction_id=None)])
+    db.execute("UPDATE purchases SET collection_status = 'recorded'")
+    assert upsert_purchases(db, [_purchase()]) == {"inserted": 0, "updated": 1}
+    row, = db.execute("SELECT * FROM purchases").fetchall()
+    assert (row["order_line_item_id"], row["transaction_id"]) == ("111111111111-1", "1")
+    assert row["collection_status"] == "recorded"
+
+
+@pytest.mark.parametrize("other", [
+    {"line": "111111111111-2"},  # same order and item, a second real line
+    {"line": "222222222222-3", "item": "222222222222"},
+    {"line": "111111111111-4", "order_id": "O2"},
+])
+def test_only_a_row_without_a_transaction_id_is_taken_over(db, other):
+    upsert_purchases(db, [_purchase()])
+    assert upsert_purchases(db, [_purchase(**other)])["inserted"] == 1

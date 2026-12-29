@@ -132,6 +132,11 @@ def upsert_purchases(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> di
     A known `purchase_type` already stored is never downgraded to `unknown`
     by a re-pull (GetOrders cannot tell the types apart, so the client always
     sends `unknown`).
+
+    A row read from email may have no transaction id, so its key is made from
+    the order number (BUI-1482, `ebay-purchases-mail`). When the real line item
+    arrives for the same order and item, it takes over that row instead of
+    counting the purchase twice.
     """
     inserted = updated = 0
     now = _now()
@@ -143,10 +148,17 @@ def upsert_purchases(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> di
         refunded = values["refunded"]  # None/absent: keep the stored value on update
         values["quantity"] = values["quantity"] or 1
         values["currency"] = values["currency"] or "USD"
-        existing = conn.execute(
-            "SELECT purchase_type, refunded FROM purchases WHERE order_line_item_id = ?",
-            (values["order_line_item_id"],),
-        ).fetchone()
+        find = "SELECT purchase_type, refunded FROM purchases WHERE order_line_item_id = ?"
+        existing = conn.execute(find, (values["order_line_item_id"],)).fetchone()
+        if existing is None and values["transaction_id"] and values["order_id"]:
+            adopted = conn.execute(
+                "UPDATE purchases SET order_line_item_id = ? WHERE id = ("
+                "SELECT id FROM purchases WHERE order_id = ? AND item_id = ? "
+                "AND transaction_id IS NULL ORDER BY id LIMIT 1)",
+                (values["order_line_item_id"], values["order_id"], values["item_id"]),
+            )
+            if adopted.rowcount:
+                existing = conn.execute(find, (values["order_line_item_id"],)).fetchone()
         if existing is None:
             values["refunded"] = round(refunded or 0.0, 2)
             cols = ", ".join(_PURCHASE_FIELDS)
