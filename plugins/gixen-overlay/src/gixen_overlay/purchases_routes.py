@@ -161,7 +161,9 @@ async def api_purchase_spend(
     """Monthly spend (price + shipping + tax), newest month first, cancelled
     line items excluded. `gross` is what was charged, `refunded` what eBay
     gave back, `total` the net (gross - refunded). `shipping_estimated_count`
-    counts lines whose shipping was allocated from the order or is missing. `?months=N` keeps the newest N."""
+    counts lines whose shipping was allocated from the order or is missing;
+    `shipping_unknown_count` counts only the missing ones, whose shipping the
+    total leaves out. `?months=N` keeps the newest N."""
     return {"months": monthly_spend(request.app.state.db, months=months)}
 
 

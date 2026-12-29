@@ -255,7 +255,9 @@ def monthly_spend(conn: sqlite3.Connection, *, months: int | None = None) -> lis
     computed it, `refunded` is what eBay gave back, and `total` is the net
     (gross - refunded; a fully refunded line nets to 0 and still counts).
     `shipping_estimated_count` is the lines whose shipping was allocated from
-    the order total or is missing. Currencies are never summed together: a month with a non-USD
+    the order total or is missing. `shipping_unknown_count` is the lines with no
+    shipping figure at all (NULL; free shipping is 0), so `total` leaves their
+    shipping out. Currencies are never summed together: a month with a non-USD
     purchase gets a second entry. `months=N` keeps the newest N months."""
     rows = _rows(
         conn,
@@ -263,6 +265,7 @@ def monthly_spend(conn: sqlite3.Connection, *, months: int | None = None) -> lis
         "ROUND(SUM(total) - SUM(refunded), 2) AS total, "
         "ROUND(SUM(total), 2) AS gross, ROUND(SUM(refunded), 2) AS refunded, "
         "SUM(shipping_estimated) AS shipping_estimated_count, "
+        "SUM(shipping IS NULL) AS shipping_unknown_count, "
         "ROUND(SUM(price), 2) AS price, "
         "ROUND(SUM(COALESCE(shipping, 0)), 2) AS shipping, "
         "ROUND(SUM(COALESCE(tax, 0)), 2) AS tax "

@@ -23,8 +23,10 @@ Rules:
   rule `ebay-purchases-pull` uses. A split figure sets `shipping_estimated`.
 * One confirmation can cover several orders. From one seller, the shipping is
   split across all of them, so the seller's total is right. From several
-  sellers (not seen in live mail), nobody's share is knowable: the shipping and
-  tax are left off and the email is reported.
+  sellers (two confirmations in 2026), nobody's share is knowable: no other
+  email reliably gives it (shipping updates and "You won" mail show no figure,
+  and only some sellers send an invoice). The email is reported and its rows
+  carry `shipping` and `tax` of None, which means unknown. Free shipping is 0.0.
 * An order whose parts do not add up to the total charged is reported.
 * **eBay lists at most 10 items per confirmation.** Later items are named from
   the shipping updates, which carry no price. One missing item is priced by

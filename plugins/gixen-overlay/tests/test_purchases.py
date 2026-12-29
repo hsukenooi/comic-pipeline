@@ -114,9 +114,19 @@ def test_monthly_spend_excludes_cancelled(db):
     spend = [m for m in spend if m["currency"] == "USD"]
     assert spend[0] == {"month": "2026-11", "currency": "USD", "count": 2, "total": 325.0,
                         "gross": 325.0, "refunded": 0.0, "shipping_estimated_count": 0,
-                        "price": 300.0, "shipping": 10.0, "tax": 15.0}
+                        "shipping_unknown_count": 1, "price": 300.0, "shipping": 10.0, "tax": 15.0}
     assert {m["month"] for m in monthly_spend(db, months=1)} == {"2026-11"}
     assert len(list_purchases(db, month="2026-10")) == 1
+
+
+def test_spend_tells_unknown_shipping_from_free(db):
+    upsert_purchases(db, [
+        _purchase("100000000001-1", "100000000001", shipping=0.0),
+        _purchase("100000000002-1", "100000000002", shipping=None, shipping_estimated=True),
+    ])
+    m = monthly_spend(db)[0]
+    assert (m["shipping"], m["shipping_estimated_count"], m["shipping_unknown_count"]) == (0.0, 1, 1)
+    assert [r["shipping"] for r in sorted(list_purchases(db), key=lambda r: r["item_id"])] == [0.0, None]
 
 
 def test_refunds_net_out_of_spend(db):
