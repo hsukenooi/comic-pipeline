@@ -159,11 +159,13 @@ Logs: `~/.comics-server/ebay-purchases-pull.log` and `.error.log`.
 ## Slab Deals in the Comics Project (BUI-1680)
 
 `SLAB_ALERT_DELIVERY` in `com.comics.slab-alerts.plist` says where `ebay-slab-alerts`
-sends its deals. The default is `telegram`.
+sends its deals. The plist sets `both`. The default without it is `telegram`. The scan
+runs at 4:30 PM so its post is there for the project's 5:15 PM check.
 
 - `both` also pushes one post per scan, `slab-deals/<date>_<time>.md`, to the
-  `ticket-nightly-reports` branch of claude-config. The push opens a thread in the
-  Comics project. A scan with no deals pushes nothing.
+  `ticket-nightly-reports` branch of claude-config. The "Slab Deals Post"
+  scheduled task posts new files in the Comics project daily at 5:15 PM Singapore
+  time. A scan with no deals pushes nothing.
 - `project` pushes the post and sends nothing to Telegram, failures included. The
   failure watch reports a failed scan from its exit code and heartbeat.
 
