@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ebay-late-bids: save facts about running auctions that vanish at the end (BUI-1656).
 
-`com.comics.late-bids` runs this every ten minutes. It looks only at raw
+`com.comics.late-bids` runs this every five minutes. It looks only at raw
 auctions `comic-fmv` priced with a range that tops MIN_TOP or more, and appends
 two kinds of row to ~/.comics-server/late-bids.jsonl:
 
@@ -30,7 +30,7 @@ from slab_finals import _when
 MIN_TOP = 50
 # Minutes before the end, each saved at the first run inside its window.
 MARKS = {360: 60, 60: 15, 15: 0}
-MAX_SEARCHES = 5  # per run; the rest wait ten minutes
+MAX_SEARCHES = 5  # per run; the rest wait for the next run
 MAX_COPIES = 50
 REPORT = "/api/comics/accuracy"
 
