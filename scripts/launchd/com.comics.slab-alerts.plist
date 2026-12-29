@@ -36,12 +36,22 @@
              reads the presses (BUI-1562); keep this value the same there. -->
         <key>SLAB_ALERT_READ_BUTTONS</key>
         <string>1</string>
+        <!-- BUI-1680: post deals to the Comics project and to Telegram. -->
+        <key>SLAB_ALERT_DELIVERY</key>
+        <string>both</string>
     </dict>
-    <!-- Once a day (86400 s): every hunt-list book twice a day would exceed
-         the ~50 calls/day budget. StartInterval counts time awake, so a
-         sleeping Mini runs it on wake. -->
-    <key>StartInterval</key>
-    <integer>86400</integer>
+    <!-- Once a day: every hunt-list book twice a day would exceed the ~50
+         calls/day budget. 16:30 local time, because the Comics project posts
+         new deals at 17:15 (BUI-1680). A StartInterval would restart its 24
+         hours at each install and could land after that. A slot missed while
+         the Mini sleeps runs once at wake. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>16</integer>
+        <key>Minute</key>
+        <integer>30</integer>
+    </dict>
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>
