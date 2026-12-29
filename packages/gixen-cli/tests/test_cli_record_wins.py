@@ -8,11 +8,20 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import pytest
 from click.testing import CliRunner
 
 from record_win_prep import RecordWinPrepError
 
 COMMIT = "/api/comics/collection/record-win/commit"
+
+
+@pytest.fixture(autouse=True)
+def held_file(tmp_path, monkeypatch):
+    """Never the real file the morning report reads."""
+    path = tmp_path / "held" / "wins.json"
+    monkeypatch.setenv("RECORD_WINS_HELD_FILE", str(path))
+    return path
 
 
 def _payload(wins=(), needs_review=()):
@@ -160,3 +169,21 @@ def test_notify_failure_logs_stderr_and_does_not_raise(tmp_path, monkeypatch, ca
     monkeypatch.setenv("RECORD_WINS_ALERT_PYTHON", str(tmp_path / "missing"))
     cli_mod._notify("x")
     assert "Telegram alert not sent" in capfd.readouterr().err
+
+
+def test_held_wins_are_saved_for_the_morning_report_and_cleared_later(held_file):
+    wins = [{"item_id": "1"}, {"item_id": "2"}]
+    _run(_payload(wins=wins), commit_result=(True, {"rows_written": 1, "held_item_ids": ["2"]}, None))
+    assert json.loads(held_file.read_text()) == {"item_ids": ["2"]}
+    # A failed commit says nothing about the held wins, so the list stays.
+    _run(_payload(wins=wins), commit_result=(False, None, "boom"))
+    assert json.loads(held_file.read_text()) == {"item_ids": ["2"]}
+    _run(_payload())
+    assert json.loads(held_file.read_text()) == {"item_ids": []}
+
+
+def test_unwritable_held_file_does_not_fail_the_run(tmp_path, monkeypatch):
+    (tmp_path / "file").write_text("")
+    monkeypatch.setenv("RECORD_WINS_HELD_FILE", str(tmp_path / "file" / "x.json"))
+    result, _, ping, _ = _run(_payload())
+    assert result.exit_code == 0 and ping.call_args.args[1] is True

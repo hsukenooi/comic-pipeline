@@ -1092,3 +1092,20 @@ def test_body_text_is_opt_in_and_bounded():
     for key in ("description", "conditionDescription"):
         long = {**data, key: "a " * ebay_fetch.BODY_TEXT_MAX}
         assert ebay_fetch.parse_item(long, with_body=True)["text_truncated"]
+
+
+def test_report_lines_are_markdown_in_singapore_time_and_skip_what_needs_nothing(tmp_path):
+    """BUI-1680: the lines the Comics morning report shows."""
+    fake = Fake(watch("1", "2", hours=48), {
+        "1": listing("1", "X-Men #141 (1981)"),
+        "2": listing("2", "Tom [A] <b> lot of 5 comics")})
+    s = make(fake, tmp_path)
+    s.execute()
+    sniped, needs = autosnipe.report_lines(s, [b for b in s.books if b.skip])
+    end = by_id(s)["1"].end.astimezone(autosnipe.SGT)
+    assert sniped["key"] == "sniped:1" and "](https://www.ebay.com/itm/1) – sniped, max bid $40" in sniped["line"]
+    assert f"ends {end:%a %b %-d, %-I:%M %p} Singapore time." in sniped["line"]
+    assert needs["key"] == "watch:2" and "(A)" in needs["line"]
+    assert "not sniped: Lot of 5 books. Next: price it with /comic:buy." in needs["line"]
+    by_id(s)["2"].skip_code = "owned"
+    assert [r["key"] for r in autosnipe.report_lines(s, [by_id(s)["2"]])] == ["sniped:1"]

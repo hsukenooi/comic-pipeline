@@ -83,7 +83,15 @@ up too. A clean `--max-books` scan does not ping: it covers part of the list.
 `--dry-run` prints the messages and writes nothing: no server writes, no
 heartbeat, no Telegram calls, and `comic-fmv --probe`.
 
+Delivery (BUI-1680): SLAB_ALERT_DELIVERY says where the deals go. `project`
+pushes one post per scan (slab_post.py) that opens a thread in the Comics
+project, and sends nothing to Telegram: a failed scan is then heard through the
+heartbeat and the exit code, which failure-watch turns into a thread in the
+Automations project. `both` does that and Telegram too. There, a post that was
+not pushed makes the scan partial, and the Telegram alerts still go.
+
 Env:
+    SLAB_ALERT_DELIVERY          default telegram. telegram, both, or project
     SLAB_ALERT_MARGIN            default 0.10 (alert at <= 90% of market)
     SLAB_ALERT_TAX_RATE          default 0.08 (no tax estimate existed before)
     SLAB_ALERT_DEFAULT_SHIPPING  default 15.0 (used when the listing shows none)
@@ -124,6 +132,7 @@ import priced_finals
 import slab_checks
 import slab_deals
 import slab_finals
+import slab_post
 from comic_identity import slab_edition_reason, slab_printing_reason
 from seller_scan import _server_base
 from shipped_submit import ping_heartbeat
@@ -174,6 +183,14 @@ def read_buttons() -> bool:
     if raw in ("0", "false", "no", "off"):
         return False
     raise SlabAlertError(f"SLAB_ALERT_READ_BUTTONS={raw!r} is not 0 or 1")
+
+
+def delivery() -> str:
+    """SLAB_ALERT_DELIVERY: telegram (default), both, or project."""
+    raw = os.environ.get("SLAB_ALERT_DELIVERY", "").strip().lower() or "telegram"
+    if raw not in ("telegram", "both", "project"):
+        raise SlabAlertError(f"SLAB_ALERT_DELIVERY={raw!r} is not telegram, both, or project")
+    return raw
 
 
 def config() -> dict[str, float]:
@@ -637,6 +654,7 @@ def gate(copies: list[dict], fmvs: dict[str, dict], cfg: dict) -> list[dict]:
             c["fmv_failed"] = not row or bool(row.get("fmv_failed"))
             continue
         c["market"] = market
+        c["sales"], c["pricing_basis"] = row.get("n"), row.get("pricing_basis")
         c["threshold"] = round((1 - cfg["margin"]) * market, 2)
         if price_gate(c, cfg):
             out.append(c)
@@ -738,9 +756,7 @@ def check_copies(copies: list[dict], cfg: dict, fetch,
     return out
 
 
-def _usd(value: float) -> str:
-    """Whole dollars bare, else with cents: a $401.60 bid must not read $402."""
-    return f"${value:,.0f}" if value == int(value) else f"${value:,.2f}"
+_usd = slab_post.usd
 
 
 def _message_text(c: dict, now: datetime) -> str:
@@ -844,6 +860,7 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
     check_price_key()
     warnings: list[str] = []
     buttons = read_buttons()
+    where = delivery()
     if not dry_run:
         _lock(_state_file())
     hunted = hunt_list(base)
@@ -883,6 +900,7 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
               if passed else [])
     drops = stats.pop("drops", [])
     messages = render(alerts, now, buttons=buttons)
+    post = slab_post.render([c for c, _ in messages]) if where != "telegram" else []
     summary = {"books": len(books), "not_must_have": not_must_have,
                "copies": len(observations), "eligible": len(eligible),
                "unpriced": sum(1 for c in eligible if c.get("unpriced")),
@@ -891,7 +909,8 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
                "deferred": len(alerts) - len(messages),
                "errors": errors, "warnings": warnings}
     if dry_run:
-        out("\n\n".join(m["text"] for _, m in messages)
+        texts = [m["text"] for _, m in messages] if where != "project" else []
+        out("\n\n".join([*texts, *(["\n".join(post)] if post else [])])
             or "No copies qualify; no message would be sent.")
         summary.update(_finals(base, prev_rows, now, cfg, dry_run=True))
         out(json.dumps(summary))
@@ -900,17 +919,27 @@ def scan(*, dry_run: bool, max_books: int | None = None, now: datetime | None = 
         _post(base, "/api/comics/slab-alerts", {"copies": observations})
     sent: set[str] = set()
     try:
+        if post:
+            try:
+                summary["post"] = slab_post.publish(post, now)
+            except slab_post.PostError as e:
+                if where == "project":  # nothing told him, so nothing is stamped
+                    raise SlabAlertError(str(e)) from e
+                errors.append(str(e))
         if messages:
-            token, chat_id = telegram_creds()
+            if where != "project":
+                token, chat_id = telegram_creds()
             for c, message in messages:
-                telegram_call(token, "sendMessage", {"chat_id": chat_id, **message})
+                if where != "project":
+                    telegram_call(token, "sendMessage", {"chat_id": chat_id, **message})
                 # Stamped per copy, so a later failure never re-sends this one.
                 _post(base, "/api/comics/slab-alerts", {"copies": [
                     {"item_id": c["item_id"], "last_alerted_at": now.isoformat(),
                      "alerted_expected": c["expected"],
                      "alerted_best_offer": c["best_offer"],
                      "alerted_last_day": in_last_day(c, now),
-                     # The price a Snipe tap bids (BUI-1562): what the button says.
+                     # The price a Snipe tap (BUI-1562) or ebay-slab-decide bids:
+                     # what the button and the post say.
                      "alerted_max_bid": (c["max_bid"] if c["listing_type"] == "Auction"
                                          else None),
                      "dropped_reason": None, "dropped_at": None, "dropped_price": None}]})
@@ -970,8 +999,11 @@ def partial_problems(summary: dict) -> list[str]:
         return []
     out = []
     if errors:
-        out.append(f"{len(errors)} of {summary.get('books', '?')} searches failed "
-                   f"({'; '.join(errors)[:300]})")
+        searches = [e for e in errors if not e.startswith(slab_post.NOT_PUSHED)]
+        if searches:
+            out.append(f"{len(searches)} of {summary.get('books', '?')} searches failed "
+                       f"({'; '.join(searches)[:300]})")
+        out += [e for e in errors if e.startswith(slab_post.NOT_PUSHED)]
     for key, label in (("fetch_failed", "getItem failed"),
                        ("fmv_failed", "comic-fmv failed (error or advisory)"),
                        ("unpriced", "unpriced"), ("grade_mismatch", "grade mismatch")):
@@ -1001,7 +1033,8 @@ def _fail(msg: str, *, dry_run: bool, code: int) -> None:
     print(msg, file=sys.stderr)
     if not dry_run:
         ping_heartbeat(_server_base(), False, msg, path=HEARTBEAT_PATH)
-        notify_failure(f"Slab alerts scan {'failed' if code == 1 else 'ran partial'}. {msg}")
+        if os.environ.get("SLAB_ALERT_DELIVERY", "").strip().lower() != "project":
+            notify_failure(f"Slab alerts scan {'failed' if code == 1 else 'ran partial'}. {msg}")
     sys.exit(code)
 
 

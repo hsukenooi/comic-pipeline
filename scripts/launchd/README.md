@@ -156,6 +156,30 @@ scripts/launchd/install.sh com.comics.ebay-purchases-pull
 
 Logs: `~/.comics-server/ebay-purchases-pull.log` and `.error.log`.
 
+## Slab Deals in the Comics Project (BUI-1680)
+
+`SLAB_ALERT_DELIVERY` in `com.comics.slab-alerts.plist` says where `ebay-slab-alerts`
+sends its deals. The default is `telegram`.
+
+- `both` also pushes one post per scan, `slab-deals/<date>_<time>.md`, to the
+  `ticket-nightly-reports` branch of claude-config. The push opens a thread in the
+  Comics project. A scan with no deals pushes nothing.
+- `project` pushes the post and sends nothing to Telegram, failures included. The
+  failure watch reports a failed scan from its exit code and heartbeat.
+
+Hsu Ken answers the post in words. A session on the Mac Mini then runs one of these,
+with the item ID from the post's eBay link and the max bid from its bold line. `snipe`
+places a real bid, so run it only when he said so for that item:
+
+```
+ebay-slab-decide snipe <item id> --max-bid <dollars>
+ebay-slab-decide bought <item id>
+ebay-slab-decide skip <item id>
+```
+
+It shares its checks, state file, and one-add-per-item rule with `ebay-slab-buttons`.
+Exit 3 means the snipe was not added or is uncertain, and the text says which.
+
 ## com.comics.slab-buttons.plist (BUI-1562)
 
 Runs `ebay-slab-buttons` every five minutes. It reads the Snipe and Skip
