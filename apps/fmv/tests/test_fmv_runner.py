@@ -4036,6 +4036,108 @@ class TestTitleNormalizationHelpers:
         assert no_issue["title"] == "The Amazing Spider-Man #50"  # untouched
 
 
+class TestUsualRecord:
+    """BUI-1687: a cover-name title is priced under the series' usual record."""
+
+    @pytest.mark.parametrize("title,issue,year,usual", [
+        ("INVINCIBLE IRON MAN", "55", 1973, "Iron Man"),
+        ("Invincible Iron Man", "1", 1968, "Iron Man"),
+        ("Invincible Iron Man", "332", 1996, "Iron Man"),
+        ("Mighty Thor", "165", 1969, "Thor"),
+        ("Hulk", "181", 1974, "Incredible Hulk"),
+        ("Uncanny X-Men", "97", 1976, "X-Men"),
+        ("Uncanny X-Men", "66", 1970, "X-Men"),
+        ("X-Men", "201", 1986, "Uncanny X-Men"),
+        # Another volume with the same name and issue number.
+        ("Invincible Iron Man", "1", 2008, None),
+        ("Invincible Iron Man", "7", 2015, None),
+        ("Mighty Thor", "700", 2017, None),
+        ("Mighty Thor", "5", 2016, None),
+        ("Hulk", "10", 1978, None),
+        ("Hulk", "1", 2008, None),
+        ("X-Men", "142", 2003, None),
+        ("X-Men", "5", 1992, None),
+        ("Uncanny X-Men", "201", 1986, None),
+        ("Uncanny X-Men", "1", 2013, None),
+        # A year that does not fit the issue: the series start, or a reprint's.
+        ("Invincible Iron Man", "55", 1968, None),
+        ("Invincible Iron Man", "55", 1992, None),
+        ("Invincible Iron Man", "55", None, None),
+        ("Invincible Iron Man", "55A", 1973, None),
+        ("Invincible Iron Man Epic", "55", 1973, None),
+    ])
+    def test_only_the_same_run_is_renamed(self, title, issue, year, usual):
+        assert fmv_runner._usual_series_name(title, issue, year) == usual
+
+    def use(self, book, stored=(), cover=()):
+        """`stored` and `cover` are the years on file under each name."""
+        def get(url, params, **kw):
+            rows = stored if params["title"] == "Iron Man" else cover
+            return None if rows is None else [
+                {"title": params["title"], "issue": "55",
+                 **(r if isinstance(r, dict) else {"year": r})} for r in rows]
+        with patch("fmv_runner._get_json_or_warn", side_effect=get) as mock:
+            fmv_runner._use_usual_record(book, "http://x")
+        return book, mock
+
+    def test_a_book_filed_only_under_the_cover_name_is_not_split(self):
+        book, _ = self.use({"title": "Invincible Iron Man", "issue": "55",
+                            "publication_year": 1972}, [2002], [1973])
+        assert (book["title"], book["year"]) == ("Invincible Iron Man", 1973)
+
+    @pytest.mark.parametrize("stored,cover", [
+        ([1973], [{"year": None, "fmv_provenance": "hand"}]), (None, []), ([1973], None)])
+    def test_a_hand_price_or_a_failed_lookup_leaves_the_book_alone(self, stored, cover):
+        book, _ = self.use({"title": "Invincible Iron Man", "issue": "55",
+                            "publication_year": 1973}, stored, cover)
+        assert book == {"title": "Invincible Iron Man", "issue": "55"}
+
+    def test_a_yearless_duplicate_does_not_hold_the_book(self):
+        """The live case: comic 1277 (no year) beside comic 745 (1973)."""
+        book, _ = self.use({"title": "INVINCIBLE IRON MAN", "issue": "55",
+                            "publication_year": 1973}, [1973], [None])
+        assert (book["title"], book["year"]) == ("Iron Man", 1973)
+
+    def test_the_publication_year_fills_a_missing_year(self):
+        book, _ = self.use({"title": "INVINCIBLE IRON MAN", "issue": "55",
+                            "publication_year": 1973}, [1973, 2002])
+        assert book == {"title": "Iron Man", "issue": "55", "year": 1973}
+
+    @pytest.mark.parametrize("stored,year", [
+        ([1973, 2002], 1973), ([1972, 1973], 1972), ([2002], 1972), ([None], 1972), ([], 1972),
+        ([1971, 1973], 1972)])
+    def test_a_stored_year_one_off_wins(self, stored, year):
+        book, _ = self.use({"title": "Invincible Iron Man", "issue": "55", "year": 1972}, stored)
+        assert book["year"] == year
+
+    def test_any_other_book_is_untouched_and_costs_no_lookup(self):
+        book, get = self.use({"title": "Iron Man", "issue": "55", "publication_year": 1973})
+        assert book == {"title": "Iron Man", "issue": "55"}
+        get.assert_not_called()
+
+    def test_a_confirmed_year_outranks_the_publication_year(self):
+        book, _ = self.use({"title": "Invincible Iron Man", "issue": "1", "year": 2008,
+                            "publication_year": 1968})
+        assert (book["title"], book["year"]) == ("Invincible Iron Man", 2008)
+
+    def test_a_run_prices_the_listing_under_the_usual_record(self, tmp_path, server_url):
+        batch = tmp_path / "batch.json"
+        batch.write_text(json.dumps([{"item_id": "206781407407", "issue": "55", "grade": 4.0,
+                                      "title": "THE INVINCIBLE IRON MAN", "publication_year": 1973}]))
+        fetched = [{"input": {"_req_id": 0, "title": "Iron Man", "issue": "55", "year": 1973,
+                              "grade": 4.0, "item_id": "206781407407"},
+                    "comps": [], "queries_used": [{"tier": "base", "nkw": 0}]}]
+        with patch("fmv_runner._get_json_or_warn", return_value=[]), \
+             patch("fmv_runner._fetch_comps", return_value=fetched) as fetch, \
+             patch("fmv_runner._upsert_fmv", return_value={"id": 745}) as upsert:
+            fmv_runner.run(batch_path=str(batch), out_path=str(tmp_path / "out.json"),
+                           max_age_days=7, force=False, quiet=True, server_url=server_url)
+        sent = fetch.call_args_list[0].args[0][0]
+        assert (sent["title"], sent["year"]) == ("Iron Man", 1973)
+        saved = upsert.call_args_list[0].args[1]
+        assert (saved["title"], saved["issue"], saved["year"]) == ("Iron Man", "55", 1973)
+
+
 class TestRunNormalizesTitlesAtHandoff:
     def test_run_normalizes_titles_before_fetch_comps(self, tmp_path, server_url):
         """The batch read from disk (the buy→FMV handoff) must be normalized

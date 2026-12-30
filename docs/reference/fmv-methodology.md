@@ -91,6 +91,8 @@ flowchart TD
 
 Vintage books with a renamed masthead also get one probe under the other name. The deeper pool wins.
 
+A cover name is filed under the series' usual record (BUI-1687): "Invincible Iron Man" #55 (1973) is priced as "Iron Man" #55. This covers Iron Man, Thor, Incredible Hulk, and X-Men / Uncanny X-Men. The issue number and year must both fit the original run, so a later series with the same name keeps its own record. A book with a hand-set price, or one filed only under the cover name, stays where it is.
+
 ### Filtering
 
 Every comp passes these gates before it can enter a pool:

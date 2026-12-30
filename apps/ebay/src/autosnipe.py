@@ -255,7 +255,7 @@ SKIP_MESSAGES = {
     "owned": ("You already own it", NOTHING),
     "maybe_owned": ("You may already own it", "check your collection"),
     "collection_stale": ("Your collection data is out of date", "sync it, then check this book"),
-    "needs_manual": ("Sales are too thin or mixed to price it", "price it by hand"),
+    "needs_manual": ("Sales are too thin or mixed to price it", BUY),
     "no_price": ("No price could be worked out", BUY),
     "over_max": (lambda p, now: f"Bidding is at {money(now)}, max bid is {money(p['max_bid'])}", NOTHING),
     "spend_cap": (lambda p, now: f"Over the {money(p['cap'])} nightly spend limit", "snipe it by hand if you want it"),
@@ -285,6 +285,78 @@ SKIP_MESSAGES.update({
 UNREAD_CODES = {"unclear_book", "not_comic", "lot"}
 COMIC_CATEGORY = "259104"  # Comics & Graphic Novels
 UNKNOWN_SKIP = ("Skipped for an unlisted reason", "check the listing")
+
+
+# A refused price is reported with its research, not as a bare question (BUI-1687).
+UNPRICED_CODES = {"needs_manual", "no_price"}
+SALES_SHOWN = 3
+
+
+def ends_text(end):
+    return f"ends {end.astimezone(SGT):%a %b %-d, %-I:%M %p} Singapore time"
+
+
+def closest_sales(rows, grade, certifier=None):
+    """(the stored sales nearest `grade`, how many state a grade), newest first
+    within a grade. One listing can be stored by two providers, so it counts once."""
+    seen = {}
+    for r in rows:
+        if r.get("grade") is None or not r.get("price"):
+            continue
+        if certifier and r.get("certifier") != certifier:
+            continue
+        seen.setdefault(str(r.get("product_id")), r)
+    sales = sorted(seen.values(), key=lambda r: str(r.get("observed_at") or ""), reverse=True)
+    if grade is not None:
+        sales.sort(key=lambda r: abs(float(r["grade"]) - grade))
+    return sales[:SALES_SHOWN], len(sales)
+
+
+def research_text(book, link):
+    """What is known about a book with no price: bid, end, grade, sales, and the
+    suggested max or why there is none. `link(text, url)` formats a sale."""
+    info = book.research
+    out = [", ".join(x for x in (
+        f"Bidding is at {money(book.price)}" if book.price is not None else "",
+        ends_text(book.end) if book.end else "") if x)]
+    if book.photo_grade is not None:
+        out.append(f"Photo grade {float(book.photo_grade):.1f}"
+                   f" ({book.grade_confidence or 'unknown'} confidence)")
+    elif book.grade:
+        out.append(f"{'Slab' if book.listing.get('certifier') else 'Seller'} grade {book.grade}")
+    what = f"stored sales{info['of']}"
+    if info["sales"] is None:
+        out.append(f"The {what} could not be read")
+    elif not info["sales"]:
+        out.append(f"No {what} with a stated grade")
+    else:
+        shown = []
+        for r in info["sales"]:
+            iid = str(r.get("product_id") or "")
+            price = money(r["price"])
+            if iid.isdecimal():
+                price = link(price, f"https://www.ebay.com/itm/{iid}")
+            date = f" ({r['sold_date']})" if r.get("sold_date") else ""
+            shown.append(f"{price} at {float(r['grade']):g}{date}")
+        out.append(f"Closest of {info['count']} {what}: {'; '.join(shown)}")
+    out.append(f"Suggested max {money(info['max'])}: {info['why']}" if info["max"]
+               else f"No suggested max: {info['why']}")
+    return ". ".join(x.rstrip(".") for x in out if x)
+
+
+def skip_line(book, link=lambda text, url: text):
+    """(the full report text of a skipped book, next step)."""
+    reason, step = plain_skip(book)
+    if not book.research:
+        return reason, step
+    cap = book.research["max"]
+    if cap and book.price is not None and book.price >= cap:
+        step = NOTHING
+    elif cap:
+        step = f"say snipe at {money(cap)}, or drop it"
+    else:
+        step = "leave it, or " + BUY
+    return f"{reason}. {research_text(book, link)}", step
 
 
 def plain_skip(book):
@@ -321,6 +393,20 @@ def fmv_problem(r):
     if not r.get("max_bid") or not r.get("comic_id"):
         return "no_price", "FMV – no max bid computed"
     return None
+
+
+def no_max_reason(r):
+    """Why one comic-fmv row carries no suggested max, in plain words."""
+    source = str(r.get("source") or "")
+    if source == "ledger-advisory":
+        return "the live sales lookup failed tonight"
+    if source.startswith("skipped_"):
+        return "the comics server could not price it tonight"
+    evidence = (r.get("proposal") or {}).get("evidence")
+    if evidence:
+        return evidence
+    return ("the sales are too thin or mixed" if r.get("flag_reason")
+            else "the pricer returned no max bid")
 
 
 def same_book(a, b):
@@ -392,10 +478,15 @@ def snipe_books(title, *, mark_annual=False):
     return [(series, str(n), ident.year) for n in issues if series and n]
 
 
+def publication_year(item):
+    """eBay's Publication Year as a number, or None."""
+    found = re.search(r"(?:19|20)\d\d", str((item.get("item_specifics") or {}).get("Publication Year", "")))
+    return int(found.group()) if found else None
+
+
 def lot_year(item, title):
     """(year, ok). Not ok when the title and eBay's Publication Year disagree."""
-    found = re.search(r"(?:19|20)\d\d", str((item.get("item_specifics") or {}).get("Publication Year", "")))
-    published = int(found.group()) if found else None
+    published = publication_year(item)
     years = {int(y) for y in YEAR.findall(title)}
     cover = item.get("cover_year")
     if len(years) > 1:
@@ -544,6 +635,7 @@ class Book:
     lot: list = field(default_factory=list)    # a lot's issue numbers
     owned: list = field(default_factory=list)  # the lot issues already owned
     watch_price: str | None = None  # set for a watched Buy It Now item (BUI-1560)
+    research: dict | None = None  # what is known about a book with no price (BUI-1687)
 
     def drop(self, code, text, **params):
         self.skip_code, self.skip, self.skip_params = code, text, params
@@ -570,6 +662,7 @@ class Book:
                 "skip": self.skip, "skip_code": self.skip_code,
                 "skip_params": self.skip_params,
                 "status": self.status,
+                **({"research": self.research} if self.research else {}),
                 **({"lot": self.lot, "owned": self.owned} if self.lot else {})}
 
 
@@ -634,8 +727,10 @@ def last_error_line(stderr):
 # ---------- the pipeline ----------
 
 class Autosnipe:
-    def __init__(self, cfg, *, run=run_cmd, fetch=None, now=None, workdir=None, pricer=None):
+    def __init__(self, cfg, *, run=run_cmd, fetch=None, now=None, workdir=None, pricer=None,
+                 get=None):
         self.cfg = cfg
+        self.get = get or self.server_get
         self.started = time.monotonic()
         self.pricer = pricer  # None: built when the run reaches it
         self.run = run
@@ -664,6 +759,10 @@ class Autosnipe:
     # helpers
     def live(self):
         return [b for b in self.books if not b.skip]
+
+    def server_get(self, path):
+        from slab_alerts import _get
+        return _get(self.cfg["COMICS_SERVER_URL"].rstrip("/"), path)
 
     def call(self, argv, what, **kw):
         rc, out, err = self.run(argv, env=self.env, **kw)
@@ -1055,6 +1154,10 @@ class Autosnipe:
         row = {"item_id": key, "title": b.series, "issue": issue, "grade": b.grade}
         if b.year:
             row["year"] = b.year
+        elif published := publication_year(it):
+            # Not confirmed by the title, so comic-fmv uses it only to file a
+            # cover name ("Invincible Iron Man") under the usual record (BUI-1687).
+            row["publication_year"] = published
         pub = (it.get("item_specifics") or {}).get("Publisher")
         if pub:
             row["publisher"] = pub
@@ -1108,6 +1211,38 @@ class Autosnipe:
                                  "max_bid": b.fmv["max_bid"], "flag_reason": None})
         # A "rows" object: build-batch rejects a lone JSON line, a night with one book.
         self.write("fmv_brief.json", {"rows": [*brief.values(), *lot_rows]})
+
+    def research_unpriced(self):
+        """Attach the sales and the suggested max to each book with no price.
+
+        Reads only the comics server's stored sales: no paid lookup. Never raises.
+        """
+        for b in self.books:
+            if b.skip_code not in UNPRICED_CODES:
+                continue
+            issue, row = None, b.fmv
+            if b.lot:
+                issue, row = next(((n, r) for n, r in (b.fmv.get("books") or {}).items()
+                                   if fmv_problem(r)), (None, {}))
+            of = f" of #{issue}" if issue else ""
+            info = {"of": of, "sales": None, "count": 0, "max": None, "why": no_max_reason(row)}
+            proposal = row.get("proposal") or {}
+            if proposal.get("max_bid") and row.get("flag_reason"):
+                if b.lot:  # a cap for one book is not a cap for the lot
+                    info["why"] = f"only #{issue} has a rough cap, {money(proposal['max_bid'])}"
+                else:
+                    info["max"] = float(proposal["max_bid"])
+                    info["why"] = proposal.get("evidence") or "the pricer's rough cap"
+            try:
+                if row.get("comic_id"):
+                    certifier = b.listing.get("certifier")
+                    pool = "slab" if certifier else "raw"
+                    rows = self.get(f"/api/comics/comps?comic_id={int(row['comic_id'])}"
+                                    f"&pool={pool}&limit=500")
+                    info["sales"], info["count"] = closest_sales(rows, grade_value(b.grade), certifier)
+            except Exception as e:  # noqa: BLE001 -- the line still says what is known
+                self.notes.append(f"stored sales not read for {b.item_id}: {type(e).__name__}: {e}")
+            b.research = info
 
     def price_lot(self, b, brief):
         books = {n: brief.get(f"lot:{b.item_id}:{n}") or {} for n in b.lot if n not in b.owned}
@@ -1290,6 +1425,7 @@ class Autosnipe:
         self.check_collection()
         self.grade()
         self.price()
+        self.research_unpriced()
         self.apply_spend_cap()
         self.add_snipes()
         self.record_outcomes()
@@ -1413,7 +1549,7 @@ def format_message(snipe, error=None, *, news=None, quiet_ok=False):
     if news:
         lines.append(f"\n<b>Needs You ({len(news)})</b>")
         for b in news:
-            reason, step = plain_skip(b)
+            reason, step = skip_line(b)
             lines.append(f"• {link(b)} – {e(reason)}. Next: {e(step)}.")
     if pilot:
         lines += ["", *pilot]
@@ -1427,19 +1563,21 @@ def report_lines(snipe, news):
     """[{key, line}] in Markdown for the Comics morning report (BUI-1680): the
     snipes that landed, the skips that need him, the pilot, and the alerts. It goes
     in the JSON summary, which claude-config's comics-items step reads."""
+    def md(text, url):
+        text = " ".join(str(text).split()).replace("[", "(").replace("]", ")")
+        return f"[{text}]({url})"
+
     def link(b):
-        name = " ".join(str(b.name).split()).replace("[", "(").replace("]", ")")
-        return f"[{name}](https://www.ebay.com/itm/{b.item_id})"
+        return md(b.name, f"https://www.ebay.com/itm/{b.item_id}")
 
     out = []
     for b in snipe.sniped():
-        ends = (f", ends {b.end.astimezone(SGT):%a %b %-d, %-I:%M %p} Singapore time"
-                if b.end else "")
+        ends = f", {ends_text(b.end)}" if b.end else ""
         own = f", you own {issue_list(b.owned)}" if b.owned else ""
         out.append({"key": f"sniped:{b.item_id}", "line":
                     f"{link(b)} – sniped, max bid {money(b.fmv.get('max_bid'))}{ends}{own}."})
     for b in news:
-        reason, step = plain_skip(b)
+        reason, step = skip_line(b, md)
         if step != NOTHING:  # a book with nothing to do does not need him
             out.append({"key": f"watch:{b.item_id}", "line":
                         f"{link(b)} – not sniped: {reason}. Next: {step}."})

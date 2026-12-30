@@ -52,6 +52,14 @@ class Fake:
     def fetch(self, ids):
         return {i: self.listings[i] for i in ids if i in self.listings}
 
+    def get(self, path):
+        self.gets = [*getattr(self, "gets", []), path]
+        if isinstance(self.comps, Exception):
+            raise self.comps
+        return self.comps
+
+    comps: object = ()
+
     def __call__(self, argv, cwd=None, env=None, timeout=None):
         self.calls.append(argv)
         key = " ".join(argv[:2])
@@ -113,7 +121,7 @@ def make(fake, tmp_path, **cfg):
     cfg.setdefault("AUTOSNIPE_GRADE_CACHE", tmp_path / "grades.json")
     cfg.setdefault("AUTOSNIPE_SKIP_STATE", tmp_path / "skips.json")
     conf = dict(autosnipe.DEFAULTS, **{k: str(v) for k, v in cfg.items()})
-    return Autosnipe(conf, run=fake, fetch=fake.fetch, now=NOW, workdir=tmp_path)
+    return Autosnipe(conf, run=fake, fetch=fake.fetch, now=NOW, workdir=tmp_path, get=fake.get)
 
 
 def watch(*ids, hours=48):
@@ -1109,3 +1117,94 @@ def test_report_lines_are_markdown_in_singapore_time_and_skip_what_needs_nothing
     assert "not sniped: Lot of 5 books. Next: price it with /comic:buy." in needs["line"]
     by_id(s)["2"].skip_code = "owned"
     assert [r["key"] for r in autosnipe.report_lines(s, [by_id(s)["2"]])] == ["sniped:1"]
+
+
+# BUI-1687: a book the pricer refuses comes with its research.
+IRON_MAN = {"cover_year": None, "item_specifics": {"Publisher": "Marvel", "Publication Year": "1973"}}
+
+
+def sale(iid, price, grade, sold="Jul 12, 2026", **extra):
+    return {"product_id": iid, "price": price, "grade": grade, "sold_date": sold,
+            "certifier": "none", **extra}
+
+
+def refused(tmp_path, *, proposal=None, comps=(), price=56.0, **fmv):
+    fake = Fake(watch("1"), {"1": listing("1", "THE INVINCIBLE IRON MAN #55", grade="4.0",
+                                          price=price, **IRON_MAN)},
+                fmv={"1": {"max_bid": None, "flag_reason": "one_sided", "comic_id": 745,
+                           "proposal": proposal, **fmv}})
+    fake.comps = comps
+    s = make(fake, tmp_path, AUTOSNIPE_GRADE_OVER=1000)
+    s.execute()
+    lines = autosnipe.report_lines(s, [b for b in s.books if b.skip])
+    return fake, s, lines[0]["line"] if lines else None
+
+
+def test_the_unconfirmed_publication_year_goes_only_to_the_pricer(tmp_path):
+    fake, s, _ = refused(tmp_path)
+    row = json.loads((tmp_path / "fmv_in.json").read_text())[0]
+    assert row["publication_year"] == 1973 and "year" not in row
+    assert "year" not in json.loads((tmp_path / "items.json").read_text())["items"][0]
+    assert by_id(s)["1"].year is None
+
+
+def test_a_refused_book_is_reported_with_its_research(tmp_path):
+    fake, s, line = refused(
+        tmp_path, proposal={"path": "ceiling_cap", "max_bid": 165, "evidence": "0.70 x $238"},
+        comps=[sale("9001", 6.52, 9.0), sale("9002", 238.35, 4.5), sale("9002", 238.35, 4.5),
+               sale("9003", 110, 3.0), sale("9004", 129, 3.5), sale("9005", 99, None)])
+    assert "comic_id=745" in fake.gets[0] and "pool=raw" in fake.gets[0]
+    end = by_id(s)["1"].end.astimezone(autosnipe.SGT)
+    assert f"Bidding is at $56, ends {end:%a %b %-d, %-I:%M %p} Singapore time. Seller grade 4.0. " in line
+    assert ("Closest of 4 stored sales: [$238](https://www.ebay.com/itm/9002) at 4.5 (Jul 12, 2026); "
+            "[$129](https://www.ebay.com/itm/9004) at 3.5") in line
+    assert "$7" not in line
+    assert line.endswith("Suggested max $165: 0.70 x $238. Next: say snipe at $165, or drop it.")
+    assert "Suggested max $165" in format_message(s)
+
+
+def test_a_photo_grade_is_reported_with_its_confidence(tmp_path):
+    _, s, _ = refused(tmp_path)
+    b = by_id(s)["1"]
+    b.photo_grade, b.grade_confidence = 4, "medium-low"
+    assert "Photo grade 4.0 (medium-low confidence)" in autosnipe.skip_line(b)[0]
+
+
+@pytest.mark.parametrize("fmv,why", [
+    ({"proposal": {"path": "skip", "max_bid": None, "evidence": "only one sale at 4.0"}},
+     "only one sale at 4.0"),
+    ({}, "the sales are too thin or mixed"),
+    ({"flag_reason": None, "source": "ledger-advisory"}, "the live sales lookup failed tonight"),
+    ({"flag_reason": None, "source": "skipped_lookup_error", "comic_id": None},
+     "the comics server could not price it tonight"),
+])
+def test_no_suggested_max_says_why(tmp_path, fmv, why):
+    _, _, line = refused(tmp_path, **fmv)
+    assert f"No suggested max: {why}. Next: leave it, or price it with /comic:buy." in line
+
+
+def test_bidding_past_the_suggested_max_needs_nothing(tmp_path):
+    _, s, line = refused(tmp_path, price=170.0,
+                         proposal={"path": "ceiling_cap", "max_bid": 165, "evidence": "x"})
+    assert by_id(s)["1"].skip_code == "needs_manual" and line is None
+
+
+def test_unreadable_sales_do_not_stop_the_run(tmp_path):
+    _, s, line = refused(tmp_path, comps=RuntimeError("down"))
+    assert "The stored sales could not be read." in line
+    assert any("stored sales not read for 1" in n for n in s.notes)
+
+
+def test_a_slab_is_compared_with_its_own_certifier():
+    rows = [sale("1", 500, 9.0, certifier="cbcs"), sale("2", 600, 9.2, certifier="cgc")]
+    assert [r["product_id"] for r in autosnipe.closest_sales(rows, 9.0, "cgc")[0]] == ["2"]
+
+
+def test_a_cap_for_one_book_is_not_offered_for_the_lot(tmp_path):
+    fake = Fake(watch("1"), {"1": lot_listing("1", "Iron Man #1-4 Lot of 4 VF 1985")},
+                fmv={"lot:1:3": {"max_bid": 20, "flag_reason": "one_sided",
+                                 "proposal": {"path": "ceiling_cap", "max_bid": 20, "evidence": "x"}}})
+    s = make(fake, tmp_path)
+    s.execute()
+    line = autosnipe.report_lines(s, s.books)[-1]["line"]
+    assert "No suggested max: only #3 has a rough cap, $20." in line

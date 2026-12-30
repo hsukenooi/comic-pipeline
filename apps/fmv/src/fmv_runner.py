@@ -168,6 +168,92 @@ def _normalize_book_title(book: dict) -> None:
     book["title"] = _strip_embedded_issue(_strip_leading_article(title), issue)
 
 
+# BUI-1687: the name on the cover is not always the name the comics server files
+# the book under, so one book got two records and each held part of its sales.
+# (cover name, usual record name, first issue, its cover year, last issue, its
+# cover year). A book is renamed only when its issue AND its year fit the run:
+# the year must be within COVER_NAME_YEAR_SLACK of a straight line between the
+# ends. That keeps a later series with the same name (Invincible Iron Man 2008,
+# Mighty Thor 2016, X-Men 1991, Hulk 2008) under its own record.
+_COVER_NAME_RUNS = (
+    ("invincible iron man", "Iron Man", 1, 1968, 332, 1996),
+    ("mighty thor", "Thor", 126, 1966, 502, 1996),
+    ("hulk", "Incredible Hulk", 102, 1968, 474, 1999),
+    ("uncanny x-men", "X-Men", 1, 1963, 93, 1975),
+    ("uncanny x-men", "X-Men", 94, 1975, 141, 1981),
+    ("x-men", "Uncanny X-Men", 142, 1981, 350, 1997),
+)
+COVER_NAME_YEAR_SLACK = 2
+
+
+def _usual_series_name(title: str, issue, year: int | None) -> str | None:
+    """The usual record name for a cover-name title, or None to leave it alone."""
+    number = str(issue).strip()
+    if year is None or not number.isdecimal():
+        return None
+    name, n = " ".join(title.lower().split()), int(number)
+    for cover, usual, n1, y1, n2, y2 in _COVER_NAME_RUNS:
+        if name == cover and n1 <= n <= n2:
+            expected = y1 + (y2 - y1) * (n - n1) / (n2 - n1)
+            if abs(year - expected) <= COVER_NAME_YEAR_SLACK:
+                return usual
+    return None
+
+
+def _stored_records(server_url: str, title: str, issue: str, certifier: str) -> list[dict] | None:
+    """The comics server's rows for one exact title and issue, or None if unread."""
+    rows = _get_json_or_warn(
+        f"{server_url}/api/comics",
+        params={"title": title, "issue": issue,
+                **({"certifier": certifier} if certifier != _RAW_CERTIFIER else {})},
+        warn=f"usual-record lookup failed ({title} #{issue})", default=None)
+    if not isinstance(rows, list):
+        return None
+    return [r for r in rows if isinstance(r, dict)
+            and str(r.get("title") or "").lower() == title.lower()
+            and str(r.get("issue")) == issue]
+
+
+def _use_usual_record(book: dict, server_url: str) -> None:
+    """Rename a cover-name title to the series' usual record, in place (BUI-1687).
+
+    Runs after the title and year are normalized. `publication_year` is eBay's
+    unconfirmed Publication Year. It is used only when the book has no `year`,
+    and only once it fits the run.
+
+    The title stays as it is when the server cannot be read, when the cover-name
+    record holds a hand-set price (the rename would step around its protection),
+    or when only the cover-name record exists (a rename would split the book). A
+    listing's year can be one off the stored one, which would also add a record,
+    so the stored year wins when exactly one is within a year.
+    """
+    stated = _coerce_year(book.pop("publication_year", None))
+    cover = book.get("title")
+    if not isinstance(cover, str) or not cover:
+        return
+    year = _coerce_year(book.get("year")) if book.get("year") else stated
+    usual = _usual_series_name(cover, book.get("issue"), year)
+    if usual is None or year is None:
+        return
+    issue, certifier = str(book["issue"]).strip(), _book_certifier(book)
+    under_usual = _stored_records(server_url, usual, issue, certifier)
+    under_cover = _stored_records(server_url, cover, issue, certifier)
+    if (under_usual is None or under_cover is None
+            or any(_row_is_hand_priced(r) for r in under_cover)):
+        return
+
+    def near(rows: list[dict]) -> set[int]:
+        years = {_coerce_year(r.get("year")) for r in rows}
+        return {y for y in years if y is not None and abs(y - year) <= 1}
+
+    stored = near(under_usual)
+    if stored or not near(under_cover):
+        book["title"] = usual
+    else:
+        stored = near(under_cover)
+    book["year"] = stored.pop() if year not in stored and len(stored) == 1 else year
+
+
 # BUI-1225: a `title` that is a full eBay listing title ("X-Men # 97 - 1st
 # Lilandra Fine/VF Cond") returns zero comps and used to still write a comic
 # stub. Noise = a spaced dash tagline, or a whole-token grade word. Grade
@@ -443,6 +529,7 @@ def run(*, batch_path: str | None, out_path: str | None,
     for book in books:
         _normalize_book_title(book)
         _normalize_book_year(book)
+        _use_usual_record(book, server_url)  # BUI-1687
 
     # 0. BUI-930 (plan U7, R29): the deploy-order gate. ONE read decides
     #    whether this comics server can describe a price's certifier at all;
