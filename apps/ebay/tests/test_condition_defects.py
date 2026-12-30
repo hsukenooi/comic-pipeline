@@ -348,9 +348,9 @@ class TestReturnShape:
         drop reason is byte-identical across two listings with the same
         defects written in a different order."""
         first = detect_condition_defects(
-            "piece missing, spine tape, loose staple, rust, moisture damage")[0]
+            "heavy spine roll, piece missing, spine tape, loose staple, rust, moisture damage")[0]
         second = detect_condition_defects(
-            "moisture damage, rust, loose staple, spine tape, piece missing")[0]
+            "moisture damage, rust, loose staple, spine tape, piece missing, heavy spine roll")[0]
         assert first == second == DEFECT_CODES
 
     def test_duplicate_phrases_are_deduplicated(self):
@@ -927,3 +927,29 @@ class TestGradeFloorSeam:
         parsed = ebay_fetch.parse_item(_browse_item(title=title, conditionDescription=None))
         assert parsed["grade"] is None
         assert parsed["condition_defects"] == []
+
+
+class TestSpineRoll:
+    @pytest.mark.parametrize("text", [
+        "Would be a VF but it is wrecked by a serious roll at the spine side",
+        "heavy spine roll", "Severe spine-roll, staples tight", "bad left spine roll",
+        "moderate to heavy spine roll", "lots of spine roll", "major roll to the spine",
+        "spine has a pronounced roll", "spine is badly rolled", "badly rolled spine",
+        "spine roll is severe at the bottom", "Spine roll: heavy spine rolling",
+        "ruined by spine roll", "would grade VF if not for the heavy spine roll",
+        "not graded higher due to a bad spine roll",
+    ])
+    def test_a_serious_roll_fires(self, text):
+        assert detect_condition_defects(text)[0] == ("spine_roll",)
+
+    @pytest.mark.parametrize("text", [
+        "slight spine roll", "minor spine roll", "moderate spine roll", "spine roll",
+        "Heavy wear with spine roll", "heavy creasing and slight spine roll",
+        "spine roll heavy creasing", "no heavy spine roll", "not a bad spine roll",
+        "free of serious spine roll", "not marred by a heavy spine roll",
+        "No tears, heavy spine roll or stains", "serious spine roll: none",
+        "Serious rock and roll comic", "heavy spine wear", "big roll of comics",
+        "Defects such as heavy spine roll will be noted in the listing.",
+    ])
+    def test_a_slight_or_absent_roll_does_not(self, text):
+        assert detect_condition_defects(text)[0] == ()

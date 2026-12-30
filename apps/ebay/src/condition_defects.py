@@ -14,6 +14,8 @@ or **missing pieces** either, and adds a **grade floor** — any book graded
 definition still allows minor tape and a 1/4" missing piece), so they are
 codes here, and the floor is :func:`below_grade_floor`.
 
+2026-12-30 adds a **serious spine roll**. A slight or moderate one stays in.
+
 The codes this module emits:
 
 - ``moisture`` — water/moisture damage ("water damage", "water stain", "water
@@ -26,6 +28,9 @@ The codes this module emits:
   stamp, a missing page, centerfold or cover. **Edge chipping does not
   count** ("minor spine chipping", "chipped edges"): Hsu Ken's call,
   2026-12-10. Bare "missing" never fires ("The Missing Link").
+- ``spine_roll`` — a spine roll the seller calls serious ("heavy spine roll",
+  "wrecked by a serious roll at the spine side", "badly rolled spine"). A roll
+  with no severity word, or a slight, minor, or moderate one, is graded by eye.
 
 Plus ``grade_floor``, which no text pattern emits: callers add it with
 :func:`grade_floor_finding` when the seller's stated grade is 3.5 or lower.
@@ -87,13 +92,14 @@ RUST = "rust"
 LOOSE_STAPLE = "loose_staple"
 TAPE = "tape"
 MISSING_PIECE = "missing_piece"
+SPINE_ROLL = "spine_roll"
 #: Not a text code: a finding a caller adds when the stated grade is at or
 #: below :data:`GRADE_FLOOR` (BUI-1496). See :func:`grade_floor_finding`.
 GRADE_FLOOR_CODE = "grade_floor"
 
 #: Emission order for codes, so a caller's output is stable regardless of
 #: where in the text each hit happened to appear.
-DEFECT_CODES = (MOISTURE, RUST, LOOSE_STAPLE, TAPE, MISSING_PIECE)
+DEFECT_CODES = (MOISTURE, RUST, LOOSE_STAPLE, TAPE, MISSING_PIECE, SPINE_ROLL)
 
 #: Short human phrases for printing a drop reason.
 DEFECT_LABELS = {
@@ -102,6 +108,7 @@ DEFECT_LABELS = {
     LOOSE_STAPLE: "loose/detached staple",
     TAPE: "tape",
     MISSING_PIECE: "missing piece",
+    SPINE_ROLL: "serious spine roll",
     GRADE_FLOOR_CODE: "graded 3.5 or lower",
 }
 
@@ -307,6 +314,46 @@ _MISSING_PIECE_RE = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 
+# --- serious spine roll -----------------------------------------------------
+# The severity word has to describe the roll itself, so only the words in
+# _ROLL_FILL may sit between them: "heavy wear with spine roll" stays clean.
+_SEVERE = r"""
+    (?: serious | severe | heavy | bad | major | extreme | significant | pronounced
+      | substantial | considerable | excessive | massive | huge | big | large | strong
+      | terrible | horrible | awful | nasty | ugly | (?:lots?|tons)\s+of )
+"""
+_SEVERELY = r"(?: seriously | severely | heavily | badly | extremely | significantly | terribly )"
+_ROLL_FILL = r"(?:(?:and|to|the|left|right|reverse|visible|noticeable|obvious|overall)[\s-]+){0,2}"
+_SPINE_ROLL = r"spin(?:e|al)[\s-]*roll(?:s|ing|ed)?"
+_SPINE_ROLL_RE = re.compile(
+    r"""
+    \b(?:
+        # "heavy spine roll", "severe left spine roll"
+        """ + _SEVERE + r"[\s-]+" + _ROLL_FILL + _SPINE_ROLL + r"""
+        # "a serious roll at the spine side", "heavy roll to spine"
+      | """ + _SEVERE + r"[\s-]+" + _ROLL_FILL + r"""roll(?:ing)? \s+
+        (?:at|on|along|to|in|of|down|near) \s+ (?:the\s+|its\s+)? spine
+        # "spine has a serious roll", "spine is badly rolled"
+      | spine \s+ (?:(?:has|have|had|with|shows?|is|was|a|an|some|very|quite|really)\s+){0,3}
+        (?: """ + _SEVERE + r"[\s-]+" + _ROLL_FILL + r"roll(?:ing)? | " + _SEVERELY + r"""\s+rolled )
+        # "badly rolled spine", "heavily spine rolled"
+      | """ + _SEVERELY + r"\s+ (?: rolled\s+spine | " + _SPINE_ROLL + r""" )
+        # "spine roll is severe", "spine rolled badly"
+      | """ + _SPINE_ROLL + r""" \s+
+        (?: """ + _SEVERELY + r" | (?:is|was|looks)\s+ (?:(?:very|quite|really|pretty)\s+)?"
+    + _SEVERE + " | " + _SEVERE + r""" (?!\s+\w) )
+        # "wrecked by spine roll"
+      | (?:wrecked|ruined|spoiled|destroyed|marred) \s+ by \s+ (?:a\s+|the\s+)? """ + _SPINE_ROLL + r"""
+    )\b
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+#: A negator before one of these is about the grade, not the roll: "would be
+#: a VF if not for the heavy spine roll", "not higher due to a bad spine roll".
+_ROLL_CAUSE_RE = re.compile(r"\b(?:for|because|due\s+to|given)\b", re.IGNORECASE)
+
+
 # --- negation --------------------------------------------------------------
 _NEGATOR_RE = re.compile(
     r"""
@@ -491,6 +538,16 @@ def _findings(text):
                                  span_start + match.end()):
                 continue
             hits[MISSING_PIECE].append(_phrase(clause, match.start(), match.end()))
+            break
+
+        for match in _SPINE_ROLL_RE.finditer(clause):
+            start, end = span_start + match.start(), span_start + match.end()
+            cut = max((m.end() for m in _ROLL_CAUSE_RE.finditer(text, span_start, start)),
+                      default=0)
+            if (_is_negated(text[cut:], start - cut, end - cut)
+                    or _in_policy_list(text, start) or _in_negated_list(text, start)):
+                continue
+            hits[SPINE_ROLL].append(_phrase(clause, match.start(), match.end()))
             break
 
         for match in _COVER_DETACHED_RE.finditer(clause):

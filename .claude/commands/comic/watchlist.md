@@ -68,7 +68,16 @@ Identify flags non-comics. The watchlist holds novels and other items. Drop any 
 
 ## Watchlist Sniper (BUI-1340, BUI-1558)
 
-Watchlist Sniper (`comic-autosnipe`, `apps/ebay/src/autosnipe.py`) runs this flow unattended from the ~/.claude nightly routine, with every `/comic:buy` gate replaced by a fixed skip rule. Its report, in the 7:30 AM Comics report, lists each new snipe (book, max bid, end time) and, under "Needs You", each skip with a plain reason and the next step. A skip is reported once, and again only when its reason or current bid changes (`~/.local/state/comic-autosnipe/skips.json`, forgotten when the auction ends; a dry run never writes it). A night with nothing new says so in one line, or writes an empty message with `--quiet-ok`. It records only `sniped`, owned and defect `skipped`, `over_cap`, and trading-card `non_comic` outcomes, so a book it skipped for an uncertain reason still shows here. `AUTOSNIPE_DRY_RUN=1` in `~/.config/comic-autosnipe/env` keeps it from adding snipes. It keeps each photo-grade verdict by item ID until the auction ends, so a book is graded once, and it grades at most `AUTOSNIPE_GRADE_MAX` (default 5) new books a run (BUI-1350).
+Watchlist Sniper (`comic-autosnipe`, `apps/ebay/src/autosnipe.py`) runs this flow unattended from the ~/.claude nightly routine, with every `/comic:buy` gate replaced by a fixed skip rule. Its report, in the 7:30 AM Comics report, lists each new snipe (book, max bid, end time) and, under "Needs You", each skip with a plain reason and the next step. A skip is reported once, and again only when its reason or current bid changes (`~/.local/state/comic-autosnipe/skips.json`, forgotten when the auction ends; a dry run never writes it). A night with nothing new says so in one line, or writes an empty message with `--quiet-ok`. It records only `sniped`, owned and defect `skipped`, `over_cap`, and trading-card `non_comic` outcomes, so a book it skipped for an uncertain reason still shows here. `AUTOSNIPE_DRY_RUN=1` in `~/.config/comic-autosnipe/env` keeps it from adding snipes. It keeps each photo-grade verdict by item ID until the auction ends, so a book is graded once (again only when the graders check for a new defect), and it grades at most `AUTOSNIPE_GRADE_MAX` (default 5) new books a run (BUI-1350).
+
+**To drop one watched item for good,** run this on the Mac Mini, where the nightly run reads the list:
+
+```bash
+ebay-watchlist --record ITEM_ID --outcome skipped   # never priced, sniped, or reported again
+ebay-watchlist --forget ITEM_ID                     # undo
+```
+
+It works during a run too, up to the moment the snipes are added. It does not cancel a snipe already on Gixen: use `gixen remove ITEM_ID` for that.
 
 ## Rules
 

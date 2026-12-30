@@ -32,6 +32,11 @@ one of them again.
  12. price watched items that are not comics (BUI-1560, see autosnipe_price.py):
      at most three a night, recommended under "Needs You", never bid on
 
+To drop an item for good: `ebay-watchlist --record ITEM_ID --outcome skipped`. Step 1
+no longer returns it, so it is never priced, sniped, or reported. The list is read
+again before the snipes go in, and the pilot reads it too. `ebay-watchlist --forget
+ITEM_ID` undoes it. Neither cancels a snipe that is already on Gixen.
+
 Config: KEY=VALUE lines in ~/.config/comic-autosnipe/env (override the path with
 AUTOSNIPE_CONFIG). An environment variable wins over the file.
 
@@ -105,6 +110,9 @@ LANDED = {"added", "updated"}
 SPLIT = "graders split by a full grade or more"
 NO_VERDICT = "grading did not return a result"
 TOO_FEW_SEATS = "too few grader seats returned a grade"
+# Raise it when the graders check for a new defect, so a grade cached before is
+# graded again. 1 (stored as true): tape and missing pieces. 2: spine roll.
+GRADE_RULES = 2
 GRADE_SKIP_CODES = {SPLIT: "graders_split", NO_VERDICT: "grading_failed",
                     TOO_FEW_SEATS: "grading_failed"}
 
@@ -202,7 +210,8 @@ SERIES_STOPWORDS = frozenset(
 # may carry seller text or a code name. A function gets the skip params and the
 # current bid.
 DEFECT_WORDS = {"moisture": "Water damage", "rust": "Rust", "loose_staple": "Loose staple",
-                "tape": "Tape", "missing_piece": "Missing piece"}
+                "tape": "Tape", "missing_piece": "Missing piece",
+                "spine_roll": "Serious spine roll"}
 EDITION_WORDS = {"facsimile": "A facsimile reprint", "reprint": "A later printing",
                  "collected": "A collected edition, not a single issue",
                  "treasury": "A treasury edition"}
@@ -775,6 +784,14 @@ class Autosnipe:
         path.write_text(json.dumps(data, indent=2))
         return str(path)
 
+    def passed_on(self):
+        """Items recorded as skipped: by the user, or by an earlier run for good."""
+        from ebay_watchlist import WatchlistError, load_seen, seen_path
+        try:
+            return {i for i, v in load_seen(seen_path()).items() if v["outcome"] == "skipped"}
+        except WatchlistError as e:
+            raise RunError(str(e)) from e
+
     # steps
     def read_watchlist(self):
         out = self.call(["ebay-watchlist", "--type", "auction", "--json"], "ebay-watchlist")
@@ -1042,11 +1059,9 @@ class Autosnipe:
             return {}
         if not isinstance(data, dict):
             return {}
-        # BUI-1496: a grade cached before the tape / missing-piece check
-        # ("rules" absent) is graded again, so the check runs on it.
         return {k: v for k, v in data.items()
                 if isinstance(v, dict) and (parse_time(v.get("end")) or self.now) > self.now
-                and ("skip" in v or v.get("rules"))}
+                and ("skip" in v or v.get("rules") == GRADE_RULES)}
 
     def save_grade_cache(self, cache):
         path = Path(self.cfg["AUTOSNIPE_GRADE_CACHE"])
@@ -1142,7 +1157,8 @@ class Autosnipe:
                 entry = {"skip": verdict}
                 cacheable = verdict == SPLIT   # a failed grader run is retried next night
             else:
-                entry = {"grade": verdict[0], "confidence": verdict[1], "rules": True}
+                entry = {"grade": verdict[0], "confidence": verdict[1],
+                         "rules": GRADE_RULES}
                 cacheable = True
             if cacheable and b.end:
                 cache[b.item_id] = {**entry, "end": b.end.isoformat(),
@@ -1320,6 +1336,9 @@ class Autosnipe:
         }
 
     def add_snipes(self):
+        # A run takes up to an hour, so an item may have been dropped since it began.
+        passed = self.passed_on()
+        self.books = [b for b in self.books if b.item_id not in passed]
         todo = self.live()
         if not todo or self.dry_run:
             return
@@ -1477,9 +1496,10 @@ def consensus(book):
 
 
 def rule_defect(book):
-    """BUI-1496: a skip reason when any grader seat saw tape or a missing piece.
+    """A skip reason when any grader seat saw tape, a missing piece, or a serious
+    spine roll (BUI-1496).
 
-    Any one seat is enough: keeping a taped or incomplete book costs real
+    Any one seat is enough: keeping a defective book costs real
     money, a wrong cut costs one book, and the reason quotes the seat.
     """
     if not book:
