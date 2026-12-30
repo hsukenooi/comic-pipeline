@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import autosnipe
+import ebay_watchlist
 from autosnipe import Autosnipe, consensus, format_message, load_config
 
 # The real gixen build-batch code, so a file it would reject fails here too.
@@ -165,6 +166,40 @@ def test_dry_run_adds_and_records_nothing(tmp_path):
     assert not any(c[:2] in (["gixen", "add-batch"], ["ebay-watchlist", "--record"])
                    for c in fake.calls)
     assert "dry run" in format_message(s)
+
+
+def test_an_item_dropped_during_the_run_is_not_sniped_or_reported(tmp_path):
+    fake = Fake(watch("1", "2"), {"1": listing("1", "Iron Man #55 (1973)"),
+                                  "2": listing("2", "Amazing Spider-Man #300 (1988)")})
+    s = make(fake, tmp_path)
+    price = s.price
+
+    def price_then_drop():
+        price()
+        ebay_watchlist.record_seen(ebay_watchlist.seen_path(), "1", "skipped")
+    s.price = price_then_drop
+    s.execute()
+    assert [r["item_id"] for r in fake.built] == ["2"]
+    assert list(by_id(s)) == ["2"]
+
+
+def test_an_unreadable_drop_list_adds_nothing(tmp_path):
+    ebay_watchlist.seen_path().write_text("{not json")
+    fake = Fake(watch("1"), {"1": listing("1", "Iron Man #55 (1973)")})
+    with pytest.raises(autosnipe.RunError, match="seen-store"):
+        make(fake, tmp_path).execute()
+    assert not any(c[:2] == ["gixen", "add-batch"] for c in fake.calls)
+
+
+def test_a_seller_noting_a_serious_spine_roll_is_cut(tmp_path):
+    from condition_defects import listing_defect_findings
+    found = listing_defect_findings("wrecked by a serious roll at the spine side")
+    s = make(Fake(watch("1"), {"1": listing("1", "Iron Man #55 (1973)", condition_defects=found)}),
+             tmp_path)
+    s.execute()
+    b = by_id(s)["1"]
+    assert (b.skip_code, b.record) == ("seller_defect", "skipped")
+    assert autosnipe.plain_skip(b) == ("Serious spine roll (you cut these)", autosnipe.NOTHING)
 
 
 def test_already_sniped_and_ended_items_are_dropped(tmp_path):
@@ -588,7 +623,7 @@ def test_photo_grade_floor(tmp_path, grade, cut):
 
 def test_photo_floor_applies_to_a_cached_grade(tmp_path):
     (tmp_path / "grades.json").write_text(json.dumps(
-        {"1": {"grade": 3.0, "confidence": "HIGH", "rules": True, "end": iso(96)}}))
+        {"1": {"grade": 3.0, "confidence": "HIGH", "rules": 2, "end": iso(96)}}))
     fake = Fake(watch("1"), ungraded("1"))
     s = make(fake, tmp_path, AUTOSNIPE_DRY_RUN=1)
     s.execute()
@@ -602,13 +637,17 @@ def test_photo_floor_applies_to_a_cached_grade(tmp_path):
     [{"grade": 6.0, "confidence": "HIGH", "rule_defects": []},
      {"grade": 6.0, "confidence": "HIGH", "rule_defects": ["missing_piece"],
       "rule_note": "missing piece – back cover corner"}],
+    [{"grade": 6.0, "confidence": "HIGH", "rule_defects": []},
+     {"grade": 6.0, "confidence": "HIGH", "rule_defects": ["spine_roll"],
+      "rule_note": "serious spine roll – full length"}],
 ])
-def test_any_seat_reporting_tape_or_a_missing_piece_cuts_the_book(tmp_path, seats):
+def test_any_seat_reporting_a_rule_defect_cuts_the_book(tmp_path, seats):
     s = make(Fake(watch("1"), ungraded("1"), seats={"1": {"seats": seats}}), tmp_path)
     s.execute()
     b = by_id(s)["1"]
     assert b.skip.startswith("Grade – grader reports ") and "in the photos" in b.skip
     assert b.record == "skipped"
+    assert "A condition problem" not in autosnipe.plain_skip(b)[0]
     cached = json.loads((tmp_path / "grades.json").read_text())["1"]
     assert cached["skip"].startswith("grader reports ")
 
@@ -639,14 +678,15 @@ def test_the_adjudicator_rule_line_replaces_the_seats(tmp_path, adj_rules, cut):
         assert not b.skip and b.grade == 5.0
 
 
-def test_a_grade_cached_before_bui_1496_is_graded_again(tmp_path):
+@pytest.mark.parametrize("rules", [{}, {"rules": True}])
+def test_a_grade_cached_before_a_new_defect_check_is_graded_again(tmp_path, rules):
     (tmp_path / "grades.json").write_text(json.dumps(
-        {"1": {"grade": 6.0, "confidence": "HIGH", "end": iso(96)}}))
+        {"1": {"grade": 6.0, "confidence": "HIGH", **rules, "end": iso(96)}}))
     fake = Fake(watch("1"), ungraded("1"), seats={"1": GOOD})
     s = make(fake, tmp_path, AUTOSNIPE_DRY_RUN=1)
     s.execute()
     assert grade_calls(fake) and not by_id(s)["1"].grade_cached
-    assert json.loads((tmp_path / "grades.json").read_text())["1"]["rules"] is True
+    assert json.loads((tmp_path / "grades.json").read_text())["1"]["rules"] == 2
 
 
 def test_expired_cache_entries_are_pruned(tmp_path):
@@ -670,7 +710,7 @@ def test_grading_cap_grades_soonest_ending_first(tmp_path):
     w = watch("1", hours=72) + watch("2", hours=24)
     books = {**ungraded("1", hours=72), **{"2": listing("2", "X-Men #150 (1981)", grade=None, hours=24)}}
     (tmp_path / "grades.json").write_text(json.dumps(
-        {"3": {"grade": 7.0, "confidence": "HIGH", "rules": True, "end": iso(96)}}))
+        {"3": {"grade": 7.0, "confidence": "HIGH", "rules": 2, "end": iso(96)}}))
     w += watch("3", hours=96)
     books["3"] = listing("3", "X-Men #160 (1981)", grade=None, hours=96)
     fake = Fake(w, books, seats={"2": GOOD})

@@ -1159,7 +1159,7 @@ def verify_with_claude(matches, *, use_rejected_cache=False, stats=None):
 
 def apply_condition_defect_gate(matches, token, base_url):
     """Drop any match whose seller-disclosed condition text names moisture
-    damage, rust, a loose/detached staple, tape, or a missing piece, or whose
+    damage, rust, a loose/detached staple, tape, a missing piece, or a serious spine roll, or whose
     grade is 3.5 or lower — Hsu Ken's standing buy rule (2026-09-16, BUI-919;
     tape, missing pieces, and the floor added 2026-12-10, BUI-1496), extended here from /comic:buy Step 1.5 to
     seller-scan and wishlist-sellers (BUI-968), which is the single shared

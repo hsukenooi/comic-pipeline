@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 import autosnipe
+import ebay_watchlist
 import autosnipe_pilot
 from autosnipe_pilot import Pilot, parse_setting
 
@@ -525,3 +526,23 @@ def test_no_search_without_time_for_its_network_calls(tmp_path, used, searched):
                     clock=lambda: next(ticks, used))
     s.execute()
     assert bool(calls) is searched
+
+
+def test_a_dropped_copy_is_never_sniped(tmp_path):
+    ebay_watchlist.record_seen(ebay_watchlist.seen_path(), "1", "skipped")
+    world = World([copy("1")])
+    pilot_run(world, tmp_path)
+    assert world.added == []
+
+
+def test_a_copy_dropped_during_the_run_is_not_added(tmp_path):
+    world = World([copy("1")])
+    calls = []
+
+    def on_list():  # the second read is the pilot's, just before its add
+        calls.append(1)
+        if len(calls) == 2:
+            ebay_watchlist.record_seen(ebay_watchlist.seen_path(), "1", "skipped")
+    world.on_list = on_list
+    s, _ = pilot_run(world, tmp_path)
+    assert world.added == [] and drops(s) == {"1": "Pilot – dropped during the run"}

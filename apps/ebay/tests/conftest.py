@@ -23,6 +23,12 @@ def _isolate_rejected_candidate_cache(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_watchlist_seen_store(monkeypatch, tmp_path):
+    """Watchlist Sniper reads the seen list, so no test may read the real one."""
+    monkeypatch.setenv("EBAY_WATCHLIST_SEEN_PATH", str(tmp_path / "seen.json"))
+
+
+@pytest.fixture(autouse=True)
 def _no_real_sold_comps_key(monkeypatch):
     """Pin SOLD_COMPS_KEY to 'absent' in the environment for every test.
 

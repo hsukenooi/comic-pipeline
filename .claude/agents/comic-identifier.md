@@ -72,7 +72,7 @@ never add, drop or reorder one:
   drop the row: it is advisory, and the user decides.
 - **Defects** (BUI-919, BUI-1496) carries the seller's own condition text classified
   against the standing buy rule — moisture damage, rust, a loose/detached staple, tape,
-  or a missing piece — with the phrase that fired, plus a seller grade of 3.5 or lower
+  a missing piece, or a serious spine roll — with the phrase that fired, plus a seller grade of 3.5 or lower
   (`graded 3.5 or lower`). `/comic:buy` Step 1.5 drops those rows before FMV, so never
   soften, omit or re-word this cell. Blank means the text was scanned and nothing
   matched, most often because the seller wrote no condition note.

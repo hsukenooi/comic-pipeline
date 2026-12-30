@@ -432,7 +432,7 @@ class Pilot:
         """Copies worth opening, soonest-ending first: the watched ones, then the search's."""
         # Any item with a snipe row was tried or removed before: never again.
         known = {str(r["item_id"]) for r in self.rows} | set(self.entry["attempts"])
-        known |= {b.item_id for b in self.snipe.books}
+        known |= {b.item_id for b in self.snipe.books} | self.snipe.passed_on()
         found = [Book(b.item_id, b.url, b.title, b.end) for b in self.claimed
                  if b.item_id not in {str(r["item_id"]) for r in self.rows}]
         for item in self.search(f"{self.series} {self.issue}"):
@@ -641,6 +641,9 @@ class Pilot:
         problem = self.timing_problem(b.end, live)
         if problem or any(str(r["item_id"]) == b.item_id for r in self.rows):
             b.drop("pilot", f"Pilot – {problem or 'already has a snipe'}")
+            return
+        if b.item_id in self.snipe.passed_on():
+            b.drop("pilot", "Pilot – dropped during the run")
             return
         group, bid = self.pick_group(live), b.fmv["max_bid"]
         brief = run.workdir / "one_brief.json"

@@ -40,7 +40,7 @@ import threading
 import time
 from pathlib import Path
 
-from condition_defects import MISSING_PIECE, TAPE, detect_condition_defects, html_to_text
+from condition_defects import MISSING_PIECE, SPINE_ROLL, TAPE, detect_condition_defects, html_to_text
 
 MODEL = "claude-fable-5-1"
 HARNESS = (
@@ -114,13 +114,13 @@ def _unbold_labels(text):
 
 
 def rule_defects(field):
-    """Tape and missing-piece codes a seat named on its RULE DEFECTS line (BUI-1496).
+    """Tape, missing-piece, and serious spine roll codes on a seat's RULE DEFECTS line.
 
     Read through the same classifier as the seller's text, so "none", "no tape"
-    and edge chipping stay clean. An absent line is an empty list.
+    edge chipping, and a slight spine roll stay clean. An absent line is an empty list.
     """
     codes, _ = detect_condition_defects(field or "")
-    return [c for c in codes if c in (TAPE, MISSING_PIECE)]
+    return [c for c in codes if c in (TAPE, MISSING_PIECE, SPINE_ROLL)]
 
 
 def parse_block(text):
