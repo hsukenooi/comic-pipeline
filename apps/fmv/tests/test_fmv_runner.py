@@ -4080,6 +4080,26 @@ class TestUsualRecord:
             fmv_runner._use_usual_record(book, "http://x")
         return book, mock
 
+    @pytest.mark.parametrize("title,issue,year,usual", [
+        ("Marvel The Invincible Iron Man", "63", 1973, "Iron Man"),
+        ("Marvel Comics: The Invincible Iron Man", "63", 1973, "Iron Man"),
+        ("MARVEL COMICS The Mighty Thor", "165", 1969, "Thor"),
+        ("Marvel The Invincible Iron Man #63", "63", 1973, "Iron Man"),
+    ])
+    def test_a_publisher_prefix_still_reaches_the_usual_record(self, title, issue, year, usual):
+        """BUI-1691."""
+        book = {"title": title, "issue": issue, "year": year}
+        fmv_runner._normalize_book_title(book)
+        assert self.use(book)[0]["title"] == usual
+
+    @pytest.mark.parametrize("title", [
+        "Marvel Tales", "Marvel Team-Up", "Marvel Premiere", "DC Comics Presents",
+        "Marvel Comics Presents", "Marvel Spotlight", "Marvel Two-in-One"])
+    def test_a_series_named_for_its_publisher_keeps_its_name(self, title):
+        book = {"title": title, "issue": "63", "year": 1973}
+        fmv_runner._normalize_book_title(book)
+        assert self.use(book)[0]["title"] == title
+
     def test_a_book_filed_only_under_the_cover_name_is_not_split(self):
         book, _ = self.use({"title": "Invincible Iron Man", "issue": "55",
                             "publication_year": 1972}, [2002], [1973])
