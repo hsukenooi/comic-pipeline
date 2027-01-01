@@ -156,15 +156,16 @@ def _strip_embedded_issue(title: str, issue) -> str:
     return re.sub(r'\s+', ' ', cleaned).strip()
 
 
-_LEADING_PUBLISHER_RE = re.compile(r'^marvel(?:\s+comics)?(?:\s*:\s*|\s+)', re.IGNORECASE)
+_LEADING_PUBLISHER_RE = re.compile(
+    r'^marvel(?:\s+comics(?:\s+group)?)?(?:\s*[:,\-–—]\s*|\s+)', re.IGNORECASE)
 
 
 def _normalize_book_title(book: dict) -> None:
     """Normalize `book["title"]` in place — strip a leading article, then an
     embedded/trailing issue number matching `book["issue"]`. A leading
-    publisher name goes too, but only off a cover name (BUI-1691). No-op if
-    title or issue is missing (fails open: an un-normalizable book is left
-    as-is, not dropped)."""
+    publisher name goes too, but only off a cover name (BUI-1691) or a usual
+    record name (BUI-1694). No-op if title or issue is missing (fails open: an
+    un-normalizable book is left as-is, not dropped)."""
     title = book.get("title")
     issue = book.get("issue")
     if not title or issue is None:
@@ -175,10 +176,12 @@ def _normalize_book_title(book: dict) -> None:
 
     # BUI-1691: "Marvel The Invincible Iron Man" is a cover name, but "Marvel
     # Tales" and "Marvel Team-Up" are series, so anything else keeps the word.
+    # The whole remaining name must match (BUI-1694).
     unpublished = clean(_LEADING_PUBLISHER_RE.sub('', title))
     name = " ".join(unpublished.lower().split())
-    is_cover = any(name == cover for cover, *_ in _COVER_NAME_RUNS)
-    book["title"] = unpublished if is_cover else clean(title)
+    is_known = any(name in (cover, usual.lower())
+                   for cover, usual, *_ in _COVER_NAME_RUNS)
+    book["title"] = unpublished if is_known else clean(title)
 
 
 # BUI-1687: the name on the cover is not always the name the comics server files
