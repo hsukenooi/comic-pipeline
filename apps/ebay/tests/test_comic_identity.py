@@ -1514,3 +1514,89 @@ def test_bare_range_not_added_to_purchase_path_lot_re():
     """BUI-239: _LOT_RE feeds should_reject/hard_reject; the bare range must
     stay out of it so a purchase-path title is not hard-rejected."""
     assert not ci._LOT_RE.search("Power Fantasy 1-16")
+
+
+# ─── BUI-1695: a year at the start of the title is the year, not the series ──
+
+
+@pytest.mark.parametrize("title,series,issue,year", [
+    ("1970 Batman #227 Comic Book", "Batman", "227", 1970),
+    ("1970 Batman 227", "Batman", "227", 1970),
+    ("1970 - Batman #227", "Batman", "227", 1970),
+    ("1970: Batman #227", "Batman", "227", 1970),
+    ("1968 The Amazing Spider-Man Annual #5", "The Amazing Spider-Man", "5", 1968),
+    ("1963 Sgt. Fury #1", "Sgt. Fury", "1", 1963),
+    ("1984 Iron Man #181", "Iron Man", "181", 1984),
+    ("2020 Wolverine #1", "Wolverine", "1", 2020),
+    ("1999 100 Bullets #1", "100 Bullets", "1", 1999),
+    ("1993 2099 Unlimited #1", "2099 Unlimited", "1", 1993),
+    ("1985 DC Comics Presents #87", "DC Comics Presents", "87", 1985),
+])
+def test_leading_year_is_dropped_from_series(title, series, issue, year):
+    ident = ci.identify_comic(title)
+    assert (ident.series, ident.issue, ident.year) == (series, issue, year)
+    assert ident.is_lot is False
+
+
+@pytest.mark.parametrize("title,series", [
+    ("2000 AD #1", "2000 AD"),
+    ("2000 A.D. #1", "2000 A.D."),
+    ("2000 ad Presents #1", "2000 ad Presents"),
+    ("2099 Unlimited #1", "2099 Unlimited"),
+    ("2001 A Space Odyssey #1", "2001 A Space Odyssey"),
+    ("2001: A Space Odyssey #1", "2001: A Space Odyssey"),
+    ("2001 SPACE ODYSSEY #1", "2001 SPACE ODYSSEY"),
+    ("2001 Nights #1", "2001 Nights"),
+    ("2020 Visions #1", "2020 Visions"),
+    ("2020 Force Works #1", "2020 Force Works"),
+    ("2020 Iron Man #1", "2020 Iron Man"),
+    ("2020 Iron Age #1", "2020 Iron Age"),
+    ("2020 Ironheart #1", "2020 Ironheart"),
+    ("2020 iWolverine #1", "2020 iWolverine"),
+    ("2020 Machine Man #1", "2020 Machine Man"),
+    ("2020 Rescue #1", "2020 Rescue"),
+    ("1941: The Illustrated Story #1", "1941: The Illustrated Story"),
+    ("1963 Book One #1", "1963 Book One"),
+    ("1963 Mystery Incorporated #1", "1963 Mystery Incorporated"),
+    ("1963 No One Escapes The Fury #2", "1963 No One Escapes The Fury"),
+    ("1963 The Fury #2", "1963 The Fury"),
+    ("1963 Tales of the Uncanny #3", "1963 Tales of the Uncanny"),
+    ("1963 Tales From Beyond #4", "1963 Tales From Beyond"),
+    ("1963 Horus #5", "1963 Horus"),
+    ("1963 The Tomorrow Syndicate #6", "1963 The Tomorrow Syndicate"),
+    ("1984 Warren Magazine #1", "1984 Warren Magazine"),
+    ("1994 Warren Adult Fantasy #11", "1994 Warren Adult Fantasy"),
+])
+def test_real_series_name_keeps_its_leading_year(title, series):
+    assert ci.identify_comic(title).series == series
+
+
+@pytest.mark.parametrize("title,series", [
+    # Only a year, or a year and words that name no series.
+    ("1963 #1", "1963"),
+    ("1985 #1", "1985"),
+    ("1984 - #1", "1984 -"),
+    ("1985 Marvel Comics #1", "1985 Marvel Comics"),
+    ("1994 Magazine #11", "1994 Magazine"),
+    # Spans and decades do not give one book's year.
+    ("1963-1964 Batman #155", "1963-1964 Batman"),
+    ("1963 - 1964 Batman #155", "1963 - 1964 Batman"),
+    ("1963 - 64 Batman #155", "1963 - 64 Batman"),
+    ("1963 to 1964 Batman #155", "1963 to 1964 Batman"),
+    ("1963 to 64 Batman #155", "1963 to 64 Batman"),
+    ("1963 1964 Batman #155", "1963 1964 Batman"),
+    ("1970s Batman #227", "1970s Batman"),
+    # Not at the start.
+    ("Blade Runner 2049 #1", "Blade Runner 2049"),
+])
+def test_ambiguous_leading_year_is_left_alone(title, series):
+    assert ci.identify_comic(title).series == series
+
+
+def test_lot_keeps_its_leading_year_so_the_sniper_still_refuses_it():
+    """The digit is what makes LOT_SERIES_NOISE drop these lots today."""
+    from autosnipe import LOT_SERIES_NOISE
+    ident = ci.identify_comic("1970 Batman #227-230 Lot")
+    assert ident.is_lot is True
+    assert ident.series == "1970 Batman"
+    assert LOT_SERIES_NOISE.search(ident.series)

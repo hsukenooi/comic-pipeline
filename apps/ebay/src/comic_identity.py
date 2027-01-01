@@ -2238,6 +2238,62 @@ def _bare_range_lot(title: str) -> bool:
     return False
 
 
+# BUI-1695: sellers often lead with the year ("1970 Batman #227"). Real series
+# whose name starts with a plausible year, keyed by that year; each value matches
+# what follows it. Not listed on purpose: "2020 Wolverine", which is the ongoing
+# Wolverine (2020), not Marvel's "2020 iWolverine".
+_REAL_YEAR_SERIES = {
+    year: re.compile(rf"(?:the\s+)?(?:{rest})(?!\w)", re.IGNORECASE)
+    for year, rest in {
+        "1941": r"illustrated\s+story",
+        # Image's 1963 one-shots.
+        "1963": r"book|mystery\s+inc(?:orporated)?|no\s+one\s+escapes|fury|"
+                r"tales\s+(?:of\s+the\s+uncanny|from\s+beyond)|horus|tomorrow\s+syndicate",
+        # Warren's magazines 1984 and 1994.
+        "1984": r"warren",
+        "1994": r"warren",
+        "2000": r"a\.?\s?d",
+        "2001": r"(?:a\s+)?space\s+odyssey|nights",
+        "2020": r"visions|force\s+works|iron\s?man|iron\s+age|ironheart|iwolverine|"
+                r"machine\s+man|rescue",
+    }.items()
+}
+# A year, then either a spaced separator or plain space, then a word.
+_LEADING_YEAR_RE = re.compile(r"(\d{4})(\s*[:,|\-\u2013\u2014]\s+|\s+)(?=\w)")
+# "1963 1964", "1963 to 1964", "1963 to 64": a span, not one book's year.
+_YEAR_SPAN_REST_RE = re.compile(r"(?:(?:and|or|to|thru|through)\s+)?(\d{4})(?!\w)|"
+                                r"(?:and|or|to|thru|through)\s+\d", re.IGNORECASE)
+# Words that name no series. "1985 Marvel Comics #1" is the series 1985, and must
+# not become Marvel Comics #1 (1939).
+_NO_SERIES_WORDS = frozenset(
+    "the a marvel dc image warren dark horse comic comics magazine mag book books "
+    "issue no number vol volume".split())
+
+
+def _drop_leading_year(series: str) -> str:
+    """*series* without a seller's leading cover year ("1970 Batman" → "Batman").
+
+    Leaves the text alone whenever the year may be part of the name, or part of
+    a span: a lost match is safer than a match to the wrong book (BUI-1695).
+    """
+    m = _LEADING_YEAR_RE.match(series)
+    if not m or not _is_plausible_year(int(m.group(1))):
+        return series
+    rest = series[m.end():]
+    real = _REAL_YEAR_SERIES.get(m.group(1))
+    if real and real.match(rest):
+        return series
+    span = _YEAR_SPAN_REST_RE.match(rest)
+    if span and (not span.group(1) or _is_plausible_year(int(span.group(1)))):
+        return series
+    if m.group(2).strip() and rest[0].isdigit():  # "1963 - 64 Batman"
+        return series
+    words = re.findall(r"[^\W\d_]+", rest.lower())
+    if all(w in _NO_SERIES_WORDS for w in words):
+        return series
+    return rest
+
+
 # ─── identify_comic() ──────────────────────────────────────────────────────
 
 
@@ -2368,6 +2424,10 @@ def identify_comic(title: "str | None", include_graded: bool = False) -> ComicId
     # alone — it isn't unambiguously just an era marker.
     pre_issue_text = _PAREN_YEAR_ONLY_RE.sub(" ", pre_issue_text)
     series_text = re.sub(r"\s+", " ", pre_issue_text).strip()
+    if not identity.is_lot:
+        # Lots keep the year: its digits make the sniper's LOT_SERIES_NOISE
+        # refuse the lot, and this must not widen what it bids on.
+        series_text = _drop_leading_year(series_text)
     identity.series = series_text or None
 
     if not identity.is_lot:
