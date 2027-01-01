@@ -238,6 +238,7 @@ SKIP_MESSAGES = {
     "buy_it_now": ("Buy It Now, not an auction", "buy it by hand if you want it"),
     "lot": (lambda p, now: f"Lot of {p['count']} books" if p.get("count") else "A lot of several books", BUY),
     "unclear_book": ("Not clear which comic this is", BUY),
+    "year_unconfirmed": ("The title starts with a year the listing data does not confirm", BUY),
     "not_comic": ("Not a comic", "remove it from your watchlist"),
     "edition": (lambda p, now: EDITION_WORDS.get(p.get("edition"), "Not a standard issue"), BUY),
     "slab": ("A graded slab the listing data does not confirm", BUY),
@@ -854,6 +855,9 @@ class Autosnipe:
                 b.drop("edition", f"Identify – {ident.edition} edition", edition=ident.edition)
             elif reasons:
                 b.drop(reject_code(reasons[0]), f"Identify – {reasons[0]}")
+            elif ident._leading_year_dropped and not item.get("cover_year"):
+                # BUI-1695: without its year, the series would price on every volume's sales.
+                b.drop("year_unconfirmed", "Identify – the year in the title is not confirmed")
             if b.skip:
                 b.record = "non_comic" if "trading card" in b.skip.lower() else None
                 self.divert_non_comic(b, item)

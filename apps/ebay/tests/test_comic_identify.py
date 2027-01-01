@@ -72,9 +72,10 @@ class TestComicIdentifyToDict:
     def test_identity_to_dict_drops_private_cache_field(self):
         from comic_identity import identify_comic
 
-        identity = identify_comic("Batman #1")
+        identity = identify_comic("2016 Batman #1")
+        assert identity._leading_year_dropped
         data = comic_identify.identity_to_dict(identity)
-        assert "_title_norm" not in data
+        assert not [k for k in data if k.startswith("_")]
         assert data["series"] == "Batman"
         assert data["issue"] == "1"
 

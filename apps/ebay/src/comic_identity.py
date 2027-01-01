@@ -1922,6 +1922,9 @@ class ComicIdentity:
     # wish item (match_listing scores ONE title against potentially hundreds
     # of wish items). Not part of the public field contract above.
     _title_norm: str = ""
+    # Internal: series had a leading year removed ("2016 Batman" → "Batman").
+    # The sniper will not price such a book until its year is confirmed (BUI-1695).
+    _leading_year_dropped: bool = False
 
 
 # BUI-327: the edition-kind classification cluster (_ANNUAL_RE, _TREASURY_RE,
@@ -2427,7 +2430,9 @@ def identify_comic(title: "str | None", include_graded: bool = False) -> ComicId
     if not identity.is_lot:
         # Lots keep the year: its digits make the sniper's LOT_SERIES_NOISE
         # refuse the lot, and this must not widen what it bids on.
-        series_text = _drop_leading_year(series_text)
+        without_year = _drop_leading_year(series_text)
+        identity._leading_year_dropped = without_year != series_text
+        series_text = without_year
     identity.series = series_text or None
 
     if not identity.is_lot:
