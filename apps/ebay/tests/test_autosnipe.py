@@ -236,6 +236,35 @@ def test_identify_and_defect_gates(tmp_path, title, extra, reason):
     assert by_id(s)["1"].skip.startswith(reason)
 
 
+# BUI-1695: identify drops a leading year from the series, so the sniper needs
+# the year confirmed, or it would price the book on every volume's sales.
+@pytest.mark.parametrize("title", ["2016 Batman #1", "1968 Batman Annual #5"])
+def test_an_unconfirmed_leading_year_is_never_priced(tmp_path, title):
+    fake = Fake(watch("1"), {"1": listing("1", title, cover_year=None)})
+    s = make(fake, tmp_path)
+    s.execute()
+    b = by_id(s)["1"]
+    assert (b.skip_code, b.skip) == (
+        "year_unconfirmed", "Identify – the year in the title is not confirmed")
+    assert b.record is None and s.sniped() == []
+    assert not [c for c in fake.calls if c[0] == "comic-fmv" or c[:2] == ["gixen", "add-batch"]]
+    assert "The title starts with a year the listing data does not confirm" in format_message(s)
+
+
+@pytest.mark.parametrize("title,cover_year,series", [
+    ("2016 Batman #1", 2016, "Batman"),
+    ("Batman #1 2016", None, "Batman"),
+    ("2000 AD #1", None, "2000 AD"),
+])
+def test_other_years_in_a_title_go_on_to_pricing(tmp_path, title, cover_year, series):
+    fake = Fake(watch("1"), {"1": listing("1", title, cover_year=cover_year)})
+    s = make(fake, tmp_path)
+    s.execute()
+    b = by_id(s)["1"]
+    assert (b.skip, b.series, b.issue, b.year) == (None, series, "1", cover_year)
+    assert [c for c in fake.calls if c[0] == "comic-fmv"] and s.sniped() == [b]
+
+
 def test_owned_and_flagged_books_are_skipped(tmp_path):
     fake = Fake(watch("1", "2"),
                 {"1": listing("1", "X-Men #141 (1981)"), "2": listing("2", "X-Men #142 (1981)")},

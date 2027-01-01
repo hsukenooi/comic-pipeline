@@ -43,7 +43,7 @@ def identity_to_dict(identity) -> dict:
     Drops _title_norm — the grade-stripped/normalized-title cache that exists
     purely so score_against_wish doesn't recompute it per wish item. It's an
     internal implementation detail, not part of the public identity contract
-    a caller of this CLI should depend on.
+    a caller of this CLI should depend on. _leading_year_dropped goes too.
 
     Adds variant_text (BUI-295): a short canonical distribution-variant label
     (Newsstand / Direct Edition / Whitman, or "" when none) derived from the
@@ -53,6 +53,7 @@ def identity_to_dict(identity) -> dict:
     """
     data = dataclasses.asdict(identity)
     data.pop("_title_norm", None)
+    data.pop("_leading_year_dropped", None)
     data["variant_text"] = extract_variant_text(identity.title)
     return data
 
