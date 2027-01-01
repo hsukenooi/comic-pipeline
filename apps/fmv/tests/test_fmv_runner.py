@@ -4092,7 +4092,29 @@ class TestUsualRecord:
         fmv_runner._normalize_book_title(book)
         assert self.use(book)[0]["title"] == usual
 
+    @pytest.mark.parametrize("title,issue,year,usual", [
+        ("Marvel Comics Iron Man #63", "63", 1973, "Iron Man"),
+        ("Marvel Comics Iron Man", "63", 1973, "Iron Man"),
+        ("Marvel Comics Thor #165", "165", 1969, "Thor"),
+        ("Marvel Comics Thor", "165", 1969, "Thor"),
+        ("Marvel - The Mighty Thor", "165", 1969, "Thor"),
+        ("Marvel - The Mighty Thor #165", "165", 1969, "Thor"),
+        ("Marvel Comics, The Mighty Thor", "165", 1969, "Thor"),
+        ("Marvel Comics, The Mighty Thor #165", "165", 1969, "Thor"),
+        ("Marvel Comics Group The Invincible Iron Man", "63", 1973, "Iron Man"),
+        ("Marvel Comics Group The Invincible Iron Man #63", "63", 1973, "Iron Man"),
+        ("MARVEL COMICS GROUP - The Incredible Hulk", "181", 1974, "Incredible Hulk"),
+        ("Marvel Comics \u2013 X-Men", "97", 1976, "X-Men"),
+        ("Marvel, Uncanny X-Men", "201", 1986, "Uncanny X-Men"),
+    ])
+    def test_a_publisher_prefix_comes_off_a_usual_record_name(self, title, issue, year, usual):
+        """BUI-1694."""
+        book = {"title": title, "issue": issue, "year": year}
+        fmv_runner._normalize_book_title(book)
+        assert self.use(book)[0]["title"] == usual
+
     @pytest.mark.parametrize("title", [
+        "Marvel Comics Group Iron Man Annual", "Marvel - Thor Corps",
         "Marvel Tales", "Marvel Team-Up", "Marvel Premiere", "DC Comics Presents",
         "Marvel Comics Presents", "Marvel Spotlight", "Marvel Two-in-One"])
     def test_a_series_named_for_its_publisher_keeps_its_name(self, title):
